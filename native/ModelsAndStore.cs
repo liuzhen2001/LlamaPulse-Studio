@@ -1,0 +1,684 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using System.Web.Script.Serialization;
+
+namespace LlamaPulseNative
+{
+    internal static class JsonHelper
+    {
+        public static JavaScriptSerializer CreateSerializer()
+        {
+            var jss = new JavaScriptSerializer();
+            jss.MaxJsonLength = int.MaxValue;
+            jss.RecursionLimit = 256;
+            return jss;
+        }
+
+        public static string Serialize(object obj)
+        {
+            return CreateSerializer().Serialize(obj);
+        }
+
+        public static object Deserialize(string json)
+        {
+            if (string.IsNullOrWhiteSpace(json)) return null;
+            return CreateSerializer().DeserializeObject(json);
+        }
+
+        public static Dictionary<string, object> DeserializeDict(string json)
+        {
+            return Deserialize(json) as Dictionary<string, object>;
+        }
+
+        public static Dictionary<string, object> CloneDict(Dictionary<string, object> src)
+        {
+            if (src == null) return new Dictionary<string, object>(StringComparer.Ordinal);
+            var copy = new Dictionary<string, object>(StringComparer.Ordinal);
+            foreach (var kv in src)
+            {
+                copy[kv.Key] = CloneValue(kv.Value);
+            }
+            return copy;
+        }
+
+        public static object CloneValue(object val)
+        {
+            var d = val as Dictionary<string, object>;
+            if (d != null) return CloneDict(d);
+            var arr = val as object[];
+            if (arr != null)
+            {
+                var list = new List<object>(arr.Length);
+                foreach (var item in arr) list.Add(CloneValue(item));
+                return list;
+            }
+            var il = val as IList;
+            if (il != null)
+            {
+                var list = new List<object>(il.Count);
+                foreach (var item in il) list.Add(CloneValue(item));
+                return list;
+            }
+            return val;
+        }
+
+        public static Dictionary<string, object> DeepMergeDefaults(Dictionary<string, object> defaults, Dictionary<string, object> overrides)
+        {
+            var result = CloneDict(defaults);
+            if (overrides == null) return result;
+            foreach (var kv in overrides)
+            {
+                if (kv.Key == "__proto__" || kv.Key == "constructor" || kv.Key == "prototype") continue;
+                var existingDict = result.ContainsKey(kv.Key) ? result[kv.Key] as Dictionary<string, object> : null;
+                var incomingDict = kv.Value as Dictionary<string, object>;
+                if (existingDict != null && incomingDict != null)
+                {
+                    result[kv.Key] = DeepMergeDefaults(existingDict, incomingDict);
+                }
+                else if (kv.Value != null)
+                {
+                    result[kv.Key] = CloneValue(kv.Value);
+                }
+            }
+            return result;
+        }
+
+        public static string GetStr(Dictionary<string, object> d, string key, string fallback = "")
+        {
+            if (d == null || !d.ContainsKey(key) || d[key] == null) return fallback;
+            return d[key].ToString();
+        }
+
+        public static bool GetBool(Dictionary<string, object> d, string key, bool fallback = false)
+        {
+            if (d == null || !d.ContainsKey(key) || d[key] == null) return fallback;
+            if (d[key] is bool) return (bool)d[key];
+            bool parsed;
+            return bool.TryParse(d[key].ToString(), out parsed) ? parsed : fallback;
+        }
+
+        public static int GetInt(Dictionary<string, object> d, string key, int fallback = 0)
+        {
+            if (d == null || !d.ContainsKey(key) || d[key] == null) return fallback;
+            try { return Convert.ToInt32(d[key]); }
+            catch { return fallback; }
+        }
+
+        public static long GetLong(Dictionary<string, object> d, string key, long fallback = 0)
+        {
+            if (d == null || !d.ContainsKey(key) || d[key] == null) return fallback;
+            try { return Convert.ToInt64(d[key]); }
+            catch { return fallback; }
+        }
+
+        public static double GetDouble(Dictionary<string, object> d, string key, double fallback = 0)
+        {
+            if (d == null || !d.ContainsKey(key) || d[key] == null) return fallback;
+            try { return Convert.ToDouble(d[key]); }
+            catch { return fallback; }
+        }
+
+        public static Dictionary<string, object> GetDict(Dictionary<string, object> d, string key)
+        {
+            if (d == null || !d.ContainsKey(key)) return null;
+            return d[key] as Dictionary<string, object>;
+        }
+
+        public static List<object> GetList(Dictionary<string, object> d, string key)
+        {
+            if (d == null || !d.ContainsKey(key) || d[key] == null) return null;
+            var l = d[key] as List<object>;
+            if (l != null) return l;
+            var arr = d[key] as object[];
+            if (arr != null) return new List<object>(arr);
+            var il = d[key] as IList;
+            if (il != null)
+            {
+                var outList = new List<object>(il.Count);
+                foreach (var x in il) outList.Add(x);
+                return outList;
+            }
+            return null;
+        }
+    }
+
+    internal sealed class AppStore
+    {
+        public readonly string DataDir;
+        public readonly string ConfigFile;
+        public readonly string ChatsFile;
+        private readonly object storeLock = new object();
+
+        public Dictionary<string, object> Config { get; private set; }
+        public List<object> Chats { get; private set; }
+
+        public AppStore(string appDir)
+        {
+            DataDir = Path.Combine(appDir, "data");
+            Directory.CreateDirectory(DataDir);
+            ConfigFile = Path.Combine(DataDir, "config.json");
+            ChatsFile = Path.Combine(DataDir, "chats.json");
+
+            Config = LoadConfig(appDir);
+            SaveJson(ConfigFile, Config);
+            Chats = LoadChats();
+        }
+
+        public static Dictionary<string, object> CreateDefaultConfig()
+        {
+            return new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                { "llamaDir", @"D:\LLM\llama-cpp" },
+                { "modelsRoot", @"D:\LLM\models" },
+                { "modelPath", @"D:\LLM\models\unsloth\Qwen4-35B-A3B-GGUF\Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf" },
+                { "mmprojPath", @"D:\LLM\models\unsloth\Qwen4-35B-A3B-GGUF\mmproj-BF16.gguf" },
+                { "modelAlias", "Qwen4-35B-A3B" },
+                { "enableVision", true },
+                { "ctxSize", 65536 },
+                { "fitMode", "auto" },
+                { "fitTargetMiB", 1024 },
+                { "nGpuLayers", "all" },
+                { "nCpuMoe", -1 },
+                { "moeCacheMiB", 0 },
+                { "kvOffload", true },
+                { "threads", 8 },
+                { "threadsBatch", 0 },
+                { "flashAttn", true },
+                { "cacheTypeK", "q8_0" },
+                { "cacheTypeV", "q8_0" },
+                { "enableMtp", true },
+                { "mtpDraftMax", 1 },
+                { "batchSize", 2048 },
+                { "ubatchSize", 512 },
+                { "contextShift", false },
+                { "extraArgs", "" },
+                { "llamaPort", 8088 },
+                { "autoStartEngine", false },
+                { "idleSleepMinutes", 10 },
+                { "closeAction", "exit" },
+                { "autoCollapseCodeLines", 18 },
+                { "sendShortcut", "enter" },
+                { "historyRoundsLimit", 0 },
+                { "enableWebSearch", false },
+                { "lastProjectDir", "" },
+                { "modelProfiles", new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase) },
+                {
+                    "sampling", new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        { "temperature", 1.0 },
+                        { "topP", 0.95 },
+                        { "topK", 20 },
+                        { "minP", 0.0 },
+                        { "repeatPenalty", 1.0 },
+                        { "presencePenalty", 0.0 },
+                        { "frequencyPenalty", 0.0 },
+                        { "dryMultiplier", 0.0 },
+                        { "maxTokens", 32768 },
+                        { "seed", -1 },
+                        { "stopSequences", "" },
+                        { "enableThinking", true },
+                        { "thinkingLevel", "medium" },
+                        { "thinkingBudget", 6144 },
+                        { "systemPrompt", "" }
+                    }
+                }
+            };
+        }
+
+        private Dictionary<string, object> LoadConfig(string appDir)
+        {
+            var defaults = CreateDefaultConfig();
+            try
+            {
+                if (File.Exists(ConfigFile))
+                {
+                    string raw = File.ReadAllText(ConfigFile, Encoding.UTF8);
+                    var parsed = JsonHelper.DeserializeDict(raw);
+                    if (parsed != null) return JsonHelper.DeepMergeDefaults(defaults, parsed);
+                }
+            }
+            catch { }
+
+            // Fresh installation without pre-existing config.json: adapt paths to this PC cleanly
+            if (!File.Exists(@"D:\LLM\llama-cpp\llama-server.exe"))
+            {
+                defaults["llamaDir"] = Path.Combine(appDir, "llama-cpp");
+            }
+            if (!Directory.Exists(@"D:\LLM\models"))
+            {
+                defaults["modelsRoot"] = Path.Combine(appDir, "models");
+                defaults["modelPath"] = "";
+                defaults["mmprojPath"] = "";
+                defaults["modelAlias"] = "未选择模型";
+            }
+            return defaults;
+        }
+
+        private List<object> LoadChats()
+        {
+            try
+            {
+                if (File.Exists(ChatsFile))
+                {
+                    string raw = File.ReadAllText(ChatsFile, Encoding.UTF8);
+                    var obj = JsonHelper.Deserialize(raw);
+                    var arr = obj as object[];
+                    if (arr != null) return new List<object>(arr);
+                    var list = obj as List<object>;
+                    if (list != null) return list;
+                }
+            }
+            catch { }
+            return new List<object>();
+        }
+
+        public static void SaveJson(string filePath, object data)
+        {
+            string json = JsonHelper.Serialize(data);
+            try
+            {
+                string tmp = filePath + ".tmp";
+                File.WriteAllText(tmp, json, new UTF8Encoding(false));
+                if (File.Exists(filePath)) File.Delete(filePath);
+                File.Move(tmp, filePath);
+            }
+            catch
+            {
+                try { File.WriteAllText(filePath, json, new UTF8Encoding(false)); } catch { }
+            }
+        }
+
+        public Dictionary<string, object> GetConfigSnapshot()
+        {
+            lock (storeLock) return JsonHelper.CloneDict(Config);
+        }
+
+        private static readonly string[] PerModelEngineKeys = new[]
+        {
+            "enableVision", "ctxSize", "fitMode", "fitTargetMiB", "nGpuLayers",
+            "nCpuMoe", "moeCacheMiB", "kvOffload", "threads", "threadsBatch",
+            "flashAttn", "cacheTypeK", "cacheTypeV", "enableMtp", "mtpDraftMax",
+            "batchSize", "ubatchSize", "contextShift", "extraArgs", "historyRoundsLimit"
+        };
+
+        public static string NormalizeModelKey(string modelPath)
+        {
+            if (string.IsNullOrWhiteSpace(modelPath)) return "";
+            try { return Path.GetFullPath(modelPath.Trim()).ToLowerInvariant(); }
+            catch { return modelPath.Trim().ToLowerInvariant(); }
+        }
+
+        private static Dictionary<string, object> EnsureModelProfilesDict(Dictionary<string, object> cfg)
+        {
+            var mp = JsonHelper.GetDict(cfg, "modelProfiles");
+            if (mp == null)
+            {
+                mp = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+                cfg["modelProfiles"] = mp;
+            }
+            return mp;
+        }
+
+        private static Dictionary<string, object> SnapshotPerModelConfig(Dictionary<string, object> cfg)
+        {
+            var prof = new Dictionary<string, object>(StringComparer.Ordinal);
+            foreach (string k in PerModelEngineKeys)
+            {
+                if (cfg.ContainsKey(k)) prof[k] = JsonHelper.CloneValue(cfg[k]);
+            }
+            var samp = JsonHelper.GetDict(cfg, "sampling");
+            if (samp != null) prof["sampling"] = JsonHelper.CloneDict(samp);
+            return prof;
+        }
+
+        private static void ApplyPerModelProfile(Dictionary<string, object> cfg, Dictionary<string, object> profile, string scope = "all")
+        {
+            if (profile == null) return;
+            if (scope == "all" || scope == "engine")
+            {
+                foreach (string k in PerModelEngineKeys)
+                {
+                    if (profile.ContainsKey(k)) cfg[k] = JsonHelper.CloneValue(profile[k]);
+                }
+            }
+            if (scope == "all" || scope == "sampling")
+            {
+                var pSamp = JsonHelper.GetDict(profile, "sampling");
+                if (pSamp != null)
+                {
+                    var curSamp = JsonHelper.GetDict(cfg, "sampling") ?? new Dictionary<string, object>(StringComparer.Ordinal);
+                    cfg["sampling"] = JsonHelper.DeepMergeDefaults(curSamp, pSamp);
+                }
+            }
+        }
+
+        public static Dictionary<string, object> BuildRecommendedModelProfile(string modelPath, string mmprojPath, int gpuVramMiB, int cpuPhysicalCores, out string summary)
+        {
+            var meta = SystemAndFiles.ReadGgufMetadata(modelPath);
+            string archLow = (meta.Arch ?? "").ToLowerInvariant();
+            string nameLow = ((meta.Name ?? "") + " " + Path.GetFileName(modelPath ?? "")).ToLowerInvariant();
+
+            int physCores = Math.Max(4, cpuPhysicalCores > 0 ? cpuPhysicalCores : Math.Max(4, Environment.ProcessorCount / 2));
+            double vramGiB = gpuVramMiB > 0 ? (gpuVramMiB / 1024.0) : 16.0;
+            double modelGiB = meta.TotalModelBytes > 0 ? (meta.TotalModelBytes / (1024.0 * 1024.0 * 1024.0)) : 0.0;
+            bool hasMmproj = !string.IsNullOrEmpty(mmprojPath) && File.Exists(mmprojPath);
+            double mmprojGiB = hasMmproj ? (new FileInfo(mmprojPath).Length / (1024.0 * 1024.0 * 1024.0)) : 0.0;
+            double headroomGiB = vramGiB - modelGiB - mmprojGiB - 0.85;
+
+            bool isMoE = meta.ExpertCount > 0 || nameLow.Contains("-a3b") || nameLow.Contains("-a4b") || nameLow.Contains("moe");
+            int nativeCtx = meta.ContextLength > 0 ? meta.ContextLength : 131072;
+
+            // Smart VRAM & architecture aware context recommendation
+            int recCtx;
+            if (meta.IsHybridKv)
+            {
+                if (archLow.Contains("gemma4") || nameLow.Contains("gemma-4") || nameLow.Contains("gemma4"))
+                {
+                    // Gemma 4 uses 5:1 SWA (only ~5 global KV layers); keep 100% GPU fit with generous context
+                    if (headroomGiB >= 2.2) recCtx = Math.Min(nativeCtx, 131072);
+                    else if (headroomGiB >= 1.2) recCtx = Math.Min(nativeCtx, 65536);
+                    else recCtx = Math.Min(nativeCtx, 32768);
+                }
+                else
+                {
+                    // Qwen4 / DeltaNet hybrid attention: ultra-small KV growth, scales great on 16GB+ hybrid MoE
+                    if (vramGiB >= 15.0 && isMoE && nativeCtx >= 393216) recCtx = 393216;
+                    else if (vramGiB >= 15.0) recCtx = Math.Min(nativeCtx, 262144);
+                    else if (vramGiB >= 10.0) recCtx = Math.Min(nativeCtx, 131072);
+                    else recCtx = Math.Min(nativeCtx, 65536);
+                }
+            }
+            else
+            {
+                if (headroomGiB >= 8.0) recCtx = Math.Min(nativeCtx, 131072);
+                else if (headroomGiB >= 4.0) recCtx = Math.Min(nativeCtx, 65536);
+                else if (headroomGiB >= 2.0) recCtx = Math.Min(nativeCtx, 32768);
+                else recCtx = Math.Min(nativeCtx, 16384);
+            }
+            recCtx = Math.Max(4096, recCtx);
+
+            int recFitTarget = vramGiB >= 14.0 ? 768 : 512;
+            int recMaxTok = Math.Min(32768, Math.Max(4096, (recCtx / 4 / 1024) * 1024));
+
+            // Family-accurate official sampling defaults
+            double temp = 0.7, topP = 0.9, minP = 0.05, repPen = 1.05;
+            int topK = 40;
+            string familyLabel = "通用模型";
+
+            if (archLow.Contains("gemma4") || nameLow.Contains("gemma-4") || nameLow.Contains("gemma4"))
+            {
+                familyLabel = "Gemma 4";
+                temp = 0.8; topP = 0.92; topK = 64; minP = 0.03; repPen = 1.05;
+            }
+            else if (archLow.Contains("qwen4") || nameLow.Contains("qwen4") || archLow.Contains("qwen3") || nameLow.Contains("qwen3"))
+            {
+                familyLabel = archLow.Contains("qwen4") || nameLow.Contains("qwen4") ? "Qwen 4" : "Qwen 3";
+                temp = 1.0; topP = 0.95; topK = 20; minP = 0.0; repPen = 1.0;
+            }
+            else if (archLow.Contains("deepseek") || nameLow.Contains("deepseek"))
+            {
+                familyLabel = "DeepSeek";
+                temp = 0.6; topP = 0.95; topK = 40; minP = 0.0; repPen = 1.0;
+            }
+            else if (archLow.Contains("gptoss") || nameLow.Contains("gpt-oss"))
+            {
+                familyLabel = "GPT-OSS";
+                temp = 1.0; topP = 1.0; topK = 0; minP = 0.0; repPen = 1.0;
+            }
+            else if (nameLow.Contains("mistral") || nameLow.Contains("llama"))
+            {
+                familyLabel = nameLow.Contains("mistral") ? "Mistral" : "Llama";
+                temp = 0.7; topP = 0.9; topK = 40; minP = 0.05; repPen = 1.05;
+            }
+
+            bool thinkOn = meta.HasThinkingTemplate || familyLabel == "Qwen 4" || familyLabel == "Gemma 4" || familyLabel == "DeepSeek" || familyLabel == "GPT-OSS";
+            string thinkLvl = thinkOn ? "medium" : "off";
+
+            summary = string.Format(
+                "{0} ({1}{2} · 上下文 {3}K · MTP {4})",
+                familyLabel,
+                isMoE ? "MoE" : "Dense",
+                meta.IsHybridKv ? "+混合KV" : "",
+                recCtx / 1024,
+                meta.HasMtp ? "开" : "关"
+            );
+
+            return new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                { "enableVision", hasMmproj },
+                { "ctxSize", recCtx },
+                { "fitMode", "auto" },
+                { "fitTargetMiB", recFitTarget },
+                { "nGpuLayers", "all" },
+                { "nCpuMoe", -1 },
+                { "moeCacheMiB", 0 },
+                { "kvOffload", true },
+                { "threads", physCores },
+                { "threadsBatch", physCores },
+                { "flashAttn", true },
+                { "cacheTypeK", "q8_0" },
+                { "cacheTypeV", "q8_0" },
+                { "enableMtp", meta.HasMtp },
+                { "mtpDraftMax", 1 },
+                { "batchSize", 2048 },
+                { "ubatchSize", 512 },
+                { "contextShift", true },
+                { "extraArgs", "" },
+                { "historyRoundsLimit", 0 },
+                {
+                    "sampling", new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        { "temperature", temp },
+                        { "topP", topP },
+                        { "topK", topK },
+                        { "minP", minP },
+                        { "repeatPenalty", repPen },
+                        { "presencePenalty", 0.0 },
+                        { "frequencyPenalty", 0.0 },
+                        { "dryMultiplier", 0.0 },
+                        { "maxTokens", recMaxTok },
+                        { "seed", -1 },
+                        { "stopSequences", "" },
+                        { "enableThinking", thinkOn },
+                        { "thinkingLevel", thinkLvl },
+                        { "thinkingBudget", 6144 },
+                        { "systemPrompt", "" }
+                    }
+                }
+            };
+        }
+
+        public void UpdateConfig(Dictionary<string, object> incoming)
+        {
+            lock (storeLock)
+            {
+                Config = JsonHelper.DeepMergeDefaults(Config, incoming);
+                string curKey = NormalizeModelKey(JsonHelper.GetStr(Config, "modelPath"));
+                if (!string.IsNullOrEmpty(curKey))
+                {
+                    var profiles = EnsureModelProfilesDict(Config);
+                    profiles[curKey] = SnapshotPerModelConfig(Config);
+                }
+                SaveJson(ConfigFile, Config);
+            }
+        }
+
+        public void SelectModelWithProfile(string modelPath, string modelAlias, string mmprojPath, int gpuVramMiB, int cpuPhysicalCores, out bool createdDefault, out string summary)
+        {
+            createdDefault = false;
+            summary = "";
+            lock (storeLock)
+            {
+                var profiles = EnsureModelProfilesDict(Config);
+                string oldKey = NormalizeModelKey(JsonHelper.GetStr(Config, "modelPath"));
+                if (!string.IsNullOrEmpty(oldKey))
+                {
+                    profiles[oldKey] = SnapshotPerModelConfig(Config);
+                }
+
+                Config["modelPath"] = modelPath ?? "";
+                Config["modelAlias"] = string.IsNullOrEmpty(modelAlias) ? Path.GetFileNameWithoutExtension(modelPath ?? "") : modelAlias;
+                if (mmprojPath != null) Config["mmprojPath"] = mmprojPath;
+
+                string newKey = NormalizeModelKey(modelPath);
+                if (!string.IsNullOrEmpty(newKey))
+                {
+                    var existing = JsonHelper.GetDict(profiles, newKey);
+                    if (existing != null)
+                    {
+                        ApplyPerModelProfile(Config, existing, "all");
+                        summary = string.Format("已载入专属配置 ({0}K)", JsonHelper.GetInt(Config, "ctxSize", 65536) / 1024);
+                    }
+                    else
+                    {
+                        string recSummary;
+                        var rec = BuildRecommendedModelProfile(modelPath, mmprojPath ?? JsonHelper.GetStr(Config, "mmprojPath"), gpuVramMiB, cpuPhysicalCores, out recSummary);
+                        ApplyPerModelProfile(Config, rec, "all");
+                        profiles[newKey] = SnapshotPerModelConfig(Config);
+                        createdDefault = true;
+                        summary = "首次切换 · 已智能适配 " + recSummary;
+                    }
+                }
+                SaveJson(ConfigFile, Config);
+            }
+        }
+
+        public void ResetCurrentModelProfile(string scope, int gpuVramMiB, int cpuPhysicalCores, out string summary)
+        {
+            summary = "";
+            lock (storeLock)
+            {
+                string mp = JsonHelper.GetStr(Config, "modelPath");
+                string mm = JsonHelper.GetStr(Config, "mmprojPath");
+                var rec = BuildRecommendedModelProfile(mp, mm, gpuVramMiB, cpuPhysicalCores, out summary);
+                ApplyPerModelProfile(Config, rec, string.IsNullOrEmpty(scope) ? "all" : scope);
+                string curKey = NormalizeModelKey(mp);
+                if (!string.IsNullOrEmpty(curKey))
+                {
+                    var profiles = EnsureModelProfilesDict(Config);
+                    profiles[curKey] = SnapshotPerModelConfig(Config);
+                }
+                SaveJson(ConfigFile, Config);
+            }
+        }
+
+        public void SetConfigKey(string key, object val)
+        {
+            lock (storeLock)
+            {
+                Config[key] = val;
+                SaveJson(ConfigFile, Config);
+            }
+        }
+
+        public List<object> GetChatsSnapshot()
+        {
+            lock (storeLock)
+            {
+                var copy = new List<object>(Chats.Count);
+                foreach (var c in Chats) copy.Add(JsonHelper.CloneValue(c));
+                return copy;
+            }
+        }
+
+        public void ReplaceChats(List<object> newChats)
+        {
+            lock (storeLock)
+            {
+                Chats = newChats ?? new List<object>();
+                SaveJson(ChatsFile, Chats);
+            }
+        }
+
+        public void ResetChatBaseMessages(string chatId, List<object> baseMessages)
+        {
+            if (string.IsNullOrEmpty(chatId) || baseMessages == null) return;
+            lock (storeLock)
+            {
+                foreach (var item in Chats)
+                {
+                    var d = item as Dictionary<string, object>;
+                    if (d != null && JsonHelper.GetStr(d, "id") == chatId)
+                    {
+                        d["messages"] = baseMessages;
+                        break;
+                    }
+                }
+            }
+        }
+
+        public void UpsertChatTurn(string chatId, string chatTitle, Dictionary<string, object> userMsg, Dictionary<string, object> assistantMsg)
+        {
+            if (string.IsNullOrEmpty(chatId)) return;
+            lock (storeLock)
+            {
+                Dictionary<string, object> chat = null;
+                foreach (var item in Chats)
+                {
+                    var d = item as Dictionary<string, object>;
+                    if (d != null && JsonHelper.GetStr(d, "id") == chatId)
+                    {
+                        chat = d;
+                        break;
+                    }
+                }
+
+                if (chat == null)
+                {
+                    string fallbackTitle = "新对话";
+                    string uText = userMsg != null ? JsonHelper.GetStr(userMsg, "text") : "";
+                    if (!string.IsNullOrEmpty(uText))
+                    {
+                        fallbackTitle = uText.Length > 24 ? uText.Substring(0, 24) : uText;
+                    }
+                    chat = new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        { "id", chatId },
+                        { "title", !string.IsNullOrEmpty(chatTitle) ? chatTitle : fallbackTitle },
+                        { "createdAt", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() },
+                        { "messages", new List<object>() }
+                    };
+                    Chats.Insert(0, chat);
+                }
+
+                var msgs = JsonHelper.GetList(chat, "messages");
+                if (msgs == null)
+                {
+                    msgs = new List<object>();
+                    chat["messages"] = msgs;
+                }
+
+                if (userMsg != null)
+                {
+                    var last = msgs.Count > 0 ? msgs[msgs.Count - 1] as Dictionary<string, object> : null;
+                    if (last == null || JsonHelper.GetStr(last, "role") != "user" || JsonHelper.GetStr(last, "text") != JsonHelper.GetStr(userMsg, "text"))
+                    {
+                        msgs.Add(JsonHelper.CloneDict(userMsg));
+                    }
+                }
+
+                if (assistantMsg != null)
+                {
+                    string pendingId = JsonHelper.GetStr(assistantMsg, "_pendingId");
+                    var last = msgs.Count > 0 ? msgs[msgs.Count - 1] as Dictionary<string, object> : null;
+                    var clean = JsonHelper.CloneDict(assistantMsg);
+                    clean.Remove("_pendingId");
+                    if (last != null && JsonHelper.GetStr(last, "role") == "assistant" && !string.IsNullOrEmpty(pendingId) && JsonHelper.GetStr(last, "_pendingId") == pendingId)
+                    {
+                        msgs[msgs.Count - 1] = clean;
+                    }
+                    else
+                    {
+                        msgs.Add(clean);
+                    }
+                }
+
+                chat["messages"] = msgs;
+                SaveJson(ChatsFile, Chats);
+            }
+        }
+    }
+}

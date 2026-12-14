@@ -1,0 +1,799 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.IO.Compression;
+using System.Management;
+using System.Net;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Xml;
+using Microsoft.Win32;
+
+namespace LlamaPulseNative
+{
+    internal sealed class JobObjectManager : IDisposable
+    {
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr CreateJobObject(IntPtr lpJobAttributes, string lpName);
+
+        [DllImport("kernel32.dll")]
+        private static extern bool SetInformationJobObject(IntPtr hJob, int infoType, IntPtr lpJobObjectInfo, uint cbJobObjectInfoLength);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct JOBOBJECT_BASIC_LIMIT_INFORMATION
+        {
+            public long PerProcessUserTimeLimit;
+            public long PerJobUserTimeLimit;
+            public uint LimitFlags;
+            public UIntPtr MinimumWorkingSetSize;
+            public UIntPtr MaximumWorkingSetSize;
+            public uint ActiveProcessLimit;
+            public UIntPtr Affinity;
+            public uint PriorityClass;
+            public uint SchedulingClass;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct IO_COUNTERS
+        {
+            public ulong ReadOperationCount;
+            public ulong WriteOperationCount;
+            public ulong OtherOperationCount;
+            public ulong ReadTransferCount;
+            public ulong WriteTransferCount;
+            public ulong OtherTransferCount;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        {
+            public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+            public IO_COUNTERS IoInfo;
+            public UIntPtr ProcessMemoryLimit;
+            public UIntPtr JobMemoryLimit;
+            public UIntPtr PeakProcessMemoryUsed;
+            public UIntPtr PeakJobMemoryUsed;
+        }
+
+        private IntPtr jobHandle = IntPtr.Zero;
+
+        public void Assign(Process proc)
+        {
+            if (proc == null) return;
+            try
+            {
+                if (jobHandle == IntPtr.Zero)
+                {
+                    jobHandle = CreateJobObject(IntPtr.Zero, null);
+                    if (jobHandle != IntPtr.Zero)
+                    {
+                        var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+                        info.BasicLimitInformation.LimitFlags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                        int len = Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
+                        IntPtr ptr = Marshal.AllocHGlobal(len);
+                        try
+                        {
+                            Marshal.StructureToPtr(info, ptr, false);
+                            SetInformationJobObject(jobHandle, 9, ptr, (uint)len);
+                        }
+                        finally
+                        {
+                            Marshal.FreeHGlobal(ptr);
+                        }
+                    }
+                }
+                if (jobHandle != IntPtr.Zero)
+                {
+                    AssignProcessToJobObject(jobHandle, proc.Handle);
+                }
+            }
+            catch { }
+        }
+
+        public void Dispose()
+        {
+            if (jobHandle != IntPtr.Zero)
+            {
+                try { CloseHandle(jobHandle); } catch { }
+                jobHandle = IntPtr.Zero;
+            }
+        }
+    }
+
+    internal static class SystemAndFiles
+    {
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
+        private class MEMORYSTATUSEX
+        {
+            public uint dwLength;
+            public uint dwMemoryLoad;
+            public ulong ullTotalPhys;
+            public ulong ullAvailPhys;
+            public ulong ullTotalPageFile;
+            public ulong ullAvailPageFile;
+            public ulong ullTotalVirtual;
+            public ulong ullAvailVirtual;
+            public ulong ullAvailExtendedVirtual;
+            public MEMORYSTATUSEX() { dwLength = (uint)Marshal.SizeOf(typeof(MEMORYSTATUSEX)); }
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GlobalMemoryStatusEx([In, Out] MEMORYSTATUSEX lpBuffer);
+
+        private static readonly HashSet<string> ProjectIgnoreDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "node_modules", ".git", ".svn", ".hg", ".vs", ".vscode", ".idea",
+            "dist", "build", "out", "target", "bin", "obj", "__pycache__",
+            ".venv", "venv", "env", ".next", '.'.ToString() + "nuxt", ".cache", "coverage",
+            "webview2-profile", "window-profile", "logs", "tmp", ".gradle"
+        };
+
+        private static readonly HashSet<string> BinaryExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ".exe", ".dll", ".so", ".dylib", ".pdb", ".obj", ".o", ".a", ".lib",
+            ".gguf", ".bin", ".safetensors", ".pt", ".pth", ".onnx",
+            ".zip", ".7z", ".rar", ".tar", ".gz", ".nupkg", ".jar", ".war",
+            ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".tif",
+            ".mp3", ".wav", ".mp4", ".avi", ".mov", ".mkv", ".woff", ".woff2", ".ttf", ".eot",
+            ".sqlite", ".db", ".dat", ".pyc", ".class", ".pdf"
+        };
+
+        private static readonly HashSet<string> SkipLockFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "cargo.lock", "poetry.lock", "composer.lock"
+        };
+
+        public static bool IsBinaryExt(string ext)
+        {
+            return BinaryExts.Contains(ext ?? "");
+        }
+
+        public static int EstimateTokens(string str)
+        {
+            if (string.IsNullOrEmpty(str)) return 0;
+            return (int)Math.Ceiling(str.Length / 2.2);
+        }
+
+        public static void GetMemoryGB(out double usedGB, out double totalGB)
+        {
+            usedGB = 0;
+            totalGB = 0;
+            try
+            {
+                var mem = new MEMORYSTATUSEX();
+                if (GlobalMemoryStatusEx(mem))
+                {
+                    double tot = mem.ullTotalPhys / (1024.0 * 1024.0 * 1024.0);
+                    double avail = mem.ullAvailPhys / (1024.0 * 1024.0 * 1024.0);
+                    totalGB = Math.Round(tot * 10.0) / 10.0;
+                    usedGB = Math.Round((tot - avail) * 10.0) / 10.0;
+                }
+            }
+            catch { }
+        }
+
+        public static void DetectCpuInfo(out string cpuName, out string cpuShortName, out int logicalCores, out int physicalCores)
+        {
+            cpuName = "CPU";
+            logicalCores = Environment.ProcessorCount;
+            physicalCores = Math.Max(1, logicalCores / 2);
+
+            try
+            {
+                using (var key = Registry.LocalMachine.OpenSubKey(@"HARDWARE\DESCRIPTION\System\CentralProcessor\0"))
+                {
+                    if (key != null)
+                    {
+                        var v = key.GetValue("ProcessorNameString") as string;
+                        if (!string.IsNullOrWhiteSpace(v)) cpuName = v.Trim();
+                    }
+                }
+            }
+            catch { }
+
+            try
+            {
+                using (var searcher = new ManagementObjectSearcher("SELECT NumberOfCores FROM Win32_Processor"))
+                {
+                    int sum = 0;
+                    foreach (ManagementObject obj in searcher.Get())
+                    {
+                        sum += Convert.ToInt32(obj["NumberOfCores"]);
+                    }
+                    if (sum > 0) physicalCores = sum;
+                }
+            }
+            catch { }
+
+            cpuShortName = Regex.Replace(cpuName, @"\b\d+-Core Processor\b|\(R\)|\(TM\)|CPU\s*@.*", "", RegexOptions.IgnoreCase);
+            cpuShortName = Regex.Replace(cpuShortName, @"\s+", " ").Trim();
+            if (string.IsNullOrEmpty(cpuShortName)) cpuShortName = "CPU";
+        }
+
+        public static string FormatGpuShortName(string fullName)
+        {
+            if (string.IsNullOrWhiteSpace(fullName)) return "GPU";
+            string s = Regex.Replace(fullName, @"\b(NVIDIA|GeForce|AMD|Radeon|Intel|Arc|Laptop GPU)\b", "", RegexOptions.IgnoreCase);
+            s = Regex.Replace(s, @"\s+", " ").Trim();
+            return string.IsNullOrEmpty(s) ? fullName : s;
+        }
+
+        public static Dictionary<string, object> QueryNvidiaSmi()
+        {
+            try
+            {
+                var psi = new ProcessStartInfo
+                {
+                    FileName = "nvidia-smi",
+                    Arguments = "--query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu,power.draw,power.limit --format=csv,noheader,nounits",
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    CreateNoWindow = true,
+                    WindowStyle = ProcessWindowStyle.Hidden
+                };
+                using (var p = Process.Start(psi))
+                {
+                    if (p == null) return null;
+                    string stdout = p.StandardOutput.ReadToEnd();
+                    if (!p.WaitForExit(2000)) { try { p.Kill(); } catch { } return null; }
+                    if (p.ExitCode != 0 || string.IsNullOrWhiteSpace(stdout)) return null;
+                    string firstLine = stdout.Trim().Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)[0];
+                    string[] parts = firstLine.Split(',');
+                    if (parts.Length < 7) return null;
+                    string gpuName = parts[0].Trim();
+                    double vUsed = 0, vTot = 0, gUtil = 0, gTemp = 0, pDraw = 0, pLim = 0;
+                    double.TryParse(parts[1].Trim(), NumberStyles.Any, CultureInfo.InvariantCulture, out vUsed);
+                    double.TryParse(parts[2].Trim(), NumberStyles.Any, CultureInfo.InvariantCulture, out vTot);
+                    double.TryParse(parts[3].Trim(), NumberStyles.Any, CultureInfo.InvariantCulture, out gUtil);
+                    double.TryParse(parts[4].Trim(), NumberStyles.Any, CultureInfo.InvariantCulture, out gTemp);
+                    double.TryParse(parts[5].Trim(), NumberStyles.Any, CultureInfo.InvariantCulture, out pDraw);
+                    double.TryParse(parts[6].Trim(), NumberStyles.Any, CultureInfo.InvariantCulture, out pLim);
+                    return new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        { "gpuName", gpuName },
+                        { "gpuShortName", FormatGpuShortName(gpuName) },
+                        { "vramUsedMiB", vUsed },
+                        { "vramTotalMiB", vTot },
+                        { "gpuUtil", gUtil },
+                        { "gpuTemp", Math.Round(gTemp) },
+                        { "powerDrawW", Math.Round(pDraw) },
+                        { "powerLimitW", Math.Round(pLim) }
+                    };
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static bool IsReparsePoint(FileSystemInfo fsi)
+        {
+            try { return (fsi.Attributes & FileAttributes.ReparsePoint) != 0; }
+            catch { return true; }
+        }
+
+        public static List<Dictionary<string, object>> ScanModels(string rootDir)
+        {
+            var results = new List<Dictionary<string, object>>();
+            if (string.IsNullOrWhiteSpace(rootDir) || !Directory.Exists(rootDir)) return results;
+
+            Action<string, int> walk = null;
+            walk = (dir, depth) =>
+            {
+                if (depth > 5) return;
+                DirectoryInfo di;
+                FileSystemInfo[] entries;
+                try
+                {
+                    di = new DirectoryInfo(dir);
+                    entries = di.GetFileSystemInfos();
+                }
+                catch { return; }
+
+                string mmprojInDir = "";
+                foreach (var e in entries)
+                {
+                    if ((e is FileInfo) && !IsReparsePoint(e) && Regex.IsMatch(e.Name, @"^mmproj.*\.gguf$", RegexOptions.IgnoreCase))
+                    {
+                        mmprojInDir = e.Name;
+                        break;
+                    }
+                }
+
+                foreach (var entry in entries)
+                {
+                    if (IsReparsePoint(entry)) continue;
+                    if (entry is DirectoryInfo)
+                    {
+                        walk(entry.FullName, depth + 1);
+                    }
+                    else
+                    {
+                        var fi = entry as FileInfo;
+                        if (fi == null || !fi.Name.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (Regex.IsMatch(fi.Name, @"^(mmproj|.*imatrix|.*engram)", RegexOptions.IgnoreCase)) continue;
+
+                        long totalBytes = 0;
+                        var shardMatch = Regex.Match(fi.Name, @"-(\d{5})-of-(\d{5})\.gguf$", RegexOptions.IgnoreCase);
+                        if (shardMatch.Success)
+                        {
+                            int idx = int.Parse(shardMatch.Groups[1].Value);
+                            if (idx != 1) continue;
+                            int totalShards = int.Parse(shardMatch.Groups[2].Value);
+                            string prefix = Regex.Replace(fi.Name, @"-\d{5}-of-\d{5}\.gguf$", "", RegexOptions.IgnoreCase);
+                            for (int s = 1; s <= totalShards; s++)
+                            {
+                                string sPath = Path.Combine(dir, string.Format("{0}-{1:D5}-of-{2:D5}.gguf", prefix, s, totalShards));
+                                try { if (File.Exists(sPath)) totalBytes += new FileInfo(sPath).Length; } catch { }
+                            }
+                        }
+                        else
+                        {
+                            try { totalBytes = fi.Length; } catch { }
+                        }
+
+                        string detectedMmproj = !string.IsNullOrEmpty(mmprojInDir) ? Path.Combine(dir, mmprojInDir) : "";
+                        if (string.IsNullOrEmpty(detectedMmproj))
+                        {
+                            try
+                            {
+                                string parent = Path.GetDirectoryName(dir);
+                                if (!string.IsNullOrEmpty(parent) && Directory.Exists(parent))
+                                {
+                                    foreach (var pf in Directory.GetFiles(parent, "mmproj*.gguf"))
+                                    {
+                                        detectedMmproj = pf;
+                                        break;
+                                    }
+                                }
+                            }
+                            catch { }
+                        }
+
+                        string cleanName = Regex.Replace(fi.Name, @"-00001-of-\d{5}\.gguf$", "", RegexOptions.IgnoreCase);
+                        cleanName = Regex.Replace(cleanName, @"\.gguf$", "", RegexOptions.IgnoreCase);
+
+                        results.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            { "name", cleanName },
+                            { "path", fi.FullName },
+                            { "sizeGB", Math.Round((totalBytes / (1024.0 * 1024.0 * 1024.0)) * 100.0) / 100.0 },
+                            { "mmprojPath", detectedMmproj }
+                        });
+                    }
+                }
+            };
+
+            walk(rootDir, 0);
+            return results;
+        }
+
+        public static string DecodeSmartBuffer(byte[] buf)
+        {
+            if (buf == null) return null;
+            int sampleLen = Math.Min(buf.Length, 4096);
+            for (int i = 0; i < sampleLen; i++)
+            {
+                if (buf[i] == 0) return null;
+            }
+            try
+            {
+                var strictUtf8 = new UTF8Encoding(false, true);
+                return strictUtf8.GetString(buf);
+            }
+            catch
+            {
+                try
+                {
+                    return Encoding.GetEncoding("GB18030").GetString(buf);
+                }
+                catch
+                {
+                    return Encoding.UTF8.GetString(buf);
+                }
+            }
+        }
+
+        public static string ExtractOfficeXmlNative(byte[] bytes, string ext)
+        {
+            try
+            {
+                using (var ms = new MemoryStream(bytes))
+                using (var zip = new ZipArchive(ms, ZipArchiveMode.Read))
+                {
+                    if (ext == ".docx")
+                    {
+                        var entry = zip.GetEntry("word/document.xml");
+                        if (entry == null) return "";
+                        using (var sr = new StreamReader(entry.Open(), Encoding.UTF8))
+                        {
+                            string xml = sr.ReadToEnd();
+                            string txt = xml.Replace("</w:p>", "\n").Replace("<w:tab/>", "\t");
+                            txt = Regex.Replace(txt, "<[^>]+>", "");
+                            return WebUtility.HtmlDecode(txt).Trim();
+                        }
+                    }
+                    else if (ext == ".xlsx")
+                    {
+                        var sharedStrings = new List<string>();
+                        var ssEntry = zip.GetEntry("xl/sharedStrings.xml");
+                        if (ssEntry != null)
+                        {
+                            var doc = new XmlDocument();
+                            using (var s = ssEntry.Open()) doc.Load(s);
+                            var sis = doc.GetElementsByTagName("si");
+                            foreach (XmlNode si in sis) sharedStrings.Add(si.InnerText ?? "");
+                        }
+
+                        var sb = new StringBuilder();
+                        foreach (var ent in zip.Entries)
+                        {
+                            if (!Regex.IsMatch(ent.FullName, @"^xl/worksheets/sheet\d+\.xml$", RegexOptions.IgnoreCase)) continue;
+                            sb.AppendLine("--- " + ent.Name + " ---");
+                            var wdoc = new XmlDocument();
+                            using (var s = ent.Open()) wdoc.Load(s);
+                            var rows = wdoc.GetElementsByTagName("row");
+                            foreach (XmlNode row in rows)
+                            {
+                                var vals = new List<string>();
+                                foreach (XmlNode c in row.ChildNodes)
+                                {
+                                    if (c.Name != "c") continue;
+                                    string tAttr = c.Attributes != null && c.Attributes["t"] != null ? c.Attributes["t"].Value : "";
+                                    string vText = null;
+                                    foreach (XmlNode child in c.ChildNodes)
+                                    {
+                                        if (child.Name == "v") { vText = child.InnerText; break; }
+                                        if (child.Name == "is") { vText = child.InnerText; break; }
+                                    }
+                                    if (vText == null) continue;
+                                    if (tAttr == "s")
+                                    {
+                                        int idx;
+                                        if (int.TryParse(vText, out idx) && idx >= 0 && idx < sharedStrings.Count)
+                                            vals.Add(sharedStrings[idx]);
+                                    }
+                                    else
+                                    {
+                                        vals.Add(vText);
+                                    }
+                                }
+                                if (vals.Count > 0) sb.AppendLine(string.Join("\t", vals));
+                            }
+                        }
+                        return sb.ToString().Trim();
+                    }
+                }
+            }
+            catch { }
+            return "";
+        }
+
+        private static bool IsSensitiveFileName(string nameLow)
+        {
+            if (nameLow == ".env" || nameLow.StartsWith(".env.")) return true;
+            if (Regex.IsMatch(nameLow, @"\.(pem|key|p12|pfx|kdbx|crt|jks|keystore)$", RegexOptions.IgnoreCase)) return true;
+            if (Regex.IsMatch(nameLow, @"^(id_rsa|id_ed25519|id_ecdsa|\.npmrc|\.pypirc|\.netrc|\.htpasswd)", RegexOptions.IgnoreCase)) return true;
+            return false;
+        }
+
+        private static int FilePriorityScore(string relPath)
+        {
+            string low = relPath.ToLowerInvariant();
+            string baseName = Path.GetFileName(low);
+            if (baseName.StartsWith("readme")) return 100;
+            if (baseName == "package.json" || baseName == "cargo.toml" || baseName == "pyproject.toml" || baseName == "go.mod" || baseName == "pom.xml" || baseName == "cmakelists.txt") return 95;
+            if (baseName.EndsWith(".sln") || baseName.EndsWith(".csproj")) return 90;
+            if (Regex.IsMatch(baseName, @"^(index|main|app|server|program)\.")) return 85;
+            if (Regex.IsMatch(baseName, @"\.(ts|tsx|js|jsx|py|cs|go|rs|java|cpp|c|h|hpp|vue|svelte)$")) return 75;
+            if (Regex.IsMatch(baseName, @"\.(html|css|sql|json|yaml|yml|toml|ini|md)$")) return 60;
+            return 40;
+        }
+
+        private sealed class CandidateFile
+        {
+            public string RelPath;
+            public string FullPath;
+            public string Ext;
+            public long Size;
+            public int Score;
+        }
+
+        public static Dictionary<string, object> ScanCodeProject(string rootDir, int ctxSize)
+        {
+            if (string.IsNullOrWhiteSpace(rootDir) || !Directory.Exists(rootDir))
+            {
+                throw new Exception("所选工程目录不存在");
+            }
+            string resolvedRoot = Path.GetFullPath(rootDir);
+            string lowRoot = resolvedRoot.ToLowerInvariant();
+            if (Regex.IsMatch(resolvedRoot, @"^[a-z]:\\$", RegexOptions.IgnoreCase) ||
+                Regex.IsMatch(lowRoot, @"^c:\\(windows|program files|program files \(x86\)|programdata)(\\|$)", RegexOptions.IgnoreCase))
+            {
+                throw new Exception("为保障系统安全，禁止将磁盘根目录或系统目录作为代码工程扫描");
+            }
+
+            string projectName = Path.GetFileName(resolvedRoot.TrimEnd('\\', '/'));
+            if (string.IsNullOrEmpty(projectName)) projectName = resolvedRoot;
+
+            int maxTotalChars = Math.Min(110000, Math.Max(20000, (int)Math.Floor(ctxSize * 1.35)));
+            const int maxPerFileChars = 24000;
+
+            var treeLines = new List<string>();
+            var candidateFiles = new List<CandidateFile>();
+            int totalDiscovered = 0;
+
+            Action<string, int, string> walk = null;
+            walk = (dir, depth, relPrefix) =>
+            {
+                if (depth > 6 || totalDiscovered > 450) return;
+                FileSystemInfo[] entries;
+                try { entries = new DirectoryInfo(dir).GetFileSystemInfos(); }
+                catch { return; }
+
+                Array.Sort(entries, (a, b) =>
+                {
+                    bool aDir = a is DirectoryInfo;
+                    bool bDir = b is DirectoryInfo;
+                    if (aDir != bDir) return aDir ? -1 : 1;
+                    return string.Compare(a.Name, b.Name, StringComparison.Ordinal);
+                });
+
+                foreach (var ent in entries)
+                {
+                    if (totalDiscovered > 450) break;
+                    if (IsReparsePoint(ent)) continue;
+                    string nameLow = ent.Name.ToLowerInvariant();
+                    if (ent is DirectoryInfo)
+                    {
+                        if (ProjectIgnoreDirs.Contains(nameLow)) continue;
+                        if (treeLines.Count < 180) treeLines.Add(new string(' ', depth * 2) + "📁 " + ent.Name + "/");
+                        walk(ent.FullName, depth + 1, string.IsNullOrEmpty(relPrefix) ? ent.Name : relPrefix + "/" + ent.Name);
+                    }
+                    else
+                    {
+                        var fi = ent as FileInfo;
+                        if (fi == null) continue;
+                        string ext = fi.Extension.ToLowerInvariant();
+                        if (BinaryExts.Contains(ext) || SkipLockFiles.Contains(nameLow) || IsSensitiveFileName(nameLow) || Regex.IsMatch(nameLow, @"\.min\.(js|css)$", RegexOptions.IgnoreCase))
+                            continue;
+                        long size;
+                        try { size = fi.Length; } catch { continue; }
+                        if (size > 512 * 1024) continue;
+                        string relPath = string.IsNullOrEmpty(relPrefix) ? ent.Name : relPrefix + "/" + ent.Name;
+                        totalDiscovered++;
+                        if (treeLines.Count < 180) treeLines.Add(new string(' ', depth * 2) + ent.Name);
+                        candidateFiles.Add(new CandidateFile
+                        {
+                            RelPath = relPath,
+                            FullPath = fi.FullName,
+                            Ext = string.IsNullOrEmpty(ext) ? "txt" : ext.TrimStart('.'),
+                            Size = size,
+                            Score = FilePriorityScore(relPath)
+                        });
+                    }
+                }
+            };
+
+            walk(resolvedRoot, 0, "");
+            candidateFiles.Sort((a, b) =>
+            {
+                int cmp = b.Score.CompareTo(a.Score);
+                return cmp != 0 ? cmp : a.Size.CompareTo(b.Size);
+            });
+
+            string treeText = string.Join("\n", treeLines) + (totalDiscovered > 180 ? string.Format("\n... (共发现 {0} 个可读文件)", totalDiscovered) : "");
+            int usedChars = treeText.Length + 400;
+            var includedRelPaths = new List<string>();
+            var fileBlocks = new List<string>();
+
+            foreach (var cf in candidateFiles)
+            {
+                if (usedChars >= maxTotalChars) break;
+                byte[] buf;
+                try { buf = File.ReadAllBytes(cf.FullPath); } catch { continue; }
+                string text = DecodeSmartBuffer(buf);
+                if (text == null) continue;
+                int budgetLeft = maxTotalChars - usedChars;
+                int cap = Math.Min(maxPerFileChars, budgetLeft);
+                if (cap < 200) break;
+                if (text.Length > cap)
+                {
+                    text = text.Substring(0, cap) + string.Format("\n... [文件过长，已截断，原长 {0} 字节]", buf.Length);
+                }
+                usedChars += text.Length + cf.RelPath.Length + 40;
+                includedRelPaths.Add(cf.RelPath);
+                fileBlocks.Add(string.Format("### 文件: {0}\n```{1}\n{2}\n```", cf.RelPath, cf.Ext, text));
+            }
+
+            string formattedContext = string.Join("\n", new[]
+            {
+                string.Format("【代码工程目录: {0} ({1})】", projectName, resolvedRoot),
+                string.Format("已读取 {0}/{1} 个源码与配置文件。", includedRelPaths.Count, candidateFiles.Count),
+                "\n目录结构:\n```text\n" + treeText + "\n```",
+                "\n文件内容:\n" + string.Join("\n\n", fileBlocks)
+            });
+
+            return new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                { "kind", "project" },
+                { "name", projectName },
+                { "path", resolvedRoot },
+                { "totalDiscovered", candidateFiles.Count },
+                { "includedCount", includedRelPaths.Count },
+                { "includedFiles", includedRelPaths },
+                { "treeText", treeText },
+                { "text", formattedContext },
+                { "estTokens", EstimateTokens(formattedContext) }
+            };
+        }
+
+        public class GgufModelMeta
+        {
+            public string Arch = "";
+            public string Name = "";
+            public int ContextLength = 0;
+            public int BlockCount = 0;
+            public int ExpertCount = 0;
+            public bool IsHybridKv = false;
+            public bool HasMtp = false;
+            public bool HasThinkingTemplate = false;
+            public bool HasReasoningEffort = false;
+            public long TotalModelBytes = 0;
+        }
+
+        private static string ReadGgufString(BinaryReader br)
+        {
+            ulong len = br.ReadUInt64();
+            if (len > 4 * 1024 * 1024) throw new InvalidDataException("GGUF string too large");
+            byte[] bytes = br.ReadBytes((int)len);
+            return Encoding.UTF8.GetString(bytes);
+        }
+
+        private static void SkipGgufValue(BinaryReader br, uint valType)
+        {
+            switch (valType)
+            {
+                case 0: case 1: case 7: br.ReadByte(); break;
+                case 2: case 3: br.ReadUInt16(); break;
+                case 4: case 5: case 6: br.ReadUInt32(); break;
+                case 8: ReadGgufString(br); break;
+                case 9:
+                    uint elemType = br.ReadUInt32();
+                    ulong count = br.ReadUInt64();
+                    if (count > 2000000) throw new InvalidDataException("GGUF array too large");
+                    for (ulong i = 0; i < count; i++) SkipGgufValue(br, elemType);
+                    break;
+                case 10: case 11: case 12: br.ReadUInt64(); break;
+                default: throw new InvalidDataException("Unknown GGUF type " + valType);
+            }
+        }
+
+        private static long ComputeModelTotalBytes(string modelPath)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(modelPath) || !File.Exists(modelPath)) return 0;
+                string fn = Path.GetFileName(modelPath);
+                string dir = Path.GetDirectoryName(modelPath);
+                var m = Regex.Match(fn, @"^(.+)-(\d{5})-of-(\d{5})\.gguf$", RegexOptions.IgnoreCase);
+                if (m.Success && !string.IsNullOrEmpty(dir))
+                {
+                    string prefix = m.Groups[1].Value;
+                    string totalPart = m.Groups[3].Value;
+                    long sum = 0;
+                    foreach (string f in Directory.GetFiles(dir, prefix + "-*-of-" + totalPart + ".gguf"))
+                    {
+                        try { sum += new FileInfo(f).Length; } catch { }
+                    }
+                    if (sum > 0) return sum;
+                }
+                return new FileInfo(modelPath).Length;
+            }
+            catch { return 0; }
+        }
+
+        public static GgufModelMeta ReadGgufMetadata(string modelPath)
+        {
+            var meta = new GgufModelMeta();
+            meta.TotalModelBytes = ComputeModelTotalBytes(modelPath);
+            if (string.IsNullOrEmpty(modelPath) || !File.Exists(modelPath)) return meta;
+            meta.Name = Path.GetFileNameWithoutExtension(modelPath);
+
+            try
+            {
+                using (var fs = File.OpenRead(modelPath))
+                using (var br = new BinaryReader(fs))
+                {
+                    if (fs.Length < 24) return meta;
+                    string magic = Encoding.ASCII.GetString(br.ReadBytes(4));
+                    if (magic != "GGUF") return meta;
+                    uint ver = br.ReadUInt32();
+                    if (ver < 2 || ver > 4) return meta;
+                    br.ReadUInt64(); // nTensors
+                    ulong nKv = br.ReadUInt64();
+                    if (nKv > 10000) nKv = 10000;
+
+                    for (ulong i = 0; i < nKv; i++)
+                    {
+                        string k = ReadGgufString(br);
+                        uint t = br.ReadUInt32();
+                        string kLow = k.ToLowerInvariant();
+
+                        if (kLow.Contains("mtp") || kLow.Contains("nextn"))
+                        {
+                            meta.HasMtp = true;
+                        }
+                        if (kLow.Contains(".ssm.") || kLow.Contains("deltanet"))
+                        {
+                            meta.IsHybridKv = true;
+                        }
+
+                        if (kLow == "general.architecture" && t == 8)
+                        {
+                            meta.Arch = ReadGgufString(br).Trim();
+                        }
+                        else if (kLow == "general.name" && t == 8)
+                        {
+                            string nm = ReadGgufString(br).Trim();
+                            if (!string.IsNullOrEmpty(nm)) meta.Name = nm;
+                        }
+                        else if (kLow.EndsWith(".context_length") && (t == 4 || t == 5 || t == 10))
+                        {
+                            meta.ContextLength = t == 10 ? (int)Math.Min(int.MaxValue, br.ReadUInt64()) : (t == 4 ? (int)br.ReadUInt32() : br.ReadInt32());
+                        }
+                        else if (kLow.EndsWith(".block_count") && (t == 4 || t == 5))
+                        {
+                            meta.BlockCount = t == 4 ? (int)br.ReadUInt32() : br.ReadInt32();
+                        }
+                        else if (kLow.EndsWith(".expert_count") && (t == 4 || t == 5))
+                        {
+                            meta.ExpertCount = t == 4 ? (int)br.ReadUInt32() : br.ReadInt32();
+                        }
+                        else if (kLow.EndsWith(".full_attention_interval") && (t == 4 || t == 5))
+                        {
+                            int interval = t == 4 ? (int)br.ReadUInt32() : br.ReadInt32();
+                            if (interval > 1) meta.IsHybridKv = true;
+                        }
+                        else if (kLow.EndsWith(".sliding_window") && (t == 4 || t == 5))
+                        {
+                            int swa = t == 4 ? (int)br.ReadUInt32() : br.ReadInt32();
+                            if (swa > 0) meta.IsHybridKv = true;
+                        }
+                        else if (kLow == "tokenizer.chat_template" && t == 8)
+                        {
+                            string tpl = ReadGgufString(br);
+                            string tplLow = tpl.ToLowerInvariant();
+                            meta.HasThinkingTemplate = tplLow.Contains("enable_thinking") || tplLow.Contains("<think>") || tplLow.Contains("thought");
+                            meta.HasReasoningEffort = tplLow.Contains("reasoning_effort");
+                        }
+                        else
+                        {
+                            SkipGgufValue(br, t);
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            string archLow = (meta.Arch ?? "").ToLowerInvariant();
+            string nameLow = (meta.Name ?? "").ToLowerInvariant();
+            if (archLow.Contains("qwen4") || nameLow.Contains("qwen4"))
+            {
+                meta.HasMtp = true;
+            }
+            return meta;
+        }
+    }
+}

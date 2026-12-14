@@ -1,0 +1,17 @@
+# Runtime user data, chat history, configs, WebView2 profile & logs
+data/
+*.log
+*.tmp
+
+# Installer build staging & release binaries (publish LlamaPulse-Setup.exe via GitHub Releases)
+.installer_stage/
+payload.zip
+LlamaPulse.exe
+LlamaPulse-Setup.exe
+
+# OS / IDE metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+.vs/
+*.user

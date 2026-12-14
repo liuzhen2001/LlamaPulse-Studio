@@ -1,0 +1,1067 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LlamaPulse</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%232a257a'/%3E%3Cstop offset='54%25' stop-color='%236366f1'/%3E%3Cstop offset='100%25' stop-color='%2306b6d4'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='2' y='2' width='60' height='60' rx='15' fill='url(%23g)'/%3E%3Cpath d='M10 36.5h9l6-16 8 26.5 6.5-17 5 6.5H55' fill='none' stroke='%23ffffff' stroke-width='5' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpath d='M46.5 9c.3 4.8 2.7 7.2 7.5 7.5-4.8.3-7.2 2.7-7.5 7.5-.3-4.8-2.7-7.2-7.5-7.5 4.8-.3 7.2-2.7 7.5-7.5z' fill='%23f0f9ff'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Minimal Antigravity-Style Top Header -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="btnToggleSidebar" class="icon-btn" title="收起/展开历史会话">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="18" rx="3"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
+        </button>
+
+        <div class="brand">
+          <svg class="brand-mark" width="21" height="21" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+            <defs>
+              <linearGradient id="lpBrandGrad" x1="4" y1="4" x2="60" y2="60" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#3730a3"/>
+                <stop offset="52%" stop-color="#6366f1"/>
+                <stop offset="100%" stop-color="#06b6d4"/>
+              </linearGradient>
+            </defs>
+            <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#lpBrandGrad)"/>
+            <path d="M10 36.5H19L25 20.5L33 47L39.5 30L44.5 36.5H54.5" stroke="#ffffff" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M46.5 9.5C46.8 14.3 49.2 16.7 54 17C49.2 17.3 46.8 19.7 46.5 24.5C46.2 19.7 43.8 17.3 39 17C43.8 16.7 46.2 14.3 46.5 9.5Z" fill="#f0f9ff"/>
+            <circle cx="15.5" cy="18" r="2.2" fill="#bae6fd" fill-opacity="0.85"/>
+          </svg>
+          <span class="brand-name">LlamaPulse</span>
+        </div>
+
+        <div class="engine-badge is-clickable" id="enginePill" data-state="stopped" title="点击立即加载当前所选模型">
+          <span class="status-dot"></span>
+          <span id="engineStatusText">待命 · 未加载模型</span>
+        </div>
+
+        <button id="btnSleepEngine" class="btn-subtle btn-release hidden" title="立即卸载当前模型，1秒释放全部显存">
+          释放显存
+        </button>
+      </div>
+
+      <div class="topbar-right">
+        <div class="hw-strip">
+          <div class="hw-chip" id="vramChip" title="显卡专用显存实时占用">
+            <span class="hw-k">VRAM</span>
+            <span class="hw-v" id="vramText">-- / --G</span>
+            <div class="mini-bar"><div class="mini-fill fill-vram" id="vramBar"></div></div>
+          </div>
+
+          <div class="hw-chip" id="gpuCoreChip" title="显卡核心温度 / 实时功耗 / 利用率">
+            <span class="hw-k" id="gpuShortLabel">GPU</span>
+            <span class="hw-v" id="gpuCoreText">--°C · --W</span>
+            <div class="mini-bar"><div class="mini-fill fill-gpu" id="gpuUtilBar"></div></div>
+          </div>
+
+          <div class="hw-chip" title="系统物理内存占用">
+            <span class="hw-k">RAM</span>
+            <span class="hw-v" id="ramText">-- / --G</span>
+            <div class="mini-bar"><div class="mini-fill fill-ram" id="ramBar"></div></div>
+          </div>
+
+          <div class="hw-chip" title="llama.cpp 引擎 KV 缓存槽位驻留上下文">
+            <span class="hw-k">KV 槽</span>
+            <span class="hw-v" id="kvSlotText">0 / 64K</span>
+            <div class="mini-bar"><div class="mini-fill fill-kv" id="kvSlotBar"></div></div>
+          </div>
+        </div>
+
+        <div class="topbar-actions">
+          <button id="btnThemeToggle" class="icon-btn" title="切换外观主题 (8 套)">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="13.5" cy="6.5" r=".8" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".8" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".8" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".8" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.9 0 1.6-.7 1.6-1.6 0-.4-.2-.8-.4-1.1-.3-.3-.4-.7-.4-1.1 0-.9.7-1.6 1.6-1.6H16c3.3 0 6-2.7 6-6 0-5-4.5-8.6-10-8.6z"/></svg>
+          </button>
+          <button id="btnOpenSettingsTop" class="icon-btn" title="打开设置 (模型目录 / 硬件参数 / 采样偏好)">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          </button>
+          <button id="btnToggleInspector" class="icon-btn active" title="收起/展开右侧 llama 遥测与日志面板">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="18" rx="3"/><line x1="15" y1="3" x2="15" y2="21"/></svg>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Main 3-Column Workspace -->
+    <div class="workbench">
+      <!-- Left Sidebar: Conversations & Settings Trigger -->
+      <aside class="sidebar" id="sidebar">
+        <div class="sidebar-top">
+          <button id="btnNewChat" class="btn-new-chat">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            <span>新建对话</span>
+          </button>
+          <button id="btnTokenStatsNav" class="sidebar-nav-btn">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+            <span>Token 统计</span>
+          </button>
+        </div>
+
+        <div class="sidebar-section-label">历史对话</div>
+        <div class="chat-list" id="chatList"></div>
+
+        <div class="sidebar-bottom">
+          <button id="btnOpenSettingsSide" class="sidebar-settings-btn" title="打开设置">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            <span class="s-title">设置</span>
+          </button>
+        </div>
+      </aside>
+
+      <!-- Center: Antigravity Chat Stage -->
+      <main class="chat-stage" id="chatStage">
+        <div class="messages-viewport" id="messagesViewport">
+          <!-- Clean Antigravity Empty Draft State -->
+          <div class="welcome-hero" id="welcomeHero">
+            <div class="ag-orb">
+              <svg width="46" height="46" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+                <defs>
+                  <linearGradient id="lpHeroGrad" x1="4" y1="4" x2="60" y2="60" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stop-color="#312e81"/>
+                    <stop offset="52%" stop-color="#6366f1"/>
+                    <stop offset="100%" stop-color="#06b6d4"/>
+                  </linearGradient>
+                </defs>
+                <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#lpHeroGrad)"/>
+                <path d="M10 36.5H19L25 20.5L33 47L39.5 30L44.5 36.5H54.5" stroke="#67e8f9" stroke-opacity="0.38" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+                <path d="M10 36.5H19L25 20.5L33 47L39.5 30L44.5 36.5H54.5" stroke="#ffffff" stroke-width="4.8" stroke-linecap="round" stroke-linejoin="round"/>
+                <path d="M46.5 9.5C46.8 14.3 49.2 16.7 54 17C49.2 17.3 46.8 19.7 46.5 24.5C46.2 19.7 43.8 17.3 39 17C43.8 16.7 46.2 14.3 46.5 9.5Z" fill="#f0f9ff"/>
+                <circle cx="15.5" cy="18" r="2" fill="#bae6fd" fill-opacity="0.82"/>
+              </svg>
+            </div>
+            <h1>有什么可以帮你？</h1>
+            <p class="hero-sub" id="heroSubHint">当前处于零显存待命状态 · 在下方选择模型并发送第一条消息即可自动加载</p>
+
+            <div class="engine-setup-card hidden" id="engineMissingBanner">
+              <div class="esc-head">
+                <span class="esc-badge">⚠️ 未检测到推理引擎</span>
+                <span class="esc-title">未找到 llama-server.exe</span>
+              </div>
+              <p class="esc-desc" id="heroMissingDirDesc">当前目录尚未安装 llama.cpp 推理引擎。可直接一键下载官方 Windows 版本，或在设置中选择已有目录。</p>
+              <div class="esc-actions">
+                <button type="button" id="btnQuickDownloadEngine" class="btn-solid">⬇ 一键下载 llama-server.exe</button>
+                <button type="button" id="btnOpenEngineDirSettings" class="btn-subtle">📁 在设置中选择目录...</button>
+                <button type="button" id="btnCancelHeroDownload" class="btn-subtle hidden">取消下载</button>
+              </div>
+              <div class="dl-progress-wrap hidden" id="heroDlProgressWrap">
+                <div class="dl-progress-track"><div class="dl-progress-fill" id="heroDlProgressFill" style="width:0%"></div></div>
+                <div class="dl-progress-text" id="heroDlStatusText">准备下载...</div>
+              </div>
+            </div>
+
+            <div class="starter-row">
+              <button class="ag-chip" data-prompt="请用现代 HTML5 Canvas + JS 写一个霓虹打砖块单文件小游戏，代码可以直接运行。">
+                💻 编写 Canvas 小游戏
+              </button>
+              <button class="ag-chip" data-prompt="画一个带流畅踩踏与车轮旋转动画的鹈鹕骑自行车动态 SVG。">
+                🎨 动态 SVG 矢量动画
+              </button>
+              <button class="ag-chip" data-prompt="桌上有三个不透明盒子，分别贴着“全是红球”、“全是蓝球”、“一红一蓝”，但所有标签全都贴错了。最少摸几次能100%确定每个盒子里的球？">
+                🧠 逻辑推理测试
+              </button>
+              <button class="ag-chip" data-prompt="__IMAGE_DEMO__">
+                🖼️ 上传 / 粘贴图片分析
+              </button>
+            </div>
+          </div>
+
+          <div class="messages-list" id="messagesList"></div>
+        </div>
+
+        <!-- Drag & Drop Attachment Overlay -->
+        <div class="drop-overlay hidden" id="dropOverlay">
+          <div class="drop-box">松开鼠标添加图片或文件至当前对话</div>
+        </div>
+
+        <!-- Antigravity-Style Floating Composer -->
+        <div class="composer-outer">
+          <div class="composer-card">
+            <div class="attachment-strip hidden" id="attachmentStrip"></div>
+
+            <textarea
+              id="chatInput"
+              rows="1"
+              placeholder="输入消息，首次发送将自动加载所选模型（支持 Ctrl+V 粘贴截图）..."
+            ></textarea>
+
+            <!-- Antigravity Bottom Control Bar inside Composer -->
+            <div class="composer-footer">
+              <div class="composer-left-controls">
+                <!-- Add Attachments (+ Popover: Image / File / Code Project) -->
+                <div class="ag-attach-dropdown" id="attachDropdown">
+                  <button type="button" class="ag-icon-pill" id="btnAttachTrigger" title="添加图片、文件或代码工程">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                  </button>
+                  <div class="ag-attach-popover hidden" id="attachPopover">
+                    <button type="button" class="ag-attach-item" id="btnPickImages">
+                      <span class="ag-att-ico">🖼️</span>
+                      <div><div class="ag-opt-title">上传图片</div><div class="ag-opt-meta">支持视觉识图 · 也可 Ctrl+V 粘贴</div></div>
+                    </button>
+                    <button type="button" class="ag-attach-item" id="btnPickFiles">
+                      <span class="ag-att-ico">📄</span>
+                      <div><div class="ag-opt-title">上传文件 / 文档</div><div class="ag-opt-meta">代码、TXT、MD、JSON、CSV、Word、Excel</div></div>
+                    </button>
+                    <button type="button" class="ag-attach-item" id="btnPickProject">
+                      <span class="ag-att-ico">📁</span>
+                      <div><div class="ag-opt-title">添加代码工程 / 文件夹</div><div class="ag-opt-meta">自动生成目录树并读取核心源码</div></div>
+                    </button>
+                  </div>
+                </div>
+                <input type="file" id="fileInput" accept="image/*" multiple class="hidden" />
+                <input type="file" id="docFileInput" accept=".txt,.md,.markdown,.json,.csv,.tsv,.log,.xml,.yaml,.yml,.toml,.ini,.env,.js,.jsx,.ts,.tsx,.py,.cs,.cpp,.c,.h,.hpp,.java,.go,.rs,.rb,.php,.html,.htm,.css,.scss,.less,.sql,.sh,.bat,.ps1,.vue,.svelte,.docx,.xlsx" multiple class="hidden" />
+
+                <!-- Antigravity Custom Model Picker Popover -->
+                <div class="ag-model-dropdown" id="modelDropdown">
+                  <button type="button" class="ag-model-trigger" id="btnModelTrigger" title="点击切换模型（发送消息时按需加载）">
+                    <span class="model-dot" id="composerModelDot" data-loaded="false"></span>
+                    <span class="ag-model-label" id="composerModelLabel">Qwen4-35B-A3B</span>
+                    <svg class="ag-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="6 9 12 15 18 9"/></svg>
+                  </button>
+
+                  <div class="ag-model-popover hidden" id="modelPopover">
+                    <div class="ag-popover-header">
+                      <span>选择模型</span>
+                      <button type="button" id="btnRescanModels" class="ag-popover-action" title="重新扫描模型目录">↻ 刷新列表</button>
+                    </div>
+                    <div class="ag-model-list" id="modelPopoverList"></div>
+                    <div class="ag-popover-footer">
+                      <button type="button" id="btnPopoverSettings" class="ag-popover-settings">📁 管理模型目录...</button>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Thinking Strength Popover (4 Tiers) -->
+                <div class="ag-think-dropdown" id="thinkDropdown">
+                  <button type="button" id="btnThinkTrigger" class="ag-pill-toggle active" title="切换思考强度（即时生效，无需重载模型）">
+                    <span id="thinkTriggerLabel">思考 · 标准</span>
+                    <svg class="ag-chevron" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="6 9 12 15 18 9"/></svg>
+                  </button>
+
+                  <div class="ag-think-popover hidden" id="thinkPopover">
+                    <div class="ag-popover-header"><span>思考强度 (原生优先 · 自动配额兜底)</span></div>
+                    <div class="ag-think-option" data-level="off">
+                      <div><div class="ag-opt-title">关闭思考</div><div class="ag-opt-meta">直接输出答案，首字最快</div></div>
+                      <span class="ag-opt-check"></span>
+                    </div>
+                    <div class="ag-think-option" data-level="low">
+                      <div><div class="ag-opt-title">快速 · low <span class="ag-opt-tag" id="optBudgetLow">1.4K</span></div><div class="ag-opt-meta">轻量构思，适合问答与联网总结</div></div>
+                      <span class="ag-opt-check"></span>
+                    </div>
+                    <div class="ag-think-option selected" data-level="medium">
+                      <div><div class="ag-opt-title">标准 · high <span class="ag-opt-tag" id="optBudgetMedium">3.8K</span></div><div class="ag-opt-meta">均衡推理，日常编程与分析推荐</div></div>
+                      <span class="ag-opt-check">✓</span>
+                    </div>
+                    <div class="ag-think-option" data-level="high">
+                      <div><div class="ag-opt-title">深度 · xhigh <span class="ag-opt-tag" id="optBudgetHigh">7.7K</span></div><div class="ag-opt-meta">深度长考，复杂算法与精细画图</div></div>
+                      <span class="ag-opt-check"></span>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Live Web Search Toggle Pill -->
+                <button type="button" id="btnToggleWeb" class="ag-pill-toggle ag-web-pill" title="开启后模型会自动联网检索最新网页资讯并附带来源">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+                  <span>联网</span>
+                </button>
+              </div>
+
+              <div class="composer-right-controls">
+                <!-- Context Remaining Quota Pill + Refresh -->
+                <div class="quota-pill" id="composerQuotaPill" title="当前对话上下文剩余可用 Token 额度">
+                  <div class="quota-ring-wrap">
+                    <svg class="quota-ring" width="14" height="14" viewBox="0 0 24 24">
+                      <circle class="ring-bg" cx="12" cy="12" r="9" fill="none" stroke-width="3"></circle>
+                      <circle class="ring-fg" id="composerQuotaArc" cx="12" cy="12" r="9" fill="none" stroke-width="3" stroke-dasharray="56.55" stroke-dashoffset="0"></circle>
+                    </svg>
+                  </div>
+                  <span id="composerQuotaText"><span class="quota-prefix">剩余 </span>100%</span>
+                  <button type="button" id="btnRefreshQuota" class="quota-refresh-btn" title="刷新剩余额度与实时状态">
+                    <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+                  </button>
+                </div>
+
+                <button id="btnSend" class="ag-send-btn" title="发送 (Enter)">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
+                </button>
+                <button id="btnStopGen" class="ag-stop-btn hidden" title="停止生成">
+                  <span class="stop-square"></span>
+                </button>
+              </div>
+            </div>
+          </div>
+          <div class="composer-subbar">
+            <span id="liveStreamHint">待命中 · 发送消息自动加载模型</span>
+            <span class="api-mini-link" id="btnCopyApi" title="点击复制本地 OpenAI 兼容接口地址">API: 127.0.0.1:8088/v1</span>
+          </div>
+        </div>
+      </main>
+
+      <!-- Center Alternate View: Antigravity-Style Token Analytics Page -->
+      <section class="token-stats-view hidden" id="tokenStatsView">
+        <div class="ts-container">
+          <div class="ts-head-row">
+            <div>
+              <div class="ts-title-line">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--indigo)" stroke-width="2"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+                <h1>Token 统计</h1>
+              </div>
+              <p class="ts-subtitle">本地离线聚合解析历史会话遥测记录 · 精确追踪每次推理的输入、缓存复用、思考与吐字速度</p>
+            </div>
+            <div class="ts-head-actions">
+              <span class="ts-date-filter-chip hidden" id="tsDateFilterChip"></span>
+              <button type="button" class="btn-subtle" id="btnBackToChat">← 返回对话</button>
+            </div>
+          </div>
+
+          <div class="ts-filter-bar">
+            <div class="ts-pill-group" id="tsRangeGroup">
+              <button type="button" class="ts-pill" data-range="today">今天</button>
+              <button type="button" class="ts-pill" data-range="7">7天</button>
+              <button type="button" class="ts-pill active" data-range="30">30天</button>
+              <button type="button" class="ts-pill" data-range="90">90天</button>
+              <button type="button" class="ts-pill" data-range="all">全部</button>
+            </div>
+
+            <div class="ts-pill-group" id="tsMetricGroup">
+              <button type="button" class="ts-pill active" data-metric="total">总 Token</button>
+              <button type="button" class="ts-pill" data-metric="net">净增消耗</button>
+              <button type="button" class="ts-pill" data-metric="calls">调用次数</button>
+            </div>
+          </div>
+
+          <!-- 4 KPI Cards -->
+          <div class="ts-kpi-grid">
+            <div class="ts-kpi-card">
+              <div class="ts-kpi-label">总消耗 Token</div>
+              <div class="ts-kpi-main">
+                <span class="ts-kpi-val" id="tsKpiTotal">0</span>
+                <span class="ts-kpi-tag" id="tsKpiSpeedTag">-- tok/s</span>
+              </div>
+              <div class="ts-kpi-sub" id="tsKpiTotalSub">新输入 0 · 缓存 0 · 输出 0</div>
+            </div>
+
+            <div class="ts-kpi-card">
+              <div class="ts-kpi-label">平均缓存命中率</div>
+              <div class="ts-kpi-main">
+                <span class="ts-kpi-val text-emerald" id="tsKpiCachePct">0%</span>
+              </div>
+              <div class="ts-kpi-sub" id="tsKpiCacheSub">总输入 0 · 思考 0 · 正文 0</div>
+            </div>
+
+            <div class="ts-kpi-card">
+              <div class="ts-kpi-label">活跃天数 &amp; 单日峰值</div>
+              <div class="ts-kpi-main">
+                <span class="ts-kpi-val" id="tsKpiActiveDays">0</span>
+                <span class="ts-kpi-unit" id="tsKpiDaysWindow">/ 30 天</span>
+              </div>
+              <div class="ts-kpi-sub" id="tsKpiPeakSub">峰值 0</div>
+            </div>
+
+            <div class="ts-kpi-card">
+              <div class="ts-kpi-label">归因覆盖范围</div>
+              <div class="ts-kpi-main">
+                <span class="ts-kpi-val" id="tsKpiChats">0</span>
+                <span class="ts-kpi-unit">个会话</span>
+              </div>
+              <div class="ts-kpi-sub" id="tsKpiScopeSub">共 0 次推理 · MTP 平均 --%</div>
+            </div>
+          </div>
+
+          <!-- Daily Trend (Contribution Grid / 14-day Bar Chart) -->
+          <div class="ts-card">
+            <div class="ts-card-head">
+              <div>
+                <div class="ts-card-title">每日消耗趋势</div>
+                <div class="ts-card-sub" id="tsTrendSub">近 26 周共活跃 0 天（点击方格可筛选单日统计）</div>
+              </div>
+              <div class="ts-pill-group" id="tsChartModeGroup">
+                <button type="button" class="ts-pill active" data-cmode="grid">贡献网格</button>
+                <button type="button" class="ts-pill" data-cmode="bars">近 14 天</button>
+              </div>
+            </div>
+
+            <div id="tsHeatmapWrap" class="ts-heatmap-wrap"></div>
+            <div id="tsBarsWrap" class="ts-bars-wrap hidden"></div>
+
+            <div class="ts-trend-footer">
+              <span id="tsStreakText">连续活跃 0 天 · 单日最高 0</span>
+              <div class="ts-heat-legend">
+                <span>少</span>
+                <i class="hm-cell lvl-0"></i>
+                <i class="hm-cell lvl-1"></i>
+                <i class="hm-cell lvl-2"></i>
+                <i class="hm-cell lvl-3"></i>
+                <i class="hm-cell lvl-4"></i>
+                <span>多</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Breakdown Tabs (Models / Conversations / Modes) -->
+          <div class="ts-card">
+            <div class="ts-breakdown-head">
+              <div class="ts-tab-strip" id="tsBreakdownTabs">
+                <button type="button" class="ts-tab active" data-btab="models">按模型分布</button>
+                <button type="button" class="ts-tab" data-btab="chats">会话排行</button>
+                <button type="button" class="ts-tab" data-btab="modes">推理与加速分布</button>
+              </div>
+              <div class="ts-legend-inline">
+                <span><i class="dot dot-indigo"></i>新输入</span>
+                <span><i class="dot dot-emerald"></i>缓存命中</span>
+                <span><i class="dot dot-amber"></i>输出(含思考)</span>
+              </div>
+            </div>
+
+            <div class="ts-breakdown-list" id="tsBreakdownList"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Inspector: Pure Llama Telemetry & Logs -->
+      <aside class="inspector" id="inspector">
+        <div class="inspector-tabs">
+          <button class="tab-btn active" data-tab="telemetry">遥测剖析</button>
+          <button class="tab-btn" data-tab="logs">底层日志</button>
+        </div>
+
+        <!-- TAB 1: Telemetry -->
+        <div class="tab-pane active" id="tab-telemetry">
+          <!-- Context Quota & Session Token Summary Card -->
+          <div class="panel-card">
+            <div class="card-title-row">
+              <span>上下文剩余额度 & Token 统计</span>
+              <div class="card-title-right">
+                <span class="accent-num" id="panelQuotaPct">100% 剩余</span>
+                <button type="button" id="btnRefreshQuotaPanel" class="quota-refresh-btn" title="立即刷新额度与实时状态">
+                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+                </button>
+              </div>
+            </div>
+            <div class="quota-bar-track">
+              <div class="quota-bar-used" id="panelQuotaUsedBar" style="width:0%"></div>
+            </div>
+            <div class="kv-meta-list">
+              <div class="kv-row"><span>剩余可用额度</span><strong class="text-emerald" id="panelQuotaRemain">65,536 tokens</strong></div>
+              <div class="kv-row"><span>当前对话已用</span><strong id="panelQuotaUsed">0 / 65,536 tokens</strong></div>
+              <div class="kv-row"><span>本会话累计生成</span><strong id="panelSessionOut">0 tokens (0 轮)</strong></div>
+            </div>
+          </div>
+
+          <!-- Latest Turn Deep Breakdown -->
+          <div class="panel-card" id="lastTurnCard">
+            <div class="card-title-row">
+              <span>最新一轮 llama 推理剖析</span>
+              <span class="mini-tag" id="lastTurnTimeBadge">等待推理</span>
+            </div>
+
+            <div class="telemetry-grid">
+              <div class="tele-stat">
+                <div class="tele-label">生成速度</div>
+                <div class="tele-value text-emerald" id="tGenSpeed">--</div>
+              </div>
+              <div class="tele-stat">
+                <div class="tele-label">预填充速度</div>
+                <div class="tele-value text-indigo" id="tPromptSpeed">--</div>
+              </div>
+              <div class="tele-stat">
+                <div class="tele-label">首字延迟 (TTFT)</div>
+                <div class="tele-value" id="tTtft">--</div>
+              </div>
+              <div class="tele-stat">
+                <div class="tele-label">MTP 投机命中</div>
+                <div class="tele-value text-amber" id="tMtpRate">--</div>
+              </div>
+            </div>
+
+            <div class="breakdown-block">
+              <div class="breakdown-header">
+                <span>KV 缓存命中率</span>
+                <strong id="tCacheRateText">--% (0 / 0 tok)</strong>
+              </div>
+              <div class="stacked-bar">
+                <div class="seg seg-emerald" id="barCacheHit" style="width:0%" title="KV 缓存直接复用的 Token"></div>
+                <div class="seg seg-indigo" id="barPromptNew" style="width:0%" title="本轮新计算的输入 Token"></div>
+              </div>
+              <div class="breakdown-sub" id="tLcpText">前缀匹配相似度 (LCP): --</div>
+            </div>
+
+            <div class="breakdown-block">
+              <div class="breakdown-header">
+                <span>单轮输出结构</span>
+                <strong id="tOutTotalText">0 tok</strong>
+              </div>
+              <div class="stacked-bar">
+                <div class="seg seg-purple" id="barThinkTok" style="width:0%" title="深度思考 Token"></div>
+                <div class="seg seg-amber" id="barAnswerTok" style="width:0%" title="正式回答 Token"></div>
+              </div>
+              <div class="breakdown-sub" id="tOutSplitText">思考: 0 tok · 正文: 0 tok · 图复用: --</div>
+            </div>
+          </div>
+
+          <!-- Speed & GPU Curves -->
+          <div class="panel-card">
+            <div class="card-title-row">
+              <span>吞吐速度曲线 (tok/s)</span>
+              <span class="accent-num" id="latestSpeedBadge">-- tok/s</span>
+            </div>
+            <canvas id="speedChart" width="316" height="80" class="spark-canvas"></canvas>
+            <div class="chart-legend">
+              <span><i class="dot dot-emerald"></i>生成 (tok/s)</span>
+              <span><i class="dot dot-indigo"></i>预填充 (tok/s)</span>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div class="card-title-row">
+              <span id="gpuChartTitle">GPU 显存与功耗实时监控</span>
+              <span class="muted-num" id="latestPowerBadge">-- W</span>
+            </div>
+            <canvas id="gpuChart" width="316" height="80" class="spark-canvas"></canvas>
+            <div class="chart-legend">
+              <span><i class="dot dot-indigo"></i>显存 (%)</span>
+              <span id="gpuPowerLegend"><i class="dot dot-amber"></i>功耗 (%)</span>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div class="card-title-row">
+              <span>引擎实例与休眠计时</span>
+              <span class="mini-tag" id="slotStateBadge">未加载</span>
+            </div>
+            <div class="kv-meta-list">
+              <div class="kv-row"><span>当前已加载模型</span><strong id="infoLoadedModel">无 (0 显存)</strong></div>
+              <div class="kv-row"><span>槽位 #0 已驻留</span><strong id="infoSlotPast">0 tokens</strong></div>
+              <div class="kv-row"><span>闲置自动休眠</span><strong id="infoIdleTimer">15 分钟无操作释放显存</strong></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 2: Live Logs -->
+        <div class="tab-pane log-pane" id="tab-logs">
+          <div class="log-toolbar">
+            <div class="log-filters">
+              <button class="filter-pill active" data-filter="all">全部</button>
+              <button class="filter-pill" data-filter="timing">计时</button>
+              <button class="filter-pill" data-filter="slot">缓存</button>
+              <button class="filter-pill" data-filter="warn">警告</button>
+            </div>
+            <button id="btnClearLogs" class="link-btn">清空</button>
+          </div>
+          <div class="log-console" id="logConsole"></div>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- Antigravity-Style Settings Modal -->
+  <div class="modal-backdrop hidden" id="settingsModal">
+    <div class="settings-dialog">
+      <aside class="settings-nav">
+        <div class="settings-nav-title">设置</div>
+        <button class="s-nav-btn active" data-spane="models">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+          <span>模型与引擎</span>
+        </button>
+        <button class="s-nav-btn" data-spane="engine">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/><line x1="20" y1="9" x2="23" y2="9"/><line x1="20" y1="14" x2="23" y2="14"/><line x1="1" y1="9" x2="4" y2="9"/><line x1="1" y1="14" x2="4" y2="14"/></svg>
+          <span>硬件与推理</span>
+        </button>
+        <button class="s-nav-btn" data-spane="sampling">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+          <span>对话与采样</span>
+        </button>
+        <button class="s-nav-btn" data-spane="general">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span>常规与数据</span>
+        </button>
+        <button class="s-nav-btn" data-spane="about">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+          <span>关于</span>
+        </button>
+      </aside>
+
+      <div class="settings-body">
+        <div class="settings-header">
+          <h2 id="settingsPaneTitle">模型与引擎</h2>
+          <button id="btnCloseSettings" class="icon-btn" title="关闭">✕</button>
+        </div>
+
+        <!-- Pane 1: Models & Engine Setup -->
+        <div class="s-pane active" id="spane-models">
+          <div class="s-card">
+            <div class="s-card-title">本地目录配置</div>
+            <div class="s-group">
+              <div class="s-label-row">
+                <label class="s-label">模型存放根目录</label>
+                <span class="scan-summary" id="scanSummaryText">已识别 1 个可用模型</span>
+              </div>
+              <div class="input-with-btn">
+                <input type="text" id="inpModelsRoot" class="s-input" placeholder="例如 D:\LLM\models" title="放入 .gguf 模型及可选 mmproj 文件后会自动扫描识别" />
+                <button id="btnBrowseModelsDir" class="btn-subtle">浏览...</button>
+              </div>
+            </div>
+
+            <div class="s-group">
+              <div class="s-label-row">
+                <label class="s-label">llama.cpp 引擎目录</label>
+                <span class="scan-summary" id="llamaDirStatus">正在检测...</span>
+              </div>
+              <div class="input-with-btn">
+                <input type="text" id="inpLlamaDir" class="s-input" placeholder="D:\LLM\llama-cpp" title="包含 llama-server.exe 与运行库的目录" />
+                <button type="button" id="btnBrowseLlamaDir" class="btn-subtle">浏览...</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="s-card">
+            <div class="s-card-title">在线获取 / 更新引擎</div>
+            <div class="engine-dl-row">
+              <select id="selEngineBackend" class="s-select">
+                <option value="cuda13">NVIDIA CUDA 13.x (RTX 40/50 · 推荐)</option>
+                <option value="cuda12">NVIDIA CUDA 12.4 (旧版 N 卡驱动)</option>
+                <option value="vulkan">Vulkan 通用 GPU 加速 (~39MB)</option>
+                <option value="cpu">纯 CPU 兼容版 (~25MB)</option>
+              </select>
+              <button type="button" id="btnDownloadEngine" class="btn-solid">⬇ 一键下载 / 更新</button>
+              <button type="button" id="btnCancelDownloadEngine" class="btn-subtle hidden">取消</button>
+            </div>
+            <div class="dl-progress-wrap hidden" id="dlProgressWrap">
+              <div class="dl-progress-track"><div class="dl-progress-fill" id="dlProgressFill" style="width:0%"></div></div>
+              <div class="dl-progress-text" id="dlStatusText">准备中...</div>
+            </div>
+          </div>
+
+          <div class="s-card">
+            <div class="s-card-title">服务端口与启动策略</div>
+            <div class="s-row-2">
+              <div class="s-group">
+                <label class="s-label">本地引擎端口</label>
+                <input type="number" id="inpLlamaPort" class="s-input" value="8088" min="1024" max="65535" />
+              </div>
+              <div class="s-group">
+                <label class="s-label">启动软件时行为</label>
+                <select id="selAutoStart" class="s-select">
+                  <option value="false" selected>按需加载 (推荐 · 零显存待命)</option>
+                  <option value="true">启动即加载上次模型</option>
+                </select>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Pane 2: Hardware & Inference -->
+        <div class="s-pane" id="spane-engine">
+          <div class="model-bind-bar">
+            <span class="model-bind-info">🔗 当前独立绑定：<strong id="bindModelNameEngine">--</strong></span>
+            <button type="button" id="btnResetModelEngine" class="link-btn" title="读取当前模型 GGUF 架构与本机显存/CPU 自动计算最优硬件参数">✨ 恢复该模型智能推荐</button>
+          </div>
+
+          <div class="s-card">
+            <div class="s-label-row">
+              <span class="s-card-title" style="margin:0;">上下文与 KV 缓存精度</span>
+              <span class="mini-tag" id="ctxSizeHuman">64K</span>
+            </div>
+            <div class="ctx-chip-row" id="ctxPresetRow">
+              <button type="button" class="ctx-chip" data-ctx="65536">64K</button>
+              <button type="button" class="ctx-chip" data-ctx="131072">128K</button>
+              <button type="button" class="ctx-chip" data-ctx="262144">256K</button>
+              <button type="button" class="ctx-chip" data-ctx="393216">384K</button>
+              <button type="button" class="ctx-chip" data-ctx="524288">512K</button>
+              <button type="button" class="ctx-chip" data-ctx="1048576">1M</button>
+              <button type="button" class="ctx-chip ctx-chip-custom" id="btnCtxCustom" data-ctx="custom">自定义</button>
+              <div class="ctx-custom-inline hidden" id="ctxCustomInline">
+                <input type="number" id="numCtxCustomK" class="ctx-custom-input" min="4" step="8" placeholder="如 300" />
+                <span class="ctx-custom-unit">K</span>
+              </div>
+            </div>
+            <div class="s-row-3">
+              <div class="s-group">
+                <label class="s-label" title="精确控制模型上下文上限 (-c)，支持点击上方自定义直接填 K 值，或在此输入任意 token 数（无硬上限）">上下文上限 (-c)</label>
+                <input type="number" id="numCtxSize" class="s-input" min="2048" step="1024" value="65536" />
+              </div>
+              <div class="s-group">
+                <label class="s-label" title="Key 缓存精度 (-ctk)：Key 对推理精度更敏感，高上下文推荐 q8_0 或 f16">KV-Key 精度</label>
+                <select id="selCacheTypeK" class="s-select">
+                  <option value="f16">f16 (无损)</option>
+                  <option value="bf16">bf16 (原生)</option>
+                  <option value="q8_0" selected>q8_0 (省显存无损 · 推荐)</option>
+                  <option value="q5_1">q5_1 (中等压缩)</option>
+                  <option value="q5_0">q5_0 (较高压缩)</option>
+                  <option value="q4_0">q4_0 (极限压缩)</option>
+                </select>
+              </div>
+              <div class="s-group">
+                <label class="s-label" title="Value 缓存精度 (-ctv)：V 对量化容忍度更高，q8_0 几乎无损，超长上下文可降至 q4_0">KV-Value 精度</label>
+                <select id="selCacheTypeV" class="s-select">
+                  <option value="f16">f16 (无损)</option>
+                  <option value="bf16">bf16 (原生)</option>
+                  <option value="q8_0" selected>q8_0 (省显存无损 · 推荐)</option>
+                  <option value="q5_1">q5_1 (中等压缩)</option>
+                  <option value="q5_0">q5_0 (较高压缩)</option>
+                  <option value="q4_0">q4_0 (极限压缩)</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <div class="s-card">
+            <div class="s-card-title">GPU / MoE 混合卸载与批处理</div>
+            <div class="s-row-2">
+              <div class="s-group">
+                <label class="s-label" title="智能自适应 (--fit on) 会自动按显存余量最大化分配 GPU 层；手动模式 (-ngl) 可自行指定卸载层数">显存分配策略</label>
+                <select id="selFitMode" class="s-select">
+                  <option value="auto" selected>智能自适应 (--fit on · 推荐)</option>
+                  <option value="manual">手动控制层数 (-ngl)</option>
+                </select>
+              </div>
+              <div class="s-group" id="grpFitTarget">
+                <label class="s-label" id="lblFitTarget" title="给 GPU 预留的安全显存余量 (--fit-target MiB)，其余显存自动全部塞满模型与 KV">GPU 显存余量 (MiB)</label>
+                <input type="number" id="numFitTarget" class="s-input" min="0" step="128" value="1024" />
+              </div>
+              <div class="s-group hidden" id="grpGpuLayers">
+                <label class="s-label" title="手动卸载到 GPU 的层数 (-ngl)，填 all 表示全放 GPU，或填具体层数如 28">GPU 层数 (-ngl)</label>
+                <input type="text" id="inpGpuLayers" class="s-input" value="all" placeholder="all 或数字如 32" />
+              </div>
+            </div>
+
+            <div class="s-row-2">
+              <div class="s-group">
+                <label class="s-label" title="强制将前 N 层 MoE 专家权重放在系统内存 (-ncmoe)，-1 为自动，0 为不强制">CPU MoE 专家层 (-ncmoe)</label>
+                <input type="number" id="numCpuMoe" class="s-input" min="-1" value="-1" />
+              </div>
+              <div class="s-group">
+                <label class="s-label" title="在显存中为 CPU 专家权重开辟热缓存 (--moe-cache-mib)，0 表示关闭，高显存显卡可自由设置更大值">MoE 显存缓存 (MiB)</label>
+                <input type="number" id="numMoeCacheMiB" class="s-input" min="0" step="256" value="0" />
+              </div>
+            </div>
+
+            <div class="s-row-3">
+              <div class="s-group">
+                <label class="s-label" title="逻辑批大小 (-b)，高显存 GPU 可填 2048 / 4096 / 8192 等任意更大值提升预填充吞吐">Batch (-b)</label>
+                <input type="number" id="selBatchSize" class="s-input" list="batchSizeList" min="64" step="256" value="2048" />
+                <datalist id="batchSizeList">
+                  <option value="512"></option>
+                  <option value="1024"></option>
+                  <option value="2048"></option>
+                  <option value="4096"></option>
+                  <option value="8192"></option>
+                  <option value="16384"></option>
+                </datalist>
+              </div>
+              <div class="s-group">
+                <label class="s-label" title="物理微批大小 (-ub)，可下拉选常用档位或直接输入任意数值（引擎会自动保证 ≤ Batch）">uBatch (-ub)</label>
+                <input type="number" id="selUbatchSize" class="s-input" list="ubatchSizeList" min="64" step="128" value="512" />
+                <datalist id="ubatchSizeList">
+                  <option value="256"></option>
+                  <option value="512"></option>
+                  <option value="1024"></option>
+                  <option value="2048"></option>
+                  <option value="4096"></option>
+                  <option value="8192"></option>
+                </datalist>
+              </div>
+              <div class="s-group">
+                <label class="s-label" title="限制发送给模型的多轮历史对话数量，可大幅节省上下文与预填充时间">携带历史轮数</label>
+                <select id="selHistoryRounds" class="s-select">
+                  <option value="0" selected>全量上下文</option>
+                  <option value="6">最近 6 轮</option>
+                  <option value="12">最近 12 轮</option>
+                  <option value="20">最近 20 轮</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="s-row-2">
+              <div class="s-group">
+                <label class="s-label" id="lblCpuThreads" title="生成阶段 CPU 线程数 (-t)，MoE 模型建议设为物理核心数，高核数工作站无上限">生成线程 (-t)</label>
+                <input type="number" id="numThreads" class="s-input" min="1" value="8" />
+              </div>
+              <div class="s-group">
+                <label class="s-label" title="预填充阶段批处理线程数 (-tb)，0 表示与 -t 相同，高核数 CPU 可自由设置更大值">批处理线程 (-tb)</label>
+                <input type="number" id="numThreadsBatch" class="s-input" min="0" value="0" />
+              </div>
+            </div>
+          </div>
+
+          <div class="s-card">
+            <div class="s-card-title">加速开关与自定义启动参数</div>
+            <div class="s-checks">
+              <div class="chk-row-split">
+                <label class="chk-row" title="针对 Qwen4 等带 MTP 头的模型开启多步投机解码，生成速度提升显著">
+                  <input type="checkbox" id="chkMtp" checked />
+                  <span>启用 MTP 投机解码加速</span>
+                </label>
+                <div class="s-inline-pair">
+                  <span class="s-desc">步数</span>
+                  <input type="number" id="selMtpDraftMax" class="s-input-mini" min="1" step="1" value="1" title="MTP 投机草稿步数 (--spec-draft-n-max)，默认 1，可自由输入更大步数" />
+                </div>
+              </div>
+              <label class="chk-row" title="开启 Flash Attention 以大幅降低长上下文显存占用并提速">
+                <input type="checkbox" id="chkFlashAttn" checked />
+                <span>启用 Flash Attention (-fa on)</span>
+              </label>
+              <label class="chk-row" title="将 KV 缓存尽量保留在 GPU 显存中；取消勾选相当于 --no-kv-offload，可在极端超长上下文下省显存但大幅降速">
+                <input type="checkbox" id="chkKvOffload" checked />
+                <span>KV 缓存驻留显存 (关闭即 --no-kv-offload)</span>
+              </label>
+              <label class="chk-row" title="当对话超出上下文上限时自动平滑裁剪最旧 KV 槽位而不报错中断">
+                <input type="checkbox" id="chkContextShift" />
+                <span>启用 Context Shift 超长上下文自动滑窗</span>
+              </label>
+              <label class="chk-row" title="自动加载模型目录下的 mmproj-*.gguf 以支持图片分析">
+                <input type="checkbox" id="chkVision" checked />
+                <span>自动挂载 mmproj 多模态识图模块</span>
+              </label>
+            </div>
+
+            <div class="s-group" style="margin-top:4px;">
+              <label class="s-label" title="追加任意原生 llama-server CLI 参数，例如 -ot per_layer_token_embd=CPU 或 --mlock">额外 CLI 参数 (高级覆盖)</label>
+              <input type="text" id="inpExtraArgs" class="s-input s-mono" placeholder="例如 -ot per_layer_token_embd=CPU --mlock" />
+            </div>
+
+            <div class="s-group">
+              <div class="s-label-row">
+                <span class="s-label">实时命令行预览</span>
+                <button type="button" id="btnCopyCmdPreview" class="link-btn">复制命令</button>
+              </div>
+              <div class="cmd-preview-box" id="cmdPreviewBox">llama-server.exe ...</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Pane 3: Dialogue & Sampling -->
+        <div class="s-pane" id="spane-sampling">
+          <div class="model-bind-bar">
+            <span class="model-bind-info">🔗 当前独立绑定：<strong id="bindModelNameSampling">--</strong></span>
+            <span class="s-desc">切换模型时自动独立保存与载入</span>
+          </div>
+
+          <div class="s-card">
+            <div class="s-label-row">
+              <span class="s-card-title" style="margin:0;">场景采样预设</span>
+              <button id="btnResetSampling" class="link-btn">恢复官方推荐</button>
+            </div>
+            <div class="preset-row">
+              <button type="button" class="s-preset-btn" data-preset="precise" title="Temperature 0.2 · Top-P 0.85：适合代码生成、严谨分析">🎯 精准编程</button>
+              <button type="button" class="s-preset-btn" data-preset="balanced" title="Temperature 1.0 · Top-P 0.95：官方日常通用推荐">⚖️ 官方均衡</button>
+              <button type="button" class="s-preset-btn" data-preset="creative" title="Temperature 1.15 · Min-P 0.05：适合头脑风暴与文本创作">✨ 创意写作</button>
+            </div>
+          </div>
+
+          <div class="s-card">
+            <div class="s-card-title">微调参数</div>
+            <div class="s-row-3">
+              <div class="s-group">
+                <div class="slider-top"><span>Temperature</span><strong id="valTemp">1.00</strong></div>
+                <input type="range" id="rngTemp" min="0" max="2" step="0.05" value="1.0" />
+              </div>
+              <div class="s-group">
+                <div class="slider-top"><span>Top-P</span><strong id="valTopP">0.95</strong></div>
+                <input type="range" id="rngTopP" min="0.05" max="1" step="0.01" value="0.95" />
+              </div>
+              <div class="s-group">
+                <div class="slider-top"><span>Top-K</span><strong id="valTopK">20</strong></div>
+                <input type="range" id="rngTopK" min="0" max="100" step="1" value="20" />
+              </div>
+            </div>
+
+            <div class="s-row-3">
+              <div class="s-group">
+                <div class="slider-top"><span>Min-P</span><strong id="valMinP">0.00</strong></div>
+                <input type="range" id="rngMinP" min="0" max="0.5" step="0.01" value="0.0" />
+              </div>
+              <div class="s-group">
+                <div class="slider-top"><span>重复惩罚</span><strong id="valRepPen">1.00</strong></div>
+                <input type="range" id="rngRepPen" min="1.0" max="1.4" step="0.02" value="1.0" />
+              </div>
+              <div class="s-group">
+                <div class="slider-top">
+                  <span title="单次回答最大生成 Token 数（含思考+正文），可拖动滑块或直接在右侧输入框填写任意更大值">单次最大输出</span>
+                  <input type="number" id="numMaxTok" class="slider-num-input" min="256" step="1024" value="32768" />
+                </div>
+                <input type="range" id="rngMaxTok" min="1024" max="65536" step="1024" value="32768" />
+              </div>
+            </div>
+
+            <div class="s-row-3">
+              <div class="s-group">
+                <div class="slider-top"><span title="Presence Penalty：对已出现过的词施加一次惩罚，降低车轱辘话">Presence</span><strong id="valPresPen">0.00</strong></div>
+                <input type="range" id="rngPresPen" min="0" max="2" step="0.05" value="0.0" />
+              </div>
+              <div class="s-group">
+                <div class="slider-top"><span title="Frequency Penalty：按词出现频次惩罚，减少局部高频重复">Frequency</span><strong id="valFreqPen">0.00</strong></div>
+                <input type="range" id="rngFreqPen" min="0" max="2" step="0.05" value="0.0" />
+              </div>
+              <div class="s-group">
+                <div class="slider-top"><span title="DRY 抗复读倍率 (0 为关闭，建议 0.8)：精准抑制长文本循环复读">DRY 抗复读</span><strong id="valDryMult">0.00</strong></div>
+                <input type="range" id="rngDryMult" min="0" max="1.5" step="0.05" value="0.0" />
+              </div>
+            </div>
+
+            <div class="s-row-2" style="align-items:center;">
+              <div class="s-group">
+                <label class="s-label" title="固定非负整数可复现相同回答；-1 表示每次随机">随机种子 (Seed · -1 随机)</label>
+                <input type="number" id="numSeed" class="s-input" value="-1" min="-1" max="2147483647" />
+              </div>
+              <div class="s-group">
+                <label class="s-label">非线性思考配额预览</label>
+                <div class="dynamic-budget-box" id="dynamicBudgetPreview">快速 1.4K · 标准 3.8K · 深度 7.7K</div>
+              </div>
+            </div>
+
+            <div class="s-group">
+              <label class="s-label" title="遇到这些字符串时立即截断停止输出，多个请用逗号或换行分隔">自定义停止词 (Stop Sequences)</label>
+              <input type="text" id="inpStopSeq" class="s-input s-mono" placeholder="可选，多个用英文逗号分隔，如 <|im_end|>, END" />
+            </div>
+          </div>
+
+          <div class="s-card">
+            <div class="s-card-title">全局系统提示词 (System Prompt)</div>
+            <textarea id="txtSystemPrompt" rows="2" class="s-textarea" placeholder="默认留空以获得最快首字响应，或填写全局人设/输出规范..."></textarea>
+          </div>
+        </div>
+
+        <!-- Pane 4: General & Data -->
+        <div class="s-pane" id="spane-general">
+          <div class="s-card">
+            <div class="s-label-row">
+              <span class="s-card-title" style="margin:0;">外观主题</span>
+              <span class="mini-tag" id="settingsThemeBadge">极夜深空</span>
+            </div>
+            <div class="theme-gallery-grid" id="settingsThemeGrid"></div>
+          </div>
+
+          <div class="s-card">
+            <div class="s-card-title">交互与代码显示</div>
+            <div class="s-row-2">
+              <div class="s-group">
+                <label class="s-label">发送消息快捷键</label>
+                <select id="selSendShortcut" class="s-select">
+                  <option value="enter" selected>Enter 发送 · Shift+Enter 换行</option>
+                  <option value="shift_enter">Enter 换行 · Shift+Enter 发送</option>
+                </select>
+              </div>
+              <div class="s-group">
+                <label class="s-label">长代码块自动折叠</label>
+                <select id="selCodeCollapse" class="s-select">
+                  <option value="18" selected>超过 18 行自动折叠 (推荐)</option>
+                  <option value="1">所有代码块默认折叠</option>
+                  <option value="0">不自动折叠</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <div class="s-card">
+            <div class="s-card-title">生命周期与显存回收</div>
+            <div class="s-row-2">
+              <div class="s-group">
+                <label class="s-label">闲置自动释放显存</label>
+                <select id="selIdleSleep" class="s-select">
+                  <option value="0">不自动休眠</option>
+                  <option value="5">闲置 5 分钟释放</option>
+                  <option value="10">闲置 10 分钟释放</option>
+                  <option value="15" selected>闲置 15 分钟释放</option>
+                  <option value="30">闲置 30 分钟释放</option>
+                </select>
+              </div>
+              <div class="s-group">
+                <label class="s-label">关闭主窗口时</label>
+                <select id="selCloseAction" class="s-select">
+                  <option value="exit" selected>退出并立即释放全部显存</option>
+                  <option value="tray">最小化到右下角托盘</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <div class="s-card">
+            <div class="s-card-title">对话数据与备份</div>
+            <div class="s-action-row">
+              <button type="button" id="btnExportChats" class="btn-subtle">📤 导出全部对话 (JSON)</button>
+              <button type="button" id="btnClearAllChats" class="btn-subtle btn-danger-ghost">🗑️ 清空历史对话</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Pane 5: About -->
+        <div class="s-pane" id="spane-about">
+          <div class="s-card about-hero-card">
+            <div class="about-hero-top">
+              <svg class="about-logo" width="48" height="48" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+                <defs>
+                  <linearGradient id="lpAboutGrad" x1="4" y1="4" x2="60" y2="60" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stop-color="#312e81"/>
+                    <stop offset="52%" stop-color="#6366f1"/>
+                    <stop offset="100%" stop-color="#06b6d4"/>
+                  </linearGradient>
+                </defs>
+                <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#lpAboutGrad)"/>
+                <path d="M10 36.5H19L25 20.5L33 47L39.5 30L44.5 36.5H54.5" stroke="#ffffff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+                <path d="M46.5 9.5C46.8 14.3 49.2 16.7 54 17C49.2 17.3 46.8 19.7 46.5 24.5C46.2 19.7 43.8 17.3 39 17C43.8 16.7 46.2 14.3 46.5 9.5Z" fill="#f0f9ff"/>
+                <circle cx="15.5" cy="18" r="2" fill="#bae6fd" fill-opacity="0.85"/>
+              </svg>
+              <div class="about-hero-text">
+                <div class="about-title-row">
+                  <h3>LlamaPulse Studio</h3>
+                  <span class="about-ver-pill">v1.0.0</span>
+                </div>
+                <p class="about-tagline">轻量原生 Windows 本地大模型工作台 · 基于 C# + WebView2 + llama.cpp</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="s-card">
+            <div class="s-card-title">当前运行环境</div>
+            <div class="about-kv-list">
+              <div class="about-kv-row"><span>图形处理器 (GPU)</span><strong id="aboutGpuInfo">检测中...</strong></div>
+              <div class="about-kv-row"><span>处理器与内存</span><strong id="aboutCpuRamInfo">检测中...</strong></div>
+              <div class="about-kv-row"><span>本地 OpenAI 兼容接口</span><strong class="s-mono" id="aboutApiInfo">http://127.0.0.1:8088/v1</strong></div>
+              <div class="about-kv-row"><span>已识别本地模型</span><strong id="aboutModelsCount">0 个</strong></div>
+              <div class="about-kv-row"><span>架构与协议</span><strong>Native C# (.NET) + WebView2 · MIT License</strong></div>
+            </div>
+          </div>
+
+          <div class="s-card">
+            <div class="s-card-title">快速上手与开源致谢</div>
+            <p class="about-desc">
+              安装后只需两步即可开始对话：在「模型与引擎」中一键下载 <code>llama-server.exe</code>，并将任意 GGUF 模型放入模型目录，发消息时即按需自动加载、闲置自动释放显存。
+            </p>
+            <div class="about-links">
+              <a class="btn-subtle about-link-btn" href="https://github.com/ggml-org/llama.cpp/releases" target="_blank" rel="noopener noreferrer">↗ llama.cpp 官方引擎</a>
+              <a class="btn-subtle about-link-btn" href="https://modelscope.cn/organization/unsloth" target="_blank" rel="noopener noreferrer">↗ ModelScope (Unsloth GGUF)</a>
+              <a class="btn-subtle about-link-btn" href="https://huggingface.co/unsloth" target="_blank" rel="noopener noreferrer">↗ Hugging Face (Unsloth)</a>
+            </div>
+          </div>
+        </div>
+
+        <div class="settings-footer">
+          <span class="s-save-hint" id="settingsSaveHint">保存后生效</span>
+          <div class="s-footer-btns">
+            <button id="btnCancelSettings" class="btn-subtle">取消</button>
+            <button id="btnSaveSettings" class="btn-solid">保存设置</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Theme Switcher Popover -->
+  <div class="theme-popover hidden" id="themePopover"></div>
+
+  <!-- Custom Message Right-Click Context Menu -->
+  <div class="ag-context-menu hidden" id="msgContextMenu"></div>
+
+  <!-- Image Lightbox -->
+  <div class="lightbox hidden" id="lightbox">
+    <img id="lightboxImg" src="" alt="preview" />
+  </div>
+
+  <!-- Unified Custom Tooltip -->
+  <div class="ag-tooltip" id="agTooltip" role="tooltip" aria-hidden="true"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
