@@ -1,0 +1,12 @@
+using System.Reflection;
+using System.Runtime.InteropServices;
+
+[assembly: AssemblyTitle("LlamaPulse Studio Setup")]
+[assembly: AssemblyDescription("Installer and Uninstaller for LlamaPulse Studio")]
+[assembly: AssemblyCompany("LlamaPulse")]
+[assembly: AssemblyProduct("LlamaPulse Studio")]
+[assembly: AssemblyCopyright("Copyright (c) 2026 LlamaPulse Contributors")]
+[assembly: ComVisible(false)]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyInformationalVersion("1.1.0")]

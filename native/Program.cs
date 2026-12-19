@@ -145,10 +145,40 @@ namespace LlamaPulseNative
                     catch { }
                 };
 
+                core.NavigationStarting += (s, args) =>
+                {
+                    try
+                    {
+                        if (string.IsNullOrEmpty(args.Uri) || string.Equals(args.Uri, "about:blank", StringComparison.OrdinalIgnoreCase))
+                            return;
+                        Uri target;
+                        if (Uri.TryCreate(args.Uri, UriKind.Absolute, out target) &&
+                            target.Scheme == Uri.UriSchemeHttp &&
+                            target.Port == appPort &&
+                            (string.Equals(target.Host, "127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
+                             string.Equals(target.Host, "localhost", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            return;
+                        }
+                    }
+                    catch { }
+                    args.Cancel = true;
+                };
+
                 core.WebMessageReceived += (s, args) =>
                 {
                     try
                     {
+                        Uri srcUri;
+                        if (string.IsNullOrEmpty(args.Source) ||
+                            !Uri.TryCreate(args.Source, UriKind.Absolute, out srcUri) ||
+                            srcUri.Scheme != Uri.UriSchemeHttp ||
+                            srcUri.Port != appPort ||
+                            (!string.Equals(srcUri.Host, "127.0.0.1", StringComparison.OrdinalIgnoreCase) &&
+                             !string.Equals(srcUri.Host, "localhost", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            return;
+                        }
                         string raw = args.WebMessageAsJson;
                         if (string.IsNullOrEmpty(raw)) return;
                         var msg = JsonHelper.DeserializeDict(raw);
@@ -301,6 +331,26 @@ namespace LlamaPulseNative
             catch { }
         }
 
+        private static int FindAvailablePort(int preferredPort)
+        {
+            for (int p = preferredPort; p < preferredPort + 20; p++)
+            {
+                try
+                {
+                    var probe = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, p);
+                    probe.Start();
+                    probe.Stop();
+                    return p;
+                }
+                catch { }
+            }
+            var anyProbe = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+            anyProbe.Start();
+            int assigned = ((System.Net.IPEndPoint)anyProbe.LocalEndpoint).Port;
+            anyProbe.Stop();
+            return assigned;
+        }
+
         private static string GenerateTokenHex(int numBytes)
         {
             byte[] buf = new byte[numBytes];
@@ -324,7 +374,8 @@ namespace LlamaPulseNative
 
             appDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\', '/');
             launchToken = GenerateTokenHex(24);
-            Log("Main started (Pure Native C# + WebView2)");
+            appPort = FindAvailablePort(17880);
+            Log("Main started (Pure Native C# + WebView2, port=" + appPort + ")");
 
             bool createdNew;
             singleMutex = new Mutex(true, @"Local\LlamaPulseStudioSingleton", out createdNew);

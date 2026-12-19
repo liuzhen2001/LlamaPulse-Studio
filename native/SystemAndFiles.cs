@@ -133,6 +133,7 @@ namespace LlamaPulseNative
         private static readonly HashSet<string> ProjectIgnoreDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "node_modules", ".git", ".svn", ".hg", ".vs", ".vscode", ".idea",
+            ".aws", ".azure", ".kube", ".docker", ".ssh", ".gnupg",
             "dist", "build", "out", "target", "bin", "obj", "__pycache__",
             ".venv", "venv", "env", ".next", '.'.ToString() + "nuxt", ".cache", "coverage",
             "webview2-profile", "window-profile", "logs", "tmp", ".gradle"
@@ -228,13 +229,34 @@ namespace LlamaPulseNative
             return string.IsNullOrEmpty(s) ? fullName : s;
         }
 
+        private static string ResolveNvidiaSmiPath()
+        {
+            try
+            {
+                string sysRoot = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+                if (!string.IsNullOrEmpty(sysRoot))
+                {
+                    string p1 = Path.Combine(sysRoot, "System32", "nvidia-smi.exe");
+                    if (File.Exists(p1)) return p1;
+                }
+                string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+                if (!string.IsNullOrEmpty(pf))
+                {
+                    string p2 = Path.Combine(pf, "NVIDIA Corporation", "NVSMI", "nvidia-smi.exe");
+                    if (File.Exists(p2)) return p2;
+                }
+            }
+            catch { }
+            return "nvidia-smi";
+        }
+
         public static Dictionary<string, object> QueryNvidiaSmi()
         {
             try
             {
                 var psi = new ProcessStartInfo
                 {
-                    FileName = "nvidia-smi",
+                    FileName = ResolveNvidiaSmiPath(),
                     Arguments = "--query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu,power.draw,power.limit --format=csv,noheader,nounits",
                     UseShellExecute = false,
                     RedirectStandardOutput = true,
@@ -244,8 +266,10 @@ namespace LlamaPulseNative
                 using (var p = Process.Start(psi))
                 {
                     if (p == null) return null;
-                    string stdout = p.StandardOutput.ReadToEnd();
+                    var readTask = p.StandardOutput.ReadToEndAsync();
                     if (!p.WaitForExit(2000)) { try { p.Kill(); } catch { } return null; }
+                    if (!readTask.Wait(500)) return null;
+                    string stdout = readTask.Result;
                     if (p.ExitCode != 0 || string.IsNullOrWhiteSpace(stdout)) return null;
                     string firstLine = stdout.Trim().Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)[0];
                     string[] parts = firstLine.Split(',');
@@ -405,6 +429,47 @@ namespace LlamaPulseNative
             }
         }
 
+        private const int MaxOfficeZipEntries = 200;
+        private const int MaxOfficeEntryBytes = 16 * 1024 * 1024;
+        private const long MaxOfficeTotalBytes = 32L * 1024 * 1024;
+
+        private static byte[] ReadStreamWithLimit(Stream s, int maxBytes, ref long cumulativeBytes, long maxTotalBytes)
+        {
+            using (var ms = new MemoryStream())
+            {
+                byte[] buf = new byte[16384];
+                int read;
+                while ((read = s.Read(buf, 0, buf.Length)) > 0)
+                {
+                    if (ms.Length + read > maxBytes)
+                        throw new InvalidDataException("Office XML entry exceeds safety limit");
+                    if (cumulativeBytes + read > maxTotalBytes)
+                        throw new InvalidDataException("Office XML total extracted size exceeds safety limit");
+                    ms.Write(buf, 0, read);
+                    cumulativeBytes += read;
+                }
+                return ms.ToArray();
+            }
+        }
+
+        private static XmlDocument LoadXmlSafe(byte[] xmlBytes)
+        {
+            var settings = new XmlReaderSettings
+            {
+                DtdProcessing = DtdProcessing.Prohibit,
+                XmlResolver = null,
+                MaxCharactersInDocument = 16000000
+            };
+            using (var ms = new MemoryStream(xmlBytes))
+            using (var reader = XmlReader.Create(ms, settings))
+            {
+                var doc = new XmlDocument();
+                doc.XmlResolver = null;
+                doc.Load(reader);
+                return doc;
+            }
+        }
+
         public static string ExtractOfficeXmlNative(byte[] bytes, string ext)
         {
             try
@@ -412,17 +477,22 @@ namespace LlamaPulseNative
                 using (var ms = new MemoryStream(bytes))
                 using (var zip = new ZipArchive(ms, ZipArchiveMode.Read))
                 {
+                    if (zip.Entries.Count > MaxOfficeZipEntries) return "";
+                    long totalExtracted = 0;
+
                     if (ext == ".docx")
                     {
                         var entry = zip.GetEntry("word/document.xml");
                         if (entry == null) return "";
-                        using (var sr = new StreamReader(entry.Open(), Encoding.UTF8))
+                        byte[] xmlBytes;
+                        using (var s = entry.Open())
                         {
-                            string xml = sr.ReadToEnd();
-                            string txt = xml.Replace("</w:p>", "\n").Replace("<w:tab/>", "\t");
-                            txt = Regex.Replace(txt, "<[^>]+>", "");
-                            return WebUtility.HtmlDecode(txt).Trim();
+                            xmlBytes = ReadStreamWithLimit(s, MaxOfficeEntryBytes, ref totalExtracted, MaxOfficeTotalBytes);
                         }
+                        string xml = Encoding.UTF8.GetString(xmlBytes);
+                        string txt = xml.Replace("</w:p>", "\n").Replace("<w:tab/>", "\t");
+                        txt = Regex.Replace(txt, "<[^>]+>", "");
+                        return WebUtility.HtmlDecode(txt).Trim();
                     }
                     else if (ext == ".xlsx")
                     {
@@ -430,8 +500,12 @@ namespace LlamaPulseNative
                         var ssEntry = zip.GetEntry("xl/sharedStrings.xml");
                         if (ssEntry != null)
                         {
-                            var doc = new XmlDocument();
-                            using (var s = ssEntry.Open()) doc.Load(s);
+                            byte[] ssBytes;
+                            using (var s = ssEntry.Open())
+                            {
+                                ssBytes = ReadStreamWithLimit(s, MaxOfficeEntryBytes, ref totalExtracted, MaxOfficeTotalBytes);
+                            }
+                            var doc = LoadXmlSafe(ssBytes);
                             var sis = doc.GetElementsByTagName("si");
                             foreach (XmlNode si in sis) sharedStrings.Add(si.InnerText ?? "");
                         }
@@ -441,8 +515,12 @@ namespace LlamaPulseNative
                         {
                             if (!Regex.IsMatch(ent.FullName, @"^xl/worksheets/sheet\d+\.xml$", RegexOptions.IgnoreCase)) continue;
                             sb.AppendLine("--- " + ent.Name + " ---");
-                            var wdoc = new XmlDocument();
-                            using (var s = ent.Open()) wdoc.Load(s);
+                            byte[] wsBytes;
+                            using (var s = ent.Open())
+                            {
+                                wsBytes = ReadStreamWithLimit(s, MaxOfficeEntryBytes, ref totalExtracted, MaxOfficeTotalBytes);
+                            }
+                            var wdoc = LoadXmlSafe(wsBytes);
                             var rows = wdoc.GetElementsByTagName("row");
                             foreach (XmlNode row in rows)
                             {
@@ -484,7 +562,8 @@ namespace LlamaPulseNative
         {
             if (nameLow == ".env" || nameLow.StartsWith(".env.")) return true;
             if (Regex.IsMatch(nameLow, @"\.(pem|key|p12|pfx|kdbx|crt|jks|keystore)$", RegexOptions.IgnoreCase)) return true;
-            if (Regex.IsMatch(nameLow, @"^(id_rsa|id_ed25519|id_ecdsa|\.npmrc|\.pypirc|\.netrc|\.htpasswd)", RegexOptions.IgnoreCase)) return true;
+            if (Regex.IsMatch(nameLow, @"^(id_rsa|id_ed25519|id_ecdsa|\.npmrc|\.pypirc|\.netrc|\.htpasswd|\.git-credentials|\.dockerconfigjson|kubeconfig|credentials?|secrets?|passwords?|passwd|chats\.json|\.tokens)$", RegexOptions.IgnoreCase)) return true;
+            if (Regex.IsMatch(nameLow, @"token.*\.(json|txt|cfg|ini|ya?ml)$", RegexOptions.IgnoreCase)) return true;
             return false;
         }
 
@@ -522,6 +601,12 @@ namespace LlamaPulseNative
                 Regex.IsMatch(lowRoot, @"^c:\\(windows|program files|program files \(x86\)|programdata)(\\|$)", RegexOptions.IgnoreCase))
             {
                 throw new Exception("为保障系统安全，禁止将磁盘根目录或系统目录作为代码工程扫描");
+            }
+            string appDataDir = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "data")).TrimEnd('\\') + "\\";
+            string resolvedRootWithSep = resolvedRoot.TrimEnd('\\') + "\\";
+            if (resolvedRootWithSep.StartsWith(appDataDir, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new Exception("为保障隐私安全，禁止将本应用的数据目录作为代码工程扫描");
             }
 
             string projectName = Path.GetFileName(resolvedRoot.TrimEnd('\\', '/'));
@@ -661,8 +746,9 @@ namespace LlamaPulseNative
             return Encoding.UTF8.GetString(bytes);
         }
 
-        private static void SkipGgufValue(BinaryReader br, uint valType)
+        private static void SkipGgufValue(BinaryReader br, uint valType, int depth = 0)
         {
+            if (depth > 8) throw new InvalidDataException("GGUF array nesting too deep");
             switch (valType)
             {
                 case 0: case 1: case 7: br.ReadByte(); break;
@@ -673,7 +759,7 @@ namespace LlamaPulseNative
                     uint elemType = br.ReadUInt32();
                     ulong count = br.ReadUInt64();
                     if (count > 2000000) throw new InvalidDataException("GGUF array too large");
-                    for (ulong i = 0; i < count; i++) SkipGgufValue(br, elemType);
+                    for (ulong i = 0; i < count; i++) SkipGgufValue(br, elemType, depth + 1);
                     break;
                 case 10: case 11: case 12: br.ReadUInt64(); break;
                 default: throw new InvalidDataException("Unknown GGUF type " + valType);

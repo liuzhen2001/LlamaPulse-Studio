@@ -194,6 +194,31 @@ namespace LlamaPulseNative
             lock (logLock) logHistory.Clear();
         }
 
+        private string GetRecentErrorTail(int maxLines = 4)
+        {
+            var picked = new List<string>();
+            lock (logLock)
+            {
+                for (int i = logHistory.Count - 1; i >= 0 && picked.Count < maxLines; i--)
+                {
+                    var entry = logHistory[i];
+                    string text = JsonHelper.GetStr(entry, "text");
+                    if (string.IsNullOrWhiteSpace(text)) continue;
+                    if (text.StartsWith("[LlamaPulse]", StringComparison.Ordinal)) continue;
+                    string lvl = JsonHelper.GetStr(entry, "level");
+                    if (lvl == "error" || lvl == "warn" || picked.Count < 2)
+                    {
+                        picked.Add(text);
+                    }
+                }
+            }
+            if (picked.Count == 0) return "";
+            picked.Reverse();
+            string joined = string.Join(" | ", picked.ToArray());
+            if (joined.Length > 280) joined = joined.Substring(0, 280) + "...";
+            return joined;
+        }
+
         public Dictionary<string, object> GetHwStatsSnapshot()
         {
             lock (stateLock) return JsonHelper.CloneDict(lastHwStats);
@@ -345,14 +370,87 @@ namespace LlamaPulseNative
             }
         }
 
-        private static string QuoteArg(string a)
+        private static readonly HashSet<string> BlockedExtraArgFlags = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            if (string.IsNullOrEmpty(a)) return "\"\"";
-            if (a.IndexOfAny(new[] { ' ', '\t', '"' }) >= 0)
+            "--host", "--port", "--api-key", "-m", "--model", "--mmproj",
+            "--rpc", "--path", "--ssl-key-file", "--ssl-cert-file"
+        };
+
+        public static List<string> FindBlockedExtraArgs(string raw)
+        {
+            var blocked = new List<string>();
+            if (string.IsNullOrWhiteSpace(raw)) return blocked;
+            var tokens = SplitExtraArgs(raw);
+            for (int i = 0; i < tokens.Count; i++)
             {
-                return "\"" + a.Replace("\"", "\\\"") + "\"";
+                string t = tokens[i];
+                int eqIdx = t.IndexOf('=');
+                string flag = eqIdx > 0 ? t.Substring(0, eqIdx) : t;
+                if (BlockedExtraArgFlags.Contains(flag))
+                {
+                    if (!blocked.Contains(flag)) blocked.Add(flag);
+                }
             }
-            return a;
+            return blocked;
+        }
+
+        private static List<string> StripBlockedExtraArgs(List<string> parsedArgs)
+        {
+            var safe = new List<string>();
+            if (parsedArgs == null) return safe;
+            for (int i = 0; i < parsedArgs.Count; i++)
+            {
+                string t = parsedArgs[i];
+                int eqIdx = t.IndexOf('=');
+                string flag = eqIdx > 0 ? t.Substring(0, eqIdx) : t;
+                if (BlockedExtraArgFlags.Contains(flag))
+                {
+                    // Also skip its separate value token when written as "--flag value"
+                    if (eqIdx < 0 && i + 1 < parsedArgs.Count && !parsedArgs[i + 1].StartsWith("-", StringComparison.Ordinal))
+                    {
+                        i++;
+                    }
+                    continue;
+                }
+                safe.Add(t);
+            }
+            return safe;
+        }
+
+        public static string QuoteArg(string a)
+        {
+            if (a == null || a.Length == 0) return "\"\"";
+            if (a.IndexOfAny(new[] { ' ', '\t', '\n', '\v', '"' }) < 0) return a;
+
+            var sb = new StringBuilder();
+            sb.Append('"');
+            for (int i = 0; i < a.Length; i++)
+            {
+                int backslashes = 0;
+                while (i < a.Length && a[i] == '\\')
+                {
+                    backslashes++;
+                    i++;
+                }
+
+                if (i == a.Length)
+                {
+                    sb.Append('\\', backslashes * 2);
+                    break;
+                }
+                else if (a[i] == '"')
+                {
+                    sb.Append('\\', backslashes * 2 + 1);
+                    sb.Append('"');
+                }
+                else
+                {
+                    sb.Append('\\', backslashes);
+                    sb.Append(a[i]);
+                }
+            }
+            sb.Append('"');
+            return sb.ToString();
         }
 
         private static List<string> SplitExtraArgs(string raw)
@@ -446,10 +544,7 @@ namespace LlamaPulseNative
                 "--top-k", JsonHelper.GetInt(samp, "topK", 20).ToString(CultureInfo.InvariantCulture),
                 "--min-p", JsonHelper.GetDouble(samp, "minP", 0.0).ToString(CultureInfo.InvariantCulture),
                 "--metrics",
-                "--slots",
-                "--api-key", LlamaApiKey,
-                "--host", "127.0.0.1",
-                "--port", JsonHelper.GetInt(cfg, "llamaPort", 8088).ToString(CultureInfo.InvariantCulture)
+                "--slots"
             });
 
             int nCpuMoe = JsonHelper.GetInt(cfg, "nCpuMoe", -1);
@@ -489,8 +584,16 @@ namespace LlamaPulseNative
             string extraArgs = JsonHelper.GetStr(cfg, "extraArgs");
             if (!string.IsNullOrWhiteSpace(extraArgs))
             {
-                args.AddRange(SplitExtraArgs(extraArgs));
+                args.AddRange(StripBlockedExtraArgs(SplitExtraArgs(extraArgs)));
             }
+
+            // Security order defense: always bind host/port/api-key last so nothing can override them
+            args.AddRange(new[]
+            {
+                "--api-key", LlamaApiKey,
+                "--host", "127.0.0.1",
+                "--port", JsonHelper.GetInt(cfg, "llamaPort", 8088).ToString(CultureInfo.InvariantCulture)
+            });
             return args;
         }
 
@@ -633,15 +736,33 @@ namespace LlamaPulseNative
             child.ErrorDataReceived += (s, e) => { if (!string.IsNullOrEmpty(e.Data)) PushLog(e.Data, "stderr"); };
             child.Exited += (s, e) =>
             {
+                bool crashedWhileRunning = false;
+                string crashMsg = "";
                 lock (stateLock)
                 {
                     if (llamaProc == child)
                     {
                         llamaProc = null;
+                        loadedModelPath = "";
                         int code = 0;
                         try { code = child.ExitCode; } catch { }
-                        earlyExitMsg = "引擎进程退出 (code=" + code + ")";
+                        if (engineState == "running")
+                        {
+                            crashedWhileRunning = true;
+                            crashMsg = "引擎意外退出 (code=" + code + ")";
+                        }
+                        else
+                        {
+                            earlyExitMsg = "引擎进程退出 (code=" + code + ")";
+                        }
                     }
+                }
+                if (crashedWhileRunning)
+                {
+                    string tail = GetRecentErrorTail(3);
+                    string fullMsg = string.IsNullOrEmpty(tail) ? crashMsg : (crashMsg + "：" + tail);
+                    PushLog("[LlamaPulse] " + fullMsg + "，发送消息时将自动重新加载", "error");
+                    SetEngineState("error", fullMsg);
                 }
             };
 
@@ -665,11 +786,14 @@ namespace LlamaPulseNative
                 {
                     if (llamaProc == null || llamaProc != child)
                     {
+                        string baseErr = !string.IsNullOrEmpty(earlyExitMsg) ? earlyExitMsg : (!string.IsNullOrEmpty(engineError) ? engineError : "引擎启动意外中断");
+                        string tail = GetRecentErrorTail(3);
+                        string fullErr = string.IsNullOrEmpty(tail) ? baseErr : (baseErr + "：" + tail);
                         return new AttemptResult
                         {
                             Ok = false,
                             EarlyExit = true,
-                            Error = !string.IsNullOrEmpty(earlyExitMsg) ? earlyExitMsg : (!string.IsNullOrEmpty(engineError) ? engineError : "引擎启动意外中断")
+                            Error = fullErr
                         };
                     }
                 }
@@ -700,7 +824,11 @@ namespace LlamaPulseNative
             }
 
             await StopEngineAsync("timeout").ConfigureAwait(false);
-            return new AttemptResult { Ok = false, TimedOut = true, Error = "引擎启动超时 (超过 90 秒)" };
+            string timeoutTail = GetRecentErrorTail(3);
+            string timeoutErr = string.IsNullOrEmpty(timeoutTail)
+                ? "引擎启动超时 (超过 90 秒)"
+                : ("引擎启动超时 (超过 90 秒)：" + timeoutTail);
+            return new AttemptResult { Ok = false, TimedOut = true, Error = timeoutErr };
         }
 
         public async Task StopEngineAsync(string reason = "manual")

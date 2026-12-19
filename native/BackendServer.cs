@@ -172,7 +172,7 @@ namespace LlamaPulseNative
 
         private bool HasValidAuth(HttpListenerRequest req)
         {
-            if (string.IsNullOrEmpty(authToken)) return true;
+            if (string.IsNullOrEmpty(authToken)) return false;
             string hdr = req.Headers["X-LP-Token"] ?? "";
             if (TimingSafeEqual(hdr, authToken)) return true;
             var cookie = req.Cookies["lp_sid"];
@@ -492,6 +492,19 @@ namespace LlamaPulseNative
                 if (method == "POST" && path == "/api/config")
                 {
                     var body = ReadJsonBody(req);
+                    if (body.ContainsKey("extraArgs"))
+                    {
+                        var blocked = LlamaEngine.FindBlockedExtraArgs(JsonHelper.GetStr(body, "extraArgs"));
+                        if (blocked.Count > 0)
+                        {
+                            SendJson(resp, 400, new Dictionary<string, object>
+                            {
+                                { "ok", false },
+                                { "error", "出于安全限制，自定义启动参数禁止覆盖以下参数: " + string.Join(", ", blocked.ToArray()) }
+                            });
+                            return;
+                        }
+                    }
                     var prevCfg = store.GetConfigSnapshot();
                     string prevKeys = EngineKeySignature(prevCfg);
                     store.UpdateConfig(body);

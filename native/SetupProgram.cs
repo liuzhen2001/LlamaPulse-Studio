@@ -7,6 +7,7 @@ using System.IO.Compression;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -408,9 +409,36 @@ namespace LlamaPulseSetup
         private async Task RunInstallAsync()
         {
             string targetDir = txtInstallDir.Text.Trim();
-            if (string.IsNullOrEmpty(targetDir))
+            string pathErr = InstallerCore.ValidateInstallDir(targetDir);
+            if (!string.IsNullOrEmpty(pathErr))
             {
-                MessageBox.Show(this, "请指定有效的安装路径。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(this, pathErr, "安装路径无效", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            try
+            {
+                string resolved = Path.GetFullPath(targetDir);
+                if (Directory.Exists(resolved))
+                {
+                    bool hasMarker = File.Exists(Path.Combine(resolved, "LlamaPulse.exe")) ||
+                                     File.Exists(Path.Combine(resolved, InstallerCore.InstallMarkerFile));
+                    if (!hasMarker && Directory.GetFileSystemEntries(resolved).Length > 0)
+                    {
+                        var confirm = MessageBox.Show(
+                            this,
+                            "目标目录已存在且非空：\n" + resolved + "\n\n确定要将 LlamaPulse Studio 安装到此目录吗？",
+                            "确认安装目录",
+                            MessageBoxButtons.YesNo,
+                            MessageBoxIcon.Question
+                        );
+                        if (confirm != DialogResult.Yes) return;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "无法访问安装目录：\n" + ex.Message, "安装路径无效", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
 
@@ -451,24 +479,121 @@ namespace LlamaPulseSetup
     internal static class InstallerCore
     {
         private const string UninstallRegPath = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\LlamaPulseStudio";
+        public const string InstallMarkerFile = ".llamapulse_install";
+
+        public static string GetAppVersion()
+        {
+            try
+            {
+                Version v = Assembly.GetExecutingAssembly().GetName().Version;
+                if (v != null) return string.Format("{0}.{1}.{2}", v.Major, v.Minor, Math.Max(0, v.Build));
+            }
+            catch { }
+            return "1.1.0";
+        }
+
+        public static string ValidateInstallDir(string rawDir)
+        {
+            if (string.IsNullOrWhiteSpace(rawDir)) return "请指定有效的安装路径。";
+            string trimmed = rawDir.Trim();
+            if (!Regex.IsMatch(trimmed, @"^[A-Za-z]:\\"))
+            {
+                return "安装路径必须是本地盘符绝对路径（例如 C:\\Users\\...\\LlamaPulse）。";
+            }
+
+            string resolved;
+            try { resolved = Path.GetFullPath(trimmed); }
+            catch { return "安装路径格式无效。"; }
+
+            if (Regex.IsMatch(resolved, @"^[A-Za-z]:\\$"))
+            {
+                return "不允许直接安装到磁盘根目录，请选择一个子文件夹。";
+            }
+
+            string low = resolved.TrimEnd('\\').ToLowerInvariant();
+            string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows).TrimEnd('\\').ToLowerInvariant();
+            string pfDir = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles).TrimEnd('\\').ToLowerInvariant();
+            string pf86Dir = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86).TrimEnd('\\').ToLowerInvariant();
+            string pdDir = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData).TrimEnd('\\').ToLowerInvariant();
+
+            string[] blockedRoots = new[] { winDir, pfDir, pf86Dir, pdDir };
+            foreach (var br in blockedRoots)
+            {
+                if (string.IsNullOrEmpty(br)) continue;
+                if (low == br || low.StartsWith(br + "\\"))
+                {
+                    return "为避免权限冲突与系统风险，不允许安装到系统目录：\n" + resolved;
+                }
+            }
+            if (Regex.IsMatch(low, @"^[a-z]:\\(users|system volume information|\$recycle\.bin)$"))
+            {
+                return "不允许直接安装到该受保护目录，请选择用户子文件夹。";
+            }
+
+            // Probe write permission
+            try
+            {
+                string checkDir = resolved;
+                while (!Directory.Exists(checkDir))
+                {
+                    string parent = Path.GetDirectoryName(checkDir);
+                    if (string.IsNullOrEmpty(parent) || parent == checkDir) break;
+                    checkDir = parent;
+                }
+                if (Directory.Exists(checkDir))
+                {
+                    string probe = Path.Combine(checkDir, ".lp_write_test_" + Guid.NewGuid().ToString("N").Substring(0, 8));
+                    File.WriteAllText(probe, "ok");
+                    File.Delete(probe);
+                }
+            }
+            catch
+            {
+                return "目标目录没有写入权限，请选择其他可写目录。";
+            }
+
+            return null;
+        }
 
         private static void StopRunningInstancesInDir(string targetDir)
         {
             try
             {
-                string normTarget = Path.GetFullPath(targetDir).TrimEnd('\\').ToLowerInvariant();
-                foreach (var p in Process.GetProcessesByName("LlamaPulse"))
+                string normPrefix = Path.GetFullPath(targetDir).TrimEnd('\\') + "\\";
+                string[] names = new[] { "LlamaPulse", "llama-server" };
+                foreach (var procName in names)
                 {
-                    try
+                    foreach (var p in Process.GetProcessesByName(procName))
                     {
-                        string pPath = p.MainModule != null ? p.MainModule.FileName : "";
-                        if (string.IsNullOrEmpty(pPath) || pPath.ToLowerInvariant().StartsWith(normTarget))
+                        try
                         {
-                            p.Kill();
-                            p.WaitForExit(2000);
+                            string pPath = "";
+                            try { pPath = p.MainModule != null ? p.MainModule.FileName : ""; }
+                            catch { continue; }
+                            if (string.IsNullOrEmpty(pPath)) continue;
+                            if (!pPath.StartsWith(normPrefix, StringComparison.OrdinalIgnoreCase)) continue;
+
+                            try
+                            {
+                                if (p.CloseMainWindow())
+                                {
+                                    if (p.WaitForExit(2500)) continue;
+                                }
+                            }
+                            catch { }
+
+                            if (!p.HasExited)
+                            {
+                                p.Kill();
+                                p.WaitForExit(2000);
+                            }
+                        }
+                        catch { }
+                        finally
+                        {
+                            try { p.Dispose(); } catch { }
                         }
                     }
-                    catch { }
                 }
             }
             catch { }
@@ -476,6 +601,9 @@ namespace LlamaPulseSetup
 
         public static void PerformInstall(string targetDir, bool desktopShortcut, bool startMenuShortcut, bool registerUninstall, Action<int, string> report)
         {
+            string pathErr = ValidateInstallDir(targetDir);
+            if (!string.IsNullOrEmpty(pathErr)) throw new Exception(pathErr);
+
             report(8, "正在检查运行进程与准备目录...");
             StopRunningInstancesInDir(targetDir);
             Thread.Sleep(250);
@@ -508,6 +636,11 @@ namespace LlamaPulseSetup
             }
 
             report(80, "正在生成本地卸载程序...");
+            try
+            {
+                File.WriteAllText(Path.Combine(resolvedRoot, InstallMarkerFile), "LlamaPulse Studio " + GetAppVersion() + Environment.NewLine, new UTF8Encoding(false));
+            }
+            catch { }
             string uninstExe = Path.Combine(resolvedRoot, "Uninstall.exe");
             string selfExe = Application.ExecutablePath;
             if (!string.Equals(Path.GetFullPath(selfExe), Path.GetFullPath(uninstExe), StringComparison.OrdinalIgnoreCase))
@@ -543,7 +676,7 @@ namespace LlamaPulseSetup
                     if (key != null)
                     {
                         key.SetValue("DisplayName", "LlamaPulse Studio");
-                        key.SetValue("DisplayVersion", "1.0.0");
+                        key.SetValue("DisplayVersion", GetAppVersion());
                         key.SetValue("Publisher", "LlamaPulse");
                         key.SetValue("InstallLocation", resolvedRoot);
                         key.SetValue("DisplayIcon", mainExe + ",0");
@@ -602,21 +735,43 @@ namespace LlamaPulseSetup
                 installDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\', '/');
             }
 
+            string err = ValidateInstallDir(installDir);
+            bool hasInstallSig = false;
+            try
+            {
+                hasInstallSig = File.Exists(Path.Combine(installDir, "LlamaPulse.exe")) ||
+                                File.Exists(Path.Combine(installDir, InstallMarkerFile));
+            }
+            catch { }
+            if (!string.IsNullOrEmpty(err) || !hasInstallSig)
+            {
+                if (!quiet)
+                {
+                    MessageBox.Show(
+                        "卸载目标目录未通过安全校验（未找到 LlamaPulse Studio 安装标记）：\n" + installDir,
+                        "无法卸载",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Error
+                    );
+                }
+                return;
+            }
+
             bool removeUserData = false;
             if (!quiet)
             {
                 var dlgRes = MessageBox.Show(
-                    "确定要卸载 LlamaPulse Studio 吗？\n\n安装目录：\n" + installDir + "\n\n（默认保留 data 文件夹中的历史对话与模型目录配置）",
+                    "确定要卸载 LlamaPulse Studio 吗？\n\n安装目录：\n" + installDir + "\n\n（默认保留 data 文件夹中的历史对话与配置）",
                     "卸载 LlamaPulse Studio",
                     MessageBoxButtons.YesNo,
                     MessageBoxIcon.Question
                 );
                 if (dlgRes != DialogResult.Yes) return;
 
-                if (Directory.Exists(Path.Combine(installDir, "data")))
+                if (Directory.Exists(Path.Combine(installDir, "data")) || Directory.Exists(Path.Combine(installDir, "llama-cpp")))
                 {
                     var wipe = MessageBox.Show(
-                        "是否同时删除本地对话历史、配置文件及已下载引擎（data / models）？\n选择「否」将保留个人数据仅卸载程序本体。",
+                        "是否同时删除本地对话历史、配置文件及内置引擎目录（data / llama-cpp）？\n（您单独设置的外部模型目录不会被删除；选择「否」将保留个人数据仅卸载程序本体。）",
                         "清理用户数据",
                         MessageBoxButtons.YesNo,
                         MessageBoxIcon.Information
@@ -649,7 +804,8 @@ namespace LlamaPulseSetup
                 "Microsoft.Web.WebView2.Core.dll",
                 "Microsoft.Web.WebView2.WinForms.dll",
                 "WebView2Loader.dll",
-                "app.ico"
+                "app.ico",
+                InstallMarkerFile
             };
             foreach (var f in binFiles)
             {
@@ -665,13 +821,17 @@ namespace LlamaPulseSetup
                     if (Directory.Exists(dataDir)) Directory.Delete(dataDir, true);
                 }
                 catch { }
+                try
+                {
+                    string engineDir = Path.Combine(installDir, "llama-cpp");
+                    if (Directory.Exists(engineDir)) Directory.Delete(engineDir, true);
+                }
+                catch { }
             }
 
             // Self-delete Uninstall.exe (and installDir if empty) cleanly after exit
             string selfPath = Application.ExecutablePath;
-            string cmdArgs = removeUserData
-                ? string.Format("/c ping 127.0.0.1 -n 2 >nul & del /f /q \"{0}\" & rmdir \"{1}\" 2>nul", selfPath, installDir)
-                : string.Format("/c ping 127.0.0.1 -n 2 >nul & del /f /q \"{0}\" & rmdir \"{1}\" 2>nul", selfPath, installDir);
+            string cmdArgs = string.Format("/c ping 127.0.0.1 -n 2 >nul & del /f /q \"{0}\" & rmdir \"{1}\" 2>nul", selfPath, installDir);
             try
             {
                 Process.Start(new ProcessStartInfo("cmd.exe", cmdArgs)

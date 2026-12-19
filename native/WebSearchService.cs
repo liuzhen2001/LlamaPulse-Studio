@@ -1,10 +1,12 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -14,21 +16,121 @@ namespace LlamaPulseNative
 {
     internal static class WebSearchService
     {
-        private static readonly HttpClient searchHttp = CreateSearchHttpClient(true);
-        private static readonly HttpClient directHttp = CreateSearchHttpClient(false);
+        private const int MaxSearchResponseBytes = 2 * 1024 * 1024;
+        private static readonly HttpClient searchHttp = CreateSearchHttpClient(true, true);
+        private static readonly HttpClient directHttp = CreateSearchHttpClient(false, true);
+        private static readonly HttpClient scrapeHttp = CreateSearchHttpClient(true, false);
 
-        private static HttpClient CreateSearchHttpClient(bool useProxy)
+        private static HttpClient CreateSearchHttpClient(bool useProxy, bool allowAutoRedirect)
         {
             var handler = new HttpClientHandler
             {
                 AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
-                AllowAutoRedirect = true,
+                AllowAutoRedirect = allowAutoRedirect,
                 UseProxy = useProxy
             };
             var c = new HttpClient(handler);
             c.Timeout = Timeout.InfiniteTimeSpan;
             c.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
             return c;
+        }
+
+        private static async Task<string> ReadStringWithLimitAsync(HttpContent content, int maxBytes, CancellationToken ct)
+        {
+            Encoding enc = Encoding.UTF8;
+            try
+            {
+                var ctHeader = content.Headers.ContentType;
+                if (ctHeader != null && !string.IsNullOrEmpty(ctHeader.CharSet))
+                {
+                    enc = Encoding.GetEncoding(ctHeader.CharSet.Trim('"', ' '));
+                }
+            }
+            catch { enc = Encoding.UTF8; }
+
+            using (var stream = await content.ReadAsStreamAsync().ConfigureAwait(false))
+            using (var ms = new MemoryStream())
+            {
+                byte[] buf = new byte[16384];
+                int remaining = maxBytes;
+                while (remaining > 0)
+                {
+                    int toRead = Math.Min(buf.Length, remaining);
+                    int n = await stream.ReadAsync(buf, 0, toRead, ct).ConfigureAwait(false);
+                    if (n <= 0) break;
+                    ms.Write(buf, 0, n);
+                    remaining -= n;
+                }
+                return enc.GetString(ms.ToArray());
+            }
+        }
+
+        private static bool IsPrivateOrLocalIp(IPAddress ip)
+        {
+            if (ip == null) return true;
+            if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+
+            if (ip.AddressFamily == AddressFamily.InterNetwork)
+            {
+                byte[] b = ip.GetAddressBytes();
+                if (b[0] == 0) return true;                              // 0.0.0.0/8
+                if (b[0] == 10) return true;                             // 10.0.0.0/8
+                if (b[0] == 100 && b[1] >= 64 && b[1] <= 127) return true; // 100.64.0.0/10
+                if (b[0] == 127) return true;                            // 127.0.0.0/8
+                if (b[0] == 169 && b[1] == 254) return true;             // 169.254.0.0/16
+                if (b[0] == 172 && b[1] >= 16 && b[1] <= 31) return true; // 172.16.0.0/12
+                if (b[0] == 192 && b[1] == 168) return true;             // 192.168.0.0/16
+                if (b[0] >= 224) return true;                            // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved
+                return false;
+            }
+            if (ip.AddressFamily == AddressFamily.InterNetworkV6)
+            {
+                if (IPAddress.IsLoopback(ip) || ip.Equals(IPAddress.IPv6Any)) return true;
+                byte[] b = ip.GetAddressBytes();
+                if ((b[0] & 0xFE) == 0xFC) return true;                  // fc00::/7 ULA
+                if (b[0] == 0xFE && (b[1] & 0xC0) == 0x80) return true;  // fe80::/10 link-local
+                if (b[0] == 0xFF) return true;                           // ff00::/8 multicast
+                return false;
+            }
+            return true;
+        }
+
+        public static async Task<bool> IsPublicSafeUrlAsync(Uri uri)
+        {
+            if (uri == null || !uri.IsAbsoluteUri) return false;
+            if (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps) return false;
+
+            string host = (uri.DnsSafeHost ?? "").Trim().TrimEnd('.').ToLowerInvariant();
+            if (string.IsNullOrEmpty(host)) return false;
+            if (host == "localhost" || host.EndsWith(".localhost") || host.EndsWith(".local") || host.EndsWith(".internal"))
+                return false;
+
+            IPAddress literal;
+            if (IPAddress.TryParse(host, out literal))
+            {
+                return !IsPrivateOrLocalIp(literal);
+            }
+
+            try
+            {
+                var addrs = await Dns.GetHostAddressesAsync(host).ConfigureAwait(false);
+                if (addrs == null || addrs.Length == 0) return false;
+                foreach (var a in addrs)
+                {
+                    if (IsPrivateOrLocalIp(a)) return false;
+                }
+                return true;
+            }
+            catch
+            {
+                try
+                {
+                    var proxy = WebRequest.DefaultWebProxy;
+                    if (proxy != null && !proxy.IsBypassed(uri)) return true;
+                }
+                catch { }
+                return false;
+            }
         }
 
         private static string DecodeXmlEntities(string str)
@@ -336,10 +438,10 @@ namespace LlamaPulseNative
                 using (var req = new HttpRequestMessage(HttpMethod.Get, url))
                 {
                     req.Headers.TryAddWithoutValidation("Accept-Language", "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7");
-                    using (var resp = await searchHttp.SendAsync(req, cts.Token).ConfigureAwait(false))
+                    using (var resp = await searchHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false))
                     {
                         if (!resp.IsSuccessStatusCode) return items;
-                        string xml = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                        string xml = await ReadStringWithLimitAsync(resp.Content, MaxSearchResponseBytes, cts.Token).ConfigureAwait(false);
                         if (!xml.Contains("<rss") && !xml.Contains("<feed")) return items;
                         var matches = Regex.Matches(xml, @"<item>([\s\S]*?)</item>", RegexOptions.IgnoreCase);
                         int rank = 0;
@@ -406,10 +508,10 @@ namespace LlamaPulseNative
                 {
                     req.Headers.TryAddWithoutValidation("Accept", "text/html,application/xhtml+xml");
                     req.Headers.TryAddWithoutValidation("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8");
-                    using (var resp = await searchHttp.SendAsync(req, cts.Token).ConfigureAwait(false))
+                    using (var resp = await searchHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false))
                     {
                         if (!resp.IsSuccessStatusCode) return items;
-                        string html = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                        string html = await ReadStringWithLimitAsync(resp.Content, MaxSearchResponseBytes, cts.Token).ConfigureAwait(false);
                         var matches = Regex.Matches(html, @"<li[^>]*class=""[^""]*b_algo[^""]*""[^>]*>([\s\S]{80,6000}?)</li>", RegexOptions.IgnoreCase);
                         int rank = 0;
                         foreach (Match m in matches)
@@ -469,10 +571,10 @@ namespace LlamaPulseNative
                 {
                     req.Headers.TryAddWithoutValidation("Accept", "text/html,application/xhtml+xml");
                     req.Headers.TryAddWithoutValidation("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8");
-                    using (var resp = await directHttp.SendAsync(req, cts.Token).ConfigureAwait(false))
+                    using (var resp = await directHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false))
                     {
                         if (!resp.IsSuccessStatusCode) return items;
-                        string html = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                        string html = await ReadStringWithLimitAsync(resp.Content, MaxSearchResponseBytes, cts.Token).ConfigureAwait(false);
                         var matches = Regex.Matches(html, @"<li[^>]*class=""[^""]*res-list[^""]*""[^>]*>([\s\S]{50,4500}?)</li>", RegexOptions.IgnoreCase);
                         int rank = 0;
                         foreach (Match m in matches)
@@ -540,10 +642,10 @@ namespace LlamaPulseNative
                 {
                     req.Headers.TryAddWithoutValidation("Accept", "text/html,application/xhtml+xml");
                     req.Headers.TryAddWithoutValidation("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8");
-                    using (var resp = await directHttp.SendAsync(req, cts.Token).ConfigureAwait(false))
+                    using (var resp = await directHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false))
                     {
                         if (!resp.IsSuccessStatusCode) return items;
-                        string html = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                        string html = await ReadStringWithLimitAsync(resp.Content, MaxSearchResponseBytes, cts.Token).ConfigureAwait(false);
                         var matches = Regex.Matches(html, @"<li[^>]*class=""[^""]*res-list[^""]*""[^>]*>([\s\S]{80,4500}?)</li>", RegexOptions.IgnoreCase);
                         int rank = 0;
                         foreach (Match m in matches)
@@ -595,16 +697,40 @@ namespace LlamaPulseNative
             {
                 if (url.IndexOf("news.google.com/rss/articles/", StringComparison.OrdinalIgnoreCase) >= 0) return "";
                 using (var cts = new CancellationTokenSource(3200))
-                using (var req = new HttpRequestMessage(HttpMethod.Get, url))
                 {
-                    req.Headers.TryAddWithoutValidation("Accept", "text/html,application/xhtml+xml");
-                    req.Headers.TryAddWithoutValidation("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8");
-                    using (var resp = await searchHttp.SendAsync(req, cts.Token).ConfigureAwait(false))
+                    Uri currentUri;
+                    if (!Uri.TryCreate(url, UriKind.Absolute, out currentUri)) return "";
+
+                    HttpResponseMessage resp = null;
+                    try
                     {
-                        if (!resp.IsSuccessStatusCode) return "";
+                        for (int hop = 0; hop <= 4; hop++)
+                        {
+                            if (!await IsPublicSafeUrlAsync(currentUri).ConfigureAwait(false)) return "";
+                            using (var req = new HttpRequestMessage(HttpMethod.Get, currentUri))
+                            {
+                                req.Headers.TryAddWithoutValidation("Accept", "text/html,application/xhtml+xml");
+                                req.Headers.TryAddWithoutValidation("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8");
+                                resp = await scrapeHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
+                            }
+
+                            int code = (int)resp.StatusCode;
+                            if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308)
+                            {
+                                Uri loc = resp.Headers.Location;
+                                resp.Dispose();
+                                resp = null;
+                                if (loc == null || hop == 4) return "";
+                                currentUri = loc.IsAbsoluteUri ? loc : new Uri(currentUri, loc);
+                                continue;
+                            }
+                            break;
+                        }
+
+                        if (resp == null || !resp.IsSuccessStatusCode) return "";
                         string ct = resp.Content.Headers.ContentType != null ? resp.Content.Headers.ContentType.MediaType : "";
                         if (!Regex.IsMatch(ct ?? "", @"text/html|xhtml", RegexOptions.IgnoreCase)) return "";
-                        string html = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                        string html = await ReadStringWithLimitAsync(resp.Content, MaxSearchResponseBytes, cts.Token).ConfigureAwait(false);
 
                         // Prefer <article> or <main> subtree if present to skip site menus
                         string scope = html;
@@ -643,6 +769,10 @@ namespace LlamaPulseNative
                             cleaned = Regex.Replace(cleaned, @"\s+", " ").Trim();
                         }
                         return cleaned.Length > maxChars ? cleaned.Substring(0, maxChars) : cleaned;
+                    }
+                    finally
+                    {
+                        if (resp != null) resp.Dispose();
                     }
                 }
             }

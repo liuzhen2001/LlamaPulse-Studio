@@ -9,6 +9,14 @@ payload.zip
 LlamaPulse.exe
 LlamaPulse-Setup.exe
 
+# Build outputs & secrets
+*.gguf
+.env
+.env.*
+*.sha256
+bin/
+obj/
+
 # OS / IDE metadata
 .DS_Store
 Thumbs.db

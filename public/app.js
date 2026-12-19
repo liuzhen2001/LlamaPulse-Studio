@@ -19,7 +19,7 @@
     return `${chatId}:u${foldMsgIds.get(msg)}`;
   }
 
-  const IFRAME_SANDBOX_CSP = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; form-action 'none';">`;
+  const IFRAME_SANDBOX_CSP = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none';">`;
   function injectSandboxCsp(rawHtml) {
     const str = String(rawHtml || '');
     if (/<head[^>]*>/i.test(str)) {
@@ -38,7 +38,26 @@
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function safeHttpUrl(raw) {
+    try {
+      const s = String(raw || '').trim();
+      if (!s) return '';
+      const u = new URL(s);
+      if (u.protocol === 'http:' || u.protocol === 'https:') return u.href;
+    } catch {}
+    return '';
+  }
+
+  function safeImageDataUrl(raw) {
+    const s = String(raw || '').trim();
+    if (/^data:image\/(png|jpe?g|gif|webp|bmp);base64,[A-Za-z0-9+/=\s]+$/i.test(s)) {
+      return escapeHtml(s);
+    }
+    return '';
   }
 
   function b64Encode(str) {
@@ -118,28 +137,32 @@
     text = escapeHtml(text);
     text = text.replace(/`([^`\n]+)`/g, '<code class="inline-code">$1</code>');
     // Standard Markdown links [label](https://...)
-    text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) => {
-      return `<a class="md-link" href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+    text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (full, label, url) => {
+      const safe = safeHttpUrl(url);
+      if (!safe) return full;
+      return `<a class="md-link" href="${escapeHtml(safe)}" target="_blank" rel="noopener noreferrer">${label}</a>`;
     });
     // Clickable inline search citations: [来源 1], [来源1, 2], 【来源 3】, [1], [1][2]
     if (Array.isArray(searchResults) && searchResults.length > 0) {
       const makeCitePill = (num) => {
         const item = searchResults[num - 1];
         if (!item || !item.url) return null;
+        const safeUrl = safeHttpUrl(item.url);
+        if (!safeUrl) return null;
         let host = '';
         let shortPath = '';
         try {
-          const u = new URL(item.url);
+          const u = new URL(safeUrl);
           host = u.hostname.replace(/^www\./, '');
           shortPath = (u.pathname && u.pathname !== '/') ? u.pathname : '';
         } catch {}
-        let cleanTitle = String(item.title || host || item.url).trim();
+        let cleanTitle = String(item.title || host || safeUrl).trim();
         const pipes = cleanTitle.split('|');
         if (pipes.length > 2 && pipes[0].trim()) {
           cleanTitle = pipes[0].trim();
         }
         const datePart = item.pubDate ? String(item.pubDate).trim().slice(0, 16) : '';
-        return `<a class="cite-pill" href="${escapeHtml(item.url)}" target="_blank" rel="noopener noreferrer" data-tip="1" data-tip-title="${escapeHtml(cleanTitle)}" data-tip-host="${escapeHtml(host)}" data-tip-url="${escapeHtml(host + shortPath)}" data-tip-date="${escapeHtml(datePart)}">来源 ${num} ↗</a>`;
+        return `<a class="cite-pill" href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer" data-tip="1" data-tip-title="${escapeHtml(cleanTitle)}" data-tip-host="${escapeHtml(host)}" data-tip-url="${escapeHtml(host + shortPath)}" data-tip-date="${escapeHtml(datePart)}">来源 ${num} ↗</a>`;
       };
       // Match [来源 1], [来源1、2], 【来源 1, 来源 2】, or [1], [1, 2]
       text = text.replace(/(?:\[|【)\s*(?:来源\s*)?(\d+(?:\s*[,，、/]\s*(?:来源\s*)?\d+)*)\s*(?:\]|】)/g, (full, numsStr) => {
@@ -1059,13 +1082,21 @@
 
   async function persistChats() {
     try {
-      await fetch('/api/chats', {
+      const r = await fetch('/api/chats', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ chats }),
-        keepalive: true
+        body: JSON.stringify({ chats })
       });
-    } catch {}
+      if (!r.ok) {
+        console.warn('[LlamaPulse] persistChats failed with HTTP', r.status);
+        const hint = $('liveStreamHint');
+        if (hint) hint.textContent = `历史记录保存失败 (HTTP ${r.status})`;
+      }
+    } catch (err) {
+      console.warn('[LlamaPulse] persistChats error:', err);
+      const hint = $('liveStreamHint');
+      if (hint) hint.textContent = '历史记录保存异常，请检查本地服务状态';
+    }
   }
 
   function startDraftChat() {
@@ -1112,13 +1143,19 @@
 
   function renderSearchItemsHtml(search) {
     if (!search || !Array.isArray(search.results) || !search.results.length) return '';
-    return search.results.map((r, i) => `
+    return search.results.map((r, i) => {
+      const safeUrl = safeHttpUrl(r.url);
+      const titleHtml = safeUrl
+        ? `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">[${i + 1}] ${escapeHtml(r.title)}</a>`
+        : `<span>[${i + 1}] ${escapeHtml(r.title)}</span>`;
+      return `
       <div class="search-item">
-        <a href="${escapeHtml(r.url)}" target="_blank" rel="noopener noreferrer">[${i + 1}] ${escapeHtml(r.title)}</a>
+        ${titleHtml}
         <div class="search-item-url">${escapeHtml(r.url)}</div>
         ${r.snippet ? `<div class="search-item-snip">${escapeHtml(r.snippet)}</div>` : ''}
       </div>
-    `).join('');
+    `;
+    }).join('');
   }
 
   function buildAssistantCard(m, idx, foldPrefix) {
@@ -1182,7 +1219,7 @@
     row.className = 'msg-row user';
     row.dataset.msgIdx = String(idx);
     row.dataset.msgRole = 'user';
-    const imgs = m.images?.length ? `<div class="msg-images">${m.images.map((s) => `<img src="${s}" alt="img" />`).join('')}</div>` : '';
+    const imgs = m.images?.length ? `<div class="msg-images">${m.images.map((s) => { const src = safeImageDataUrl(s); return src ? `<img src="${src}" alt="img" />` : ''; }).join('')}</div>` : '';
     const docsHtml = m.docs?.length ? `<div class="msg-att-chips">${renderDocChipsHtml(m.docs, false)}</div>` : '';
     row.innerHTML = `${imgs}${docsHtml}<div class="msg-user-bubble">${escapeHtml(m.text)}</div>`;
     return row;
@@ -1661,7 +1698,7 @@
       return;
     }
     strip.classList.remove('hidden');
-    const imgHtml = pendingImages.map((s, i) => `<div class="att-thumb"><img src="${s}" /><button class="att-remove" data-idx="${i}">×</button></div>`).join('');
+    const imgHtml = pendingImages.map((s, i) => { const src = safeImageDataUrl(s); return src ? `<div class="att-thumb"><img src="${src}" alt="attachment" /><button class="att-remove" data-idx="${i}">×</button></div>` : ''; }).join('');
     const docHtml = renderDocChipsHtml(pendingDocs, true);
     strip.innerHTML = imgHtml + docHtml;
 
@@ -3140,6 +3177,16 @@
     };
     try {
       const r = await postJson('/api/config', patch);
+      if (!r || r.ok === false) {
+        const hint = $('settingsSaveHint');
+        if (hint) {
+          hint.textContent = (r && r.error) ? r.error : '设置保存失败，请检查参数格式';
+          hint.style.color = '#ef4444';
+        }
+        return;
+      }
+      const hint = $('settingsSaveHint');
+      if (hint) hint.style.color = '';
       if (r.config) appConfig = r.config;
       if (patch.modelsRoot !== prevRoot) {
         const m = await fetch('/api/models').then((x) => x.json());

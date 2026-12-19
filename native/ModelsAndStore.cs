@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Web.Script.Serialization;
 
 namespace LlamaPulseNative
@@ -228,17 +229,197 @@ namespace LlamaPulseNative
             };
         }
 
+        private static readonly HashSet<string> AllowedTopLevelConfigKeys = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "llamaDir", "modelsRoot", "modelPath", "mmprojPath", "modelAlias",
+            "enableVision", "ctxSize", "fitMode", "fitTargetMiB", "nGpuLayers",
+            "nCpuMoe", "moeCacheMiB", "kvOffload", "threads", "threadsBatch",
+            "flashAttn", "cacheTypeK", "cacheTypeV", "enableMtp", "mtpDraftMax",
+            "batchSize", "ubatchSize", "contextShift", "extraArgs", "llamaPort",
+            "autoStartEngine", "idleSleepMinutes", "closeAction", "autoCollapseCodeLines",
+            "sendShortcut", "historyRoundsLimit", "enableWebSearch", "lastProjectDir",
+            "sampling"
+        };
+
+        private static readonly HashSet<string> AllowedSamplingKeys = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "temperature", "topP", "topK", "minP", "repeatPenalty", "presencePenalty",
+            "frequencyPenalty", "dryMultiplier", "maxTokens", "seed", "stopSequences",
+            "enableThinking", "thinkingLevel", "thinkingBudget", "reasoningBudget",
+            "systemPrompt"
+        };
+
+        private static readonly HashSet<string> AllowedKvCacheTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "f32", "f16", "bf16", "q8_0", "q5_1", "q5_0", "q4_1", "q4_0", "iq4_nl"
+        };
+
+        private static readonly HashSet<string> AllowedThinkingLevels = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "off", "low", "medium", "high", "xhigh"
+        };
+
+        private static Dictionary<string, object> SanitizeConfigPatch(Dictionary<string, object> incoming)
+        {
+            var clean = new Dictionary<string, object>(StringComparer.Ordinal);
+            if (incoming == null) return clean;
+
+            foreach (var kv in incoming)
+            {
+                if (!AllowedTopLevelConfigKeys.Contains(kv.Key) || kv.Value == null) continue;
+
+                if (kv.Key == "sampling")
+                {
+                    var sampIn = kv.Value as Dictionary<string, object>;
+                    if (sampIn == null) continue;
+                    var sampClean = new Dictionary<string, object>(StringComparer.Ordinal);
+                    foreach (var skv in sampIn)
+                    {
+                        if (!AllowedSamplingKeys.Contains(skv.Key) || skv.Value == null) continue;
+                        if (skv.Key == "thinkingLevel")
+                        {
+                            string lvl = skv.Value.ToString().Trim().ToLowerInvariant();
+                            if (AllowedThinkingLevels.Contains(lvl)) sampClean[skv.Key] = lvl;
+                        }
+                        else if (skv.Key == "maxTokens")
+                        {
+                            int v = JsonHelper.GetInt(sampIn, skv.Key, 32768);
+                            sampClean[skv.Key] = Math.Max(64, v);
+                        }
+                        else if (skv.Key == "topK")
+                        {
+                            int v = JsonHelper.GetInt(sampIn, skv.Key, 20);
+                            sampClean[skv.Key] = Math.Max(0, v);
+                        }
+                        else if (skv.Key == "seed")
+                        {
+                            int v = JsonHelper.GetInt(sampIn, skv.Key, -1);
+                            sampClean[skv.Key] = v < -1 ? -1 : v;
+                        }
+                        else if (skv.Key == "thinkingBudget" || skv.Key == "reasoningBudget")
+                        {
+                            int v = JsonHelper.GetInt(sampIn, skv.Key, 0);
+                            sampClean[skv.Key] = Math.Max(0, v);
+                        }
+                        else
+                        {
+                            sampClean[skv.Key] = JsonHelper.CloneValue(skv.Value);
+                        }
+                    }
+                    if (sampClean.Count > 0) clean["sampling"] = sampClean;
+                    continue;
+                }
+
+                switch (kv.Key)
+                {
+                    case "llamaPort":
+                        {
+                            int port = JsonHelper.GetInt(incoming, kv.Key, 8088);
+                            clean[kv.Key] = (port >= 1024 && port <= 65535) ? port : 8088;
+                            break;
+                        }
+                    case "ctxSize":
+                        clean[kv.Key] = Math.Max(512, JsonHelper.GetInt(incoming, kv.Key, 65536));
+                        break;
+                    case "batchSize":
+                        clean[kv.Key] = Math.Max(64, JsonHelper.GetInt(incoming, kv.Key, 2048));
+                        break;
+                    case "ubatchSize":
+                        clean[kv.Key] = Math.Max(64, JsonHelper.GetInt(incoming, kv.Key, 512));
+                        break;
+                    case "threads":
+                        clean[kv.Key] = Math.Max(1, JsonHelper.GetInt(incoming, kv.Key, 8));
+                        break;
+                    case "threadsBatch":
+                        clean[kv.Key] = Math.Max(0, JsonHelper.GetInt(incoming, kv.Key, 0));
+                        break;
+                    case "fitMode":
+                        {
+                            string fm = kv.Value.ToString().Trim().ToLowerInvariant();
+                            clean[kv.Key] = (fm == "manual") ? "manual" : "auto";
+                            break;
+                        }
+                    case "fitTargetMiB":
+                        clean[kv.Key] = Math.Max(0, JsonHelper.GetInt(incoming, kv.Key, 1024));
+                        break;
+                    case "nGpuLayers":
+                        {
+                            string ngl = kv.Value.ToString().Trim().ToLowerInvariant();
+                            if (ngl == "all" || ngl == "auto" || Regex.IsMatch(ngl, @"^\d+$"))
+                                clean[kv.Key] = ngl;
+                            else
+                                clean[kv.Key] = "all";
+                            break;
+                        }
+                    case "nCpuMoe":
+                        clean[kv.Key] = Math.Max(-1, JsonHelper.GetInt(incoming, kv.Key, -1));
+                        break;
+                    case "moeCacheMiB":
+                        clean[kv.Key] = Math.Max(0, JsonHelper.GetInt(incoming, kv.Key, 0));
+                        break;
+                    case "cacheTypeK":
+                    case "cacheTypeV":
+                        {
+                            string ct = kv.Value.ToString().Trim().ToLowerInvariant();
+                            clean[kv.Key] = AllowedKvCacheTypes.Contains(ct) ? ct : "q8_0";
+                            break;
+                        }
+                    case "mtpDraftMax":
+                        {
+                            int dm = JsonHelper.GetInt(incoming, kv.Key, 1);
+                            clean[kv.Key] = Math.Max(1, Math.Min(16, dm));
+                            break;
+                        }
+                    case "idleSleepMinutes":
+                        clean[kv.Key] = Math.Max(0, JsonHelper.GetInt(incoming, kv.Key, 10));
+                        break;
+                    case "autoCollapseCodeLines":
+                        clean[kv.Key] = Math.Max(0, JsonHelper.GetInt(incoming, kv.Key, 18));
+                        break;
+                    case "historyRoundsLimit":
+                        clean[kv.Key] = Math.Max(0, JsonHelper.GetInt(incoming, kv.Key, 0));
+                        break;
+                    case "closeAction":
+                        {
+                            string ca = kv.Value.ToString().Trim().ToLowerInvariant();
+                            clean[kv.Key] = (ca == "tray") ? "tray" : "exit";
+                            break;
+                        }
+                    case "sendShortcut":
+                        {
+                            string sc = kv.Value.ToString().Trim().ToLowerInvariant();
+                            clean[kv.Key] = (sc == "shift_enter") ? "shift_enter" : "enter";
+                            break;
+                        }
+                    default:
+                        clean[kv.Key] = JsonHelper.CloneValue(kv.Value);
+                        break;
+                }
+            }
+            return clean;
+        }
+
+        private Dictionary<string, object> TryReadConfigFile(string path)
+        {
+            if (!File.Exists(path)) return null;
+            string raw = File.ReadAllText(path, Encoding.UTF8);
+            return JsonHelper.DeserializeDict(raw);
+        }
+
         private Dictionary<string, object> LoadConfig(string appDir)
         {
             var defaults = CreateDefaultConfig();
             try
             {
-                if (File.Exists(ConfigFile))
-                {
-                    string raw = File.ReadAllText(ConfigFile, Encoding.UTF8);
-                    var parsed = JsonHelper.DeserializeDict(raw);
-                    if (parsed != null) return JsonHelper.DeepMergeDefaults(defaults, parsed);
-                }
+                var parsed = TryReadConfigFile(ConfigFile);
+                if (parsed != null) return JsonHelper.DeepMergeDefaults(defaults, parsed);
+            }
+            catch { }
+
+            try
+            {
+                var bakParsed = TryReadConfigFile(ConfigFile + ".bak");
+                if (bakParsed != null) return JsonHelper.DeepMergeDefaults(defaults, bakParsed);
             }
             catch { }
 
@@ -257,37 +438,68 @@ namespace LlamaPulseNative
             return defaults;
         }
 
+        private List<object> TryReadChatsFile(string path)
+        {
+            if (!File.Exists(path)) return null;
+            string raw = File.ReadAllText(path, Encoding.UTF8);
+            var obj = JsonHelper.Deserialize(raw);
+            var arr = obj as object[];
+            if (arr != null) return new List<object>(arr);
+            var list = obj as List<object>;
+            if (list != null) return list;
+            return null;
+        }
+
         private List<object> LoadChats()
         {
             try
             {
-                if (File.Exists(ChatsFile))
-                {
-                    string raw = File.ReadAllText(ChatsFile, Encoding.UTF8);
-                    var obj = JsonHelper.Deserialize(raw);
-                    var arr = obj as object[];
-                    if (arr != null) return new List<object>(arr);
-                    var list = obj as List<object>;
-                    if (list != null) return list;
-                }
+                var primary = TryReadChatsFile(ChatsFile);
+                if (primary != null) return primary;
             }
             catch { }
+
+            try
+            {
+                var backup = TryReadChatsFile(ChatsFile + ".bak");
+                if (backup != null) return backup;
+            }
+            catch { }
+
             return new List<object>();
         }
 
         public static void SaveJson(string filePath, object data)
         {
             string json = JsonHelper.Serialize(data);
+            string tmp = filePath + ".tmp";
+            string bak = filePath + ".bak";
+            var utf8NoBom = new UTF8Encoding(false);
             try
             {
-                string tmp = filePath + ".tmp";
-                File.WriteAllText(tmp, json, new UTF8Encoding(false));
-                if (File.Exists(filePath)) File.Delete(filePath);
-                File.Move(tmp, filePath);
+                string dir = Path.GetDirectoryName(filePath);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                File.WriteAllText(tmp, json, utf8NoBom);
+                if (File.Exists(filePath))
+                {
+                    try
+                    {
+                        File.Replace(tmp, filePath, bak, true);
+                    }
+                    catch
+                    {
+                        File.Delete(filePath);
+                        File.Move(tmp, filePath);
+                    }
+                }
+                else
+                {
+                    File.Move(tmp, filePath);
+                }
             }
             catch
             {
-                try { File.WriteAllText(filePath, json, new UTF8Encoding(false)); } catch { }
+                try { File.WriteAllText(filePath, json, utf8NoBom); } catch { }
             }
         }
 
@@ -493,9 +705,10 @@ namespace LlamaPulseNative
 
         public void UpdateConfig(Dictionary<string, object> incoming)
         {
+            var sanitized = SanitizeConfigPatch(incoming);
             lock (storeLock)
             {
-                Config = JsonHelper.DeepMergeDefaults(Config, incoming);
+                Config = JsonHelper.DeepMergeDefaults(Config, sanitized);
                 string curKey = NormalizeModelKey(JsonHelper.GetStr(Config, "modelPath"));
                 if (!string.IsNullOrEmpty(curKey))
                 {
