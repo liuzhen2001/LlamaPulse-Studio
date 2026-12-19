@@ -2841,13 +2841,13 @@
     { id: 'liquid-frost', name: '液态晴空', sub: 'Liquid Frost', group: 'style', styleClass: 'mini-style-frost', styleTagZh: '液态亚克力', styleTagEn: 'Acrylic', isDark: false, bg: '#edf3fc', panel: '#ffffff', card: '#f8fbff', accent: '#2563eb', text: '#0f172a', titlebar: '#e8effa' },
     { id: 'blueprint-cad', name: '工程蓝图', sub: 'Blueprint CAD', group: 'style', styleClass: 'mini-style-cad', styleTagZh: '工程蓝图', styleTagEn: 'CAD', isDark: true, bg: '#091d3a', panel: '#07172f', card: '#0b2142', accent: '#38bdf8', text: '#e6f2ff', titlebar: '#081830' },
     // Classic Dark Palettes
-    { id: 'dark', name: '极夜深空', sub: 'Antigravity Dark', group: 'dark', isDark: true, bg: '#0d0e12', panel: '#12141a', card: '#171a22', accent: '#818cf8', text: '#eceff4', titlebar: '#12141a' },
+    { id: 'dark', name: '极夜深空', sub: 'Midnight Dark', group: 'dark', isDark: true, bg: '#0d0e12', panel: '#12141a', card: '#171a22', accent: '#818cf8', text: '#eceff4', titlebar: '#12141a' },
     { id: 'tokyo', name: '东京夜幕', sub: 'Tokyo Night', group: 'dark', isDark: true, bg: '#16161e', panel: '#1a1b26', card: '#1f2335', accent: '#7aa2f7', text: '#c0caf5', titlebar: '#1a1b26' },
     { id: 'catppuccin', name: '猫布奇诺', sub: 'Catppuccin Mocha', group: 'dark', isDark: true, bg: '#181825', panel: '#1e1e2e', card: '#24273a', accent: '#b4befe', text: '#cdd6f4', titlebar: '#1e1e2e' },
     { id: 'nord', name: '北欧极光', sub: 'Nord Polar', group: 'dark', isDark: true, bg: '#242933', panel: '#2e3440', card: '#353c4a', accent: '#88c0d0', text: '#eceff4', titlebar: '#2e3440' },
     { id: 'forest', name: '翡翠深林', sub: 'Forest Graphite', group: 'dark', isDark: true, bg: '#0d1210', panel: '#121916', card: '#17211d', accent: '#34d399', text: '#e7f3ee', titlebar: '#121916' },
     // Classic Light Palettes
-    { id: 'light', name: '纯净晨雾', sub: 'Antigravity Light', group: 'light', isDark: false, bg: '#f7f8fa', panel: '#f0f2f6', card: '#ffffff', accent: '#4f46e5', text: '#111827', titlebar: '#f0f2f6' },
+    { id: 'light', name: '纯净晨雾', sub: 'Pure Mist', group: 'light', isDark: false, bg: '#f7f8fa', panel: '#f0f2f6', card: '#ffffff', accent: '#4f46e5', text: '#111827', titlebar: '#f0f2f6' },
     { id: 'warm-paper', name: '暖纸米白', sub: 'Warm Paper', group: 'light', isDark: false, bg: '#f8f4ec', panel: '#efe9dc', card: '#fdfbf7', accent: '#c26a2b', text: '#2b241c', titlebar: '#efe9dc' },
     { id: 'ice-sky', name: '冰川晴蓝', sub: 'Glacier Light', group: 'light', isDark: false, bg: '#f2f6fb', panel: '#e7eff8', card: '#ffffff', accent: '#0284c7', text: '#0f1f38', titlebar: '#e7eff8' }
   ];
@@ -2885,6 +2885,9 @@
     });
     const displayName = getThemeDisplayName(meta);
     if ($('settingsThemeBadge')) $('settingsThemeBadge').textContent = displayName;
+    if ($('settingsThemeSwatch')) {
+      $('settingsThemeSwatch').innerHTML = `<i style="flex:1;background:${meta.bg}"></i><i style="width:9px;background:${meta.panel}"></i><i style="width:7px;background:${meta.accent}"></i>`;
+    }
     if ($('btnThemeToggle')) {
       $('btnThemeToggle').setAttribute('data-tip', L(`外观主题：${displayName} (点击切换)`, `Theme: ${displayName} (click to switch)`));
     }
@@ -2982,7 +2985,26 @@
     $('btnThemeToggle')?.classList.remove('active');
   }
 
+  function syncThemeGalleryToggleBtn() {
+    const wrap = $('themeGalleryCollapse');
+    const btn = $('btnToggleThemeGallery');
+    if (!wrap || !btn) return;
+    const isCollapsed = wrap.classList.contains('collapsed');
+    btn.textContent = isCollapsed
+      ? L(`展开全部 (${APP_THEMES.length} 套) ▾`, `Expand all (${APP_THEMES.length}) ▾`)
+      : L('收起 ▴', 'Collapse ▴');
+  }
+
+  $('themeCardToggleHead')?.addEventListener('click', (e) => {
+    const wrap = $('themeGalleryCollapse');
+    if (!wrap) return;
+    wrap.classList.toggle('collapsed');
+    syncThemeGalleryToggleBtn();
+    e.stopPropagation();
+  });
+
   renderThemePickers();
+  syncThemeGalleryToggleBtn();
   $('btnThemeToggle').addEventListener('click', (e) => {
     e.stopPropagation();
     const pop = $('themePopover');
@@ -3064,12 +3086,357 @@
       models: 'Models & Engine',
       engine: 'Hardware & Inference',
       sampling: 'Chat & Sampling',
-      general: 'General & Data',
+      appearance: 'Appearance & Layout',
+      system: 'Interaction & Data',
       about: 'About'
     };
-    const zhMap = { models: '模型与引擎', engine: '硬件与推理', sampling: '对话与采样', general: '常规与数据', about: '关于 LlamaPulse Studio' };
+    const zhMap = {
+      models: '模型与引擎',
+      engine: '硬件与推理',
+      sampling: '对话与采样',
+      appearance: '外观与布局',
+      system: '交互与数据',
+      about: '关于 LlamaPulse Studio'
+    };
     return isEnLang() ? (enMap[name] || 'Settings') : (zhMap[name] || '设置');
   }
+
+  // ================= v1.5.0: Customizable UI Layout & Display Items =================
+  const TELE_CARD_IDS = ['quota', 'lastTurn', 'speedChart', 'gpuChart', 'engineInfo'];
+  const DEFAULT_UI_LAYOUT = {
+    sidebarPos: 'left',
+    inspectorPos: 'right',
+    hwMonitorPos: 'topbar',
+    engineBadgePos: 'topbar-left',
+    quotaPos: 'both',
+    subbarMode: 'both',
+    hwShowVram: true,
+    hwShowGpu: true,
+    hwShowRam: true,
+    hwShowKv: true,
+    showTopThemeBtn: true,
+    showTokenStatsNav: true,
+    showModelHubNav: true,
+    showStarterChips: true,
+    showThinkToggle: true,
+    showWebToggle: true,
+    showMsgTelemetry: true,
+    telemetryOrder: ['quota', 'lastTurn', 'speedChart', 'gpuChart', 'engineInfo'],
+    telemetryVisible: { quota: true, lastTurn: true, speedChart: true, gpuChart: true, engineInfo: true }
+  };
+
+  const UI_LAYOUT_PRESETS = {
+    standard: { ...DEFAULT_UI_LAYOUT, telemetryVisible: { ...DEFAULT_UI_LAYOUT.telemetryVisible }, telemetryOrder: [...DEFAULT_UI_LAYOUT.telemetryOrder] },
+    focus: {
+      ...DEFAULT_UI_LAYOUT,
+      sidebarPos: 'hidden',
+      inspectorPos: 'hidden',
+      hwMonitorPos: 'hidden',
+      engineBadgePos: 'topbar-left',
+      quotaPos: 'composer',
+      subbarMode: 'hidden',
+      showStarterChips: false,
+      showMsgTelemetry: false,
+      telemetryVisible: { ...DEFAULT_UI_LAYOUT.telemetryVisible },
+      telemetryOrder: [...DEFAULT_UI_LAYOUT.telemetryOrder]
+    },
+    monitor: {
+      ...DEFAULT_UI_LAYOUT,
+      sidebarPos: 'left',
+      inspectorPos: 'right',
+      hwMonitorPos: 'bottom',
+      engineBadgePos: 'topbar-left',
+      quotaPos: 'both',
+      subbarMode: 'both',
+      telemetryOrder: ['gpuChart', 'speedChart', 'lastTurn', 'quota', 'engineInfo'],
+      telemetryVisible: { quota: true, lastTurn: true, speedChart: true, gpuChart: true, engineInfo: true }
+    }
+  };
+
+  let currentUiLayout = normalizeUiLayout(loadCachedUiLayout());
+
+  function loadCachedUiLayout() {
+    try {
+      const raw = localStorage.getItem('lp-ui-layout');
+      return raw ? JSON.parse(raw) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function normalizeUiLayout(raw) {
+    const src = raw && typeof raw === 'object' ? raw : {};
+    const pick = (val, allowed, fallback) => allowed.includes(val) ? val : fallback;
+    const rawOrder = Array.isArray(src.telemetryOrder) ? src.telemetryOrder : [];
+    const seen = new Set();
+    const order = [];
+    rawOrder.forEach((id) => {
+      if (TELE_CARD_IDS.includes(id) && !seen.has(id)) {
+        seen.add(id);
+        order.push(id);
+      }
+    });
+    TELE_CARD_IDS.forEach((id) => {
+      if (!seen.has(id)) order.push(id);
+    });
+    const rawVis = (src.telemetryVisible && typeof src.telemetryVisible === 'object') ? src.telemetryVisible : {};
+    const vis = {};
+    TELE_CARD_IDS.forEach((id) => {
+      vis[id] = rawVis[id] !== false;
+    });
+    return {
+      sidebarPos: pick(src.sidebarPos, ['left', 'right', 'hidden'], 'left'),
+      inspectorPos: pick(src.inspectorPos, ['right', 'left', 'hidden'], 'right'),
+      hwMonitorPos: pick(src.hwMonitorPos, ['topbar', 'bottom', 'hidden'], 'topbar'),
+      engineBadgePos: pick(src.engineBadgePos, ['topbar-left', 'topbar-right', 'hidden'], 'topbar-left'),
+      quotaPos: pick(src.quotaPos, ['both', 'composer', 'inspector', 'hidden'], 'both'),
+      subbarMode: pick(src.subbarMode, ['both', 'hint', 'hidden'], 'both'),
+      hwShowVram: src.hwShowVram !== false,
+      hwShowGpu: src.hwShowGpu !== false,
+      hwShowRam: src.hwShowRam !== false,
+      hwShowKv: src.hwShowKv !== false,
+      showTopThemeBtn: src.showTopThemeBtn !== false,
+      showTokenStatsNav: src.showTokenStatsNav !== false,
+      showModelHubNav: src.showModelHubNav !== false,
+      showStarterChips: src.showStarterChips !== false,
+      showThinkToggle: src.showThinkToggle !== false,
+      showWebToggle: src.showWebToggle !== false,
+      showMsgTelemetry: src.showMsgTelemetry !== false,
+      telemetryOrder: order,
+      telemetryVisible: vis
+    };
+  }
+
+  function getTeleCardLabel(id) {
+    const zh = {
+      quota: '上下文剩余额度与压缩',
+      lastTurn: '最新一轮推理剖析',
+      speedChart: '吞吐速度曲线 (tok/s)',
+      gpuChart: 'GPU 显存与功耗曲线',
+      engineInfo: '引擎实例与休眠计时'
+    };
+    const en = {
+      quota: 'Context Quota & Compaction',
+      lastTurn: 'Latest Inference Breakdown',
+      speedChart: 'Throughput Curve (tok/s)',
+      gpuChart: 'GPU VRAM & Power Chart',
+      engineInfo: 'Engine & Idle Timer'
+    };
+    return isEnLang() ? (en[id] || id) : (zh[id] || id);
+  }
+
+  function applyUiLayout(layout, persist = false) {
+    const l = normalizeUiLayout(layout);
+    currentUiLayout = l;
+    try { localStorage.setItem('lp-ui-layout', JSON.stringify(l)); } catch {}
+    if (appConfig) appConfig.uiLayout = l;
+
+    const wb = document.querySelector('.workbench');
+    if (wb) {
+      wb.dataset.sidebarPos = l.sidebarPos;
+      wb.dataset.inspectorPos = l.inspectorPos;
+    }
+
+    const sidebar = $('sidebar');
+    const btnSide = $('btnToggleSidebar');
+    if (sidebar) sidebar.classList.toggle('layout-hidden', l.sidebarPos === 'hidden');
+    if (btnSide) btnSide.classList.toggle('layout-hidden', l.sidebarPos === 'hidden');
+
+    const inspector = $('inspector');
+    const btnInsp = $('btnToggleInspector');
+    if (inspector) inspector.classList.toggle('layout-hidden', l.inspectorPos === 'hidden');
+    if (btnInsp) btnInsp.classList.toggle('layout-hidden', l.inspectorPos === 'hidden');
+
+    const hwStrip = $('hwStrip');
+    const topbarHwSlot = $('topbarHwSlot');
+    const bottomHwBar = $('bottomHwBar');
+    if (hwStrip) {
+      if (l.hwMonitorPos === 'bottom' && bottomHwBar) {
+        if (hwStrip.parentElement !== bottomHwBar) bottomHwBar.appendChild(hwStrip);
+        hwStrip.classList.remove('layout-hidden');
+        bottomHwBar.classList.remove('hidden');
+      } else if (l.hwMonitorPos === 'topbar' && topbarHwSlot) {
+        if (hwStrip.parentElement !== topbarHwSlot) topbarHwSlot.appendChild(hwStrip);
+        hwStrip.classList.remove('layout-hidden');
+        bottomHwBar?.classList.add('hidden');
+      } else {
+        hwStrip.classList.add('layout-hidden');
+        bottomHwBar?.classList.add('hidden');
+      }
+    }
+
+    const engGroup = $('engineStatusGroup');
+    const engLeftSlot = $('topbarEngineLeftSlot');
+    const engRightSlot = $('topbarEngineRightSlot');
+    if (engGroup) {
+      if (l.engineBadgePos === 'topbar-right' && engRightSlot) {
+        if (engGroup.parentElement !== engRightSlot) engRightSlot.appendChild(engGroup);
+        engGroup.classList.remove('layout-hidden');
+      } else if (l.engineBadgePos === 'topbar-left' && engLeftSlot) {
+        if (engGroup.parentElement !== engLeftSlot) engLeftSlot.appendChild(engGroup);
+        engGroup.classList.remove('layout-hidden');
+      } else {
+        engGroup.classList.add('layout-hidden');
+      }
+    }
+
+    $('vramChip')?.classList.toggle('layout-hidden', !l.hwShowVram);
+    $('gpuCoreChip')?.classList.toggle('layout-hidden', !l.hwShowGpu);
+    $('ramChip')?.classList.toggle('layout-hidden', !l.hwShowRam);
+    $('kvSlotChip')?.classList.toggle('layout-hidden', !l.hwShowKv);
+
+    $('btnThemeToggle')?.classList.toggle('layout-hidden', !l.showTopThemeBtn);
+    $('btnTokenStatsNav')?.classList.toggle('layout-hidden', !l.showTokenStatsNav);
+    $('btnModelHubNav')?.classList.toggle('layout-hidden', !l.showModelHubNav);
+    $('starterRow')?.classList.toggle('layout-hidden', !l.showStarterChips);
+    $('thinkDropdown')?.classList.toggle('layout-hidden', !l.showThinkToggle);
+    $('btnToggleWeb')?.classList.toggle('layout-hidden', !l.showWebToggle);
+
+    const showComposerQuota = l.quotaPos === 'both' || l.quotaPos === 'composer';
+    const showInspectorQuota = l.quotaPos === 'both' || l.quotaPos === 'inspector';
+    $('composerQuotaPill')?.classList.toggle('layout-hidden', !showComposerQuota);
+
+    const subbar = $('composerSubbar');
+    if (subbar) {
+      subbar.classList.toggle('layout-hidden', l.subbarMode === 'hidden');
+      $('btnCopyApi')?.classList.toggle('layout-hidden', l.subbarMode !== 'both');
+    }
+
+    document.documentElement.dataset.hideMsgTelemetry = l.showMsgTelemetry ? 'false' : 'true';
+
+    const telePane = $('tab-telemetry');
+    if (telePane) {
+      l.telemetryOrder.forEach((id) => {
+        const card = telePane.querySelector(`[data-tele-card="${id}"]`);
+        if (!card) return;
+        telePane.appendChild(card);
+        const visible = l.telemetryVisible[id] !== false && (id !== 'quota' || showInspectorQuota);
+        card.classList.toggle('layout-hidden', !visible);
+      });
+    }
+
+    if (persist) {
+      postJson('/api/config', { uiLayout: l }).catch(() => {});
+    }
+  }
+
+  function renderTeleOrderList() {
+    const listEl = $('teleCardOrderList');
+    if (!listEl) return;
+    const order = currentUiLayout.telemetryOrder;
+    listEl.innerHTML = order.map((id, idx) => {
+      const checked = currentUiLayout.telemetryVisible[id] !== false ? 'checked' : '';
+      return `<div class="tele-order-row" data-tele-id="${id}">
+        <label class="tele-order-label">
+          <input type="checkbox" class="chk-tele-vis" data-tele-id="${id}" ${checked} />
+          <span>${escapeHtml(getTeleCardLabel(id))}</span>
+        </label>
+        <div class="tele-order-btns">
+          <button type="button" class="tele-move-btn" data-dir="-1" data-idx="${idx}" ${idx === 0 ? 'disabled' : ''} title="${L('上移', 'Move up')}">↑</button>
+          <button type="button" class="tele-move-btn" data-dir="1" data-idx="${idx}" ${idx === order.length - 1 ? 'disabled' : ''} title="${L('下移', 'Move down')}">↓</button>
+        </div>
+      </div>`;
+    }).join('');
+
+    listEl.querySelectorAll('.chk-tele-vis').forEach((chk) => {
+      chk.addEventListener('change', () => {
+        const id = chk.dataset.teleId;
+        const next = normalizeUiLayout(currentUiLayout);
+        next.telemetryVisible[id] = chk.checked;
+        applyUiLayout(next, true);
+      });
+    });
+
+    listEl.querySelectorAll('.tele-move-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.dataset.idx);
+        const dir = Number(btn.dataset.dir);
+        const target = idx + dir;
+        if (target < 0 || target >= currentUiLayout.telemetryOrder.length) return;
+        const next = normalizeUiLayout(currentUiLayout);
+        const tmp = next.telemetryOrder[idx];
+        next.telemetryOrder[idx] = next.telemetryOrder[target];
+        next.telemetryOrder[target] = tmp;
+        applyUiLayout(next, true);
+        renderTeleOrderList();
+      });
+    });
+  }
+
+  function fillUiLayoutForm() {
+    const l = currentUiLayout;
+    if ($('selSidebarPos')) $('selSidebarPos').value = l.sidebarPos;
+    if ($('selInspectorPos')) $('selInspectorPos').value = l.inspectorPos;
+    if ($('selHwMonitorPos')) $('selHwMonitorPos').value = l.hwMonitorPos;
+    if ($('selEngineBadgePos')) $('selEngineBadgePos').value = l.engineBadgePos;
+    if ($('selQuotaPos')) $('selQuotaPos').value = l.quotaPos;
+    if ($('selSubbarMode')) $('selSubbarMode').value = l.subbarMode;
+
+    if ($('chkHwVram')) $('chkHwVram').checked = Boolean(l.hwShowVram);
+    if ($('chkHwGpu')) $('chkHwGpu').checked = Boolean(l.hwShowGpu);
+    if ($('chkHwRam')) $('chkHwRam').checked = Boolean(l.hwShowRam);
+    if ($('chkHwKv')) $('chkHwKv').checked = Boolean(l.hwShowKv);
+
+    if ($('chkTopThemeBtn')) $('chkTopThemeBtn').checked = Boolean(l.showTopThemeBtn);
+    if ($('chkNavStats')) $('chkNavStats').checked = Boolean(l.showTokenStatsNav);
+    if ($('chkNavHub')) $('chkNavHub').checked = Boolean(l.showModelHubNav);
+    if ($('chkStarterChips')) $('chkStarterChips').checked = Boolean(l.showStarterChips);
+    if ($('chkThinkBtn')) $('chkThinkBtn').checked = Boolean(l.showThinkToggle);
+    if ($('chkWebBtn')) $('chkWebBtn').checked = Boolean(l.showWebToggle);
+    if ($('chkMsgTelemetry')) $('chkMsgTelemetry').checked = Boolean(l.showMsgTelemetry);
+    renderTeleOrderList();
+  }
+
+  function bindUiLayoutControls() {
+    const selectMap = {
+      selSidebarPos: 'sidebarPos',
+      selInspectorPos: 'inspectorPos',
+      selHwMonitorPos: 'hwMonitorPos',
+      selEngineBadgePos: 'engineBadgePos',
+      selQuotaPos: 'quotaPos',
+      selSubbarMode: 'subbarMode'
+    };
+    Object.entries(selectMap).forEach(([elId, key]) => {
+      $(elId)?.addEventListener('change', () => {
+        const next = normalizeUiLayout(currentUiLayout);
+        next[key] = $(elId).value;
+        applyUiLayout(next, true);
+      });
+    });
+
+    const boolMap = {
+      chkHwVram: 'hwShowVram',
+      chkHwGpu: 'hwShowGpu',
+      chkHwRam: 'hwShowRam',
+      chkHwKv: 'hwShowKv',
+      chkTopThemeBtn: 'showTopThemeBtn',
+      chkNavStats: 'showTokenStatsNav',
+      chkNavHub: 'showModelHubNav',
+      chkStarterChips: 'showStarterChips',
+      chkThinkBtn: 'showThinkToggle',
+      chkWebBtn: 'showWebToggle',
+      chkMsgTelemetry: 'showMsgTelemetry'
+    };
+    Object.entries(boolMap).forEach(([elId, key]) => {
+      $(elId)?.addEventListener('change', () => {
+        const next = normalizeUiLayout(currentUiLayout);
+        next[key] = Boolean($(elId).checked);
+        applyUiLayout(next, true);
+      });
+    });
+
+    document.querySelectorAll('.layout-preset-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const p = btn.dataset.layoutPreset;
+        const target = (p === 'reset' || p === 'standard')
+          ? UI_LAYOUT_PRESETS.standard
+          : (UI_LAYOUT_PRESETS[p] || UI_LAYOUT_PRESETS.standard);
+        applyUiLayout(target, true);
+        fillUiLayoutForm();
+      });
+    });
+  }
+  bindUiLayoutControls();
   let scanDebounce = null;
 
   function switchSettingsPane(name) {
@@ -3353,6 +3720,7 @@
     }
     if ($('selEngineBackend')) $('selEngineBackend').value = getRecommendedEngineBackend();
     if ($('chkExposeLocalApi')) $('chkExposeLocalApi').checked = Boolean(c.exposeLocalApi);
+    fillUiLayoutForm();
     refreshLocalApiSettingsUI();
     checkLlamaDirStatus(c.llamaDir || '');
     $('settingsSaveHint').textContent = engineStatus.state === 'running'
@@ -3744,6 +4112,7 @@ print(resp.choices[0].message.content)`;
     if ($('selUiLang')) $('selUiLang').value = next;
 
     renderThemePickers();
+    syncThemeGalleryToggleBtn();
     applyTheme(localStorage.getItem('lp-theme') || 'dark', false);
     if (appConfig) applyComposerFromConfig();
     updateEngineUI(engineStatus);
@@ -4054,6 +4423,7 @@ print(resp.choices[0].message.content)`;
       extraArgs: ($('inpExtraArgs')?.value || '').trim(),
       sendShortcut: $('selSendShortcut').value,
       uiLang: $('selUiLang')?.value || 'zh',
+      uiLayout: normalizeUiLayout(currentUiLayout),
       autoCollapseCodeLines: Number($('selCodeCollapse').value),
       sampling: {
         ...appConfig.sampling,
@@ -4266,6 +4636,7 @@ print(resp.choices[0].message.content)`;
   // ================= Init =================
   async function init() {
     window.LP_I18N?.applyToDom();
+    applyUiLayout(currentUiLayout, false);
     initUnifiedTooltips();
     try {
       const [state, chatsResp] = await Promise.all([
@@ -4275,7 +4646,9 @@ print(resp.choices[0].message.content)`;
       appConfig = state.config;
       const cfgLang = appConfig?.uiLang || window.LP_I18N?.getLang() || 'zh';
       if (window.LP_I18N) window.LP_I18N.setLang(cfgLang);
+      if (appConfig?.uiLayout) applyUiLayout(appConfig.uiLayout, false);
       renderThemePickers();
+      syncThemeGalleryToggleBtn();
       applyTheme(localStorage.getItem('lp-theme') || 'dark', false);
       applyComposerFromConfig();
       populateModels(state.models);
@@ -4333,12 +4706,17 @@ print(resp.choices[0].message.content)`;
     es.addEventListener('log', (ev) => appendLogUI(JSON.parse(ev.data)));
     es.addEventListener('config', (ev) => {
       const d = JSON.parse(ev.data);
-      if (d.config) { appConfig = d.config; applyComposerFromConfig(); updateModelDot(); }
+      if (d.config) {
+        appConfig = d.config;
+        if (d.config.uiLayout) applyUiLayout(d.config.uiLayout, false);
+        applyComposerFromConfig();
+        updateModelDot();
+      }
     });
   }
 
   // ================= v1.3.0: In-App Update Check & One-Click Update =================
-  let currentAppVersion = '1.4.0';
+  let currentAppVersion = '1.5.0';
   let latestUpdateInfo = null;
   let appUpdateActive = false;
 

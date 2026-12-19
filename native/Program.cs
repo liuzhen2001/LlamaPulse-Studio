@@ -468,6 +468,7 @@ namespace LlamaPulseNative
             var bmp = new Bitmap(32, 32);
             using (Graphics g = Graphics.FromImage(bmp))
             {
+                g.Clear(Color.Transparent);
                 g.SmoothingMode = SmoothingMode.HighQuality;
                 using (var path = new GraphicsPath())
                 {
@@ -477,18 +478,27 @@ namespace LlamaPulseNative
                     path.AddArc(31 - r * 2, 31 - r * 2, r * 2, r * 2, 0, 90);
                     path.AddArc(1, 31 - r * 2, r * 2, r * 2, 90, 90);
                     path.CloseFigure();
-                    using (var br = new LinearGradientBrush(new Rectangle(1, 1, 30, 30), Color.FromArgb(49, 46, 129), Color.FromArgb(6, 182, 212), 45f))
+                    using (var br = new LinearGradientBrush(new Rectangle(1, 1, 30, 30), Color.FromArgb(248, 251, 255), Color.FromArgb(227, 240, 255), 45f))
                     {
                         g.FillPath(br, path);
                     }
+                    using (var bpen = new Pen(Color.FromArgb(197, 219, 248), 1.2f))
+                    {
+                        g.DrawPath(bpen, path);
+                    }
                 }
                 PointF[] wave = new PointF[] {
-                    new PointF(5f, 18.5f), new PointF(9.5f, 18.5f), new PointF(12.5f, 10.5f),
-                    new PointF(16.5f, 23.5f), new PointF(19.5f, 15f), new PointF(22f, 18.5f), new PointF(27f, 18.5f)
+                    new PointF(6.5f, 19f), new PointF(10.8f, 19f), new PointF(13.5f, 10.8f),
+                    new PointF(17.2f, 21.8f), new PointF(20.2f, 14.2f), new PointF(22.5f, 17.5f), new PointF(25.5f, 17.5f)
                 };
-                using (var pen = new Pen(Color.White, 2.4f) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+                using (var wbr = new LinearGradientBrush(new PointF(6f, 18f), new PointF(26f, 12f), Color.FromArgb(37, 99, 235), Color.FromArgb(13, 148, 136)))
+                using (var pen = new Pen(wbr, 2.5f) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
                 {
                     g.DrawLines(pen, wave);
+                }
+                using (var dot = new SolidBrush(Color.FromArgb(13, 148, 136)))
+                {
+                    g.FillEllipse(dot, 23.8f, 15.8f, 3.4f, 3.4f);
                 }
             }
             return Icon.FromHandle(bmp.GetHicon());

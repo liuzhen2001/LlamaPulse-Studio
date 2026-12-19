@@ -12,7 +12,7 @@ Built with **Native C# (.NET) + WebView2 + llama.cpp** · No Node.js / Python re
 [![Downloads](https://img.shields.io/github/downloads/liuzhen2001/LlamaPulse-Studio/total?style=flat-square)](https://github.com/liuzhen2001/LlamaPulse-Studio/releases)
 [![License](https://img.shields.io/badge/License-MIT-10b981?style=flat-square)](LICENSE)
 
-[简体中文](README.md) · [📖 User Guide (Chinese)](docs/USER_GUIDE.md) · [🚀 Quick Start](#quick-start) · [⬇ Download](https://github.com/liuzhen2001/LlamaPulse-Studio/releases/latest)
+[简体中文](README.md) · [📖 Full User Guide](docs/USER_GUIDE.en.md) · [🚀 Quick Start](#quick-start) · [⬇ Download](https://github.com/liuzhen2001/LlamaPulse-Studio/releases/latest)
 
 </div>
 
@@ -24,16 +24,19 @@ Running local LLMs on Windows usually means terminal commands, environment setup
 
 ## ✨ Screenshots
 
-### Live inference & local-only hardware monitor (Tokyo Night dark theme)
+> Captured in the unified **Pure Mist** light theme. All VRAM, temperature, power, speed, KV/MTP metrics, and chat histories stay strictly on your PC — zero cloud telemetry.
+
+### Live inference & local-only hardware monitor
 ![LlamaPulse Studio live telemetry demo](docs/images/00-telemetry-live.gif)
 
-> 🔒 **100% Local-only Live Hardware Monitor**: All VRAM, temperature, power, speed, KV/MTP metrics, and chat histories stay strictly on your PC. Zero cloud telemetry or analytics leaves your machine.
-
-### Zero-VRAM standby home (light theme)
+### Zero-VRAM standby home
 ![LlamaPulse Studio home](docs/images/01-home-light.png)
 
-### Deep reasoning, live SVG preview and full telemetry (dark theme)
-![Chat and real-time telemetry](docs/images/02-chat-dark.png)
+### Deep reasoning, live SVG preview & full telemetry
+![Chat and real-time telemetry](docs/images/02-chat-light.png)
+
+### 14 themes & customizable layout
+![Themes and customizable layout demo](docs/images/07-layout-themes-demo.gif)
 
 ## 📊 Desktop Size Comparison (2026-12)
 
@@ -55,7 +58,7 @@ Running local LLMs on Windows usually means terminal commands, environment setup
 - **Per-model settings & deep tuning**: Auto-detects model metadata to suggest optimal defaults and remembers settings per model; supports 64K–1M+ custom context, K/V cache quantization, and MoE offloading.
 - **Local OpenAI-compatible API**: Optional persistent API key bound to `127.0.0.1` for Chatbox, Cherry Studio, Cursor, or Python scripts.
 - **Web search & multimodal tools**: Built-in web search with clickable sources (works with or without a proxy), image vision, document/project uploads, collapsible code blocks, and live SVG / HTML preview.
-- **14 themes & bilingual UI**: 8 classic palettes plus 6 signature style themes (Aurora Glass, Cyber Terminal, Neo-Brutalism, Editorial Print, Liquid Frost, Blueprint CAD) synced with the Windows 11 title bar, with instant Chinese / English switching in Settings.
+- **14 themes, custom layout & bilingual UI**: 8 classic palettes plus 6 signature style themes (Aurora Glass, Cyber Terminal, Neo-Brutalism, Editorial Print, Liquid Frost, Blueprint CAD), customizable panel positions, item visibility and telemetry card order, plus instant Chinese / English switching.
 
 ## 🚀 Quick Start
 

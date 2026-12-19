@@ -206,6 +206,7 @@ namespace LlamaPulseNative
                 { "autoCollapseCodeLines", 18 },
                 { "sendShortcut", "enter" },
                 { "uiLang", "zh" },
+                { "uiLayout", CreateDefaultUiLayout() },
                 { "historyRoundsLimit", 0 },
                 { "autoCompactContext", true },
                 { "enableWebSearch", false },
@@ -243,7 +244,7 @@ namespace LlamaPulseNative
             "batchSize", "ubatchSize", "contextShift", "extraArgs", "llamaPort",
             "exposeLocalApi", "localApiKey",
             "autoStartEngine", "idleSleepMinutes", "closeAction", "autoCollapseCodeLines",
-            "sendShortcut", "uiLang", "historyRoundsLimit", "autoCompactContext", "enableWebSearch", "lastProjectDir",
+            "sendShortcut", "uiLang", "uiLayout", "historyRoundsLimit", "autoCompactContext", "enableWebSearch", "lastProjectDir",
             "sampling"
         };
 
@@ -293,6 +294,125 @@ namespace LlamaPulseNative
             }
         }
 
+        private static readonly string[] ValidTelemetryCards = new string[]
+        {
+            "quota", "lastTurn", "speedChart", "gpuChart", "engineInfo"
+        };
+
+        private static readonly HashSet<string> AllowedSidebarPos = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "left", "right", "hidden" };
+        private static readonly HashSet<string> AllowedInspectorPos = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "right", "left", "hidden" };
+        private static readonly HashSet<string> AllowedHwMonitorPos = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "topbar", "bottom", "hidden" };
+        private static readonly HashSet<string> AllowedEngineBadgePos = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "topbar-left", "topbar-right", "hidden" };
+        private static readonly HashSet<string> AllowedQuotaPos = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "both", "composer", "inspector", "hidden" };
+        private static readonly HashSet<string> AllowedSubbarMode = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "both", "hint", "hidden" };
+
+        public static Dictionary<string, object> CreateDefaultUiLayout()
+        {
+            return new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                { "sidebarPos", "left" },
+                { "inspectorPos", "right" },
+                { "hwMonitorPos", "topbar" },
+                { "engineBadgePos", "topbar-left" },
+                { "quotaPos", "both" },
+                { "subbarMode", "both" },
+                { "hwShowVram", true },
+                { "hwShowGpu", true },
+                { "hwShowRam", true },
+                { "hwShowKv", true },
+                { "showTopThemeBtn", true },
+                { "showTokenStatsNav", true },
+                { "showModelHubNav", true },
+                { "showStarterChips", true },
+                { "showThinkToggle", true },
+                { "showWebToggle", true },
+                { "showMsgTelemetry", true },
+                { "telemetryOrder", new List<object> { "quota", "lastTurn", "speedChart", "gpuChart", "engineInfo" } },
+                {
+                    "telemetryVisible", new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        { "quota", true },
+                        { "lastTurn", true },
+                        { "speedChart", true },
+                        { "gpuChart", true },
+                        { "engineInfo", true }
+                    }
+                }
+            };
+        }
+
+        private static string PickAllowedEnum(Dictionary<string, object> src, string key, HashSet<string> allowed, string fallback)
+        {
+            if (src == null || !src.ContainsKey(key) || src[key] == null) return fallback;
+            string v = src[key].ToString().Trim().ToLowerInvariant();
+            return allowed.Contains(v) ? v : fallback;
+        }
+
+        private static Dictionary<string, object> SanitizeUiLayout(Dictionary<string, object> incoming)
+        {
+            var result = CreateDefaultUiLayout();
+            if (incoming == null) return result;
+
+            if (incoming.ContainsKey("sidebarPos")) result["sidebarPos"] = PickAllowedEnum(incoming, "sidebarPos", AllowedSidebarPos, "left");
+            if (incoming.ContainsKey("inspectorPos")) result["inspectorPos"] = PickAllowedEnum(incoming, "inspectorPos", AllowedInspectorPos, "right");
+            if (incoming.ContainsKey("hwMonitorPos")) result["hwMonitorPos"] = PickAllowedEnum(incoming, "hwMonitorPos", AllowedHwMonitorPos, "topbar");
+            if (incoming.ContainsKey("engineBadgePos")) result["engineBadgePos"] = PickAllowedEnum(incoming, "engineBadgePos", AllowedEngineBadgePos, "topbar-left");
+            if (incoming.ContainsKey("quotaPos")) result["quotaPos"] = PickAllowedEnum(incoming, "quotaPos", AllowedQuotaPos, "both");
+            if (incoming.ContainsKey("subbarMode")) result["subbarMode"] = PickAllowedEnum(incoming, "subbarMode", AllowedSubbarMode, "both");
+
+            string[] boolKeys = new string[]
+            {
+                "hwShowVram", "hwShowGpu", "hwShowRam", "hwShowKv",
+                "showTopThemeBtn", "showTokenStatsNav", "showModelHubNav",
+                "showStarterChips", "showThinkToggle", "showWebToggle", "showMsgTelemetry"
+            };
+            for (int i = 0; i < boolKeys.Length; i++)
+            {
+                string bk = boolKeys[i];
+                if (incoming.ContainsKey(bk) && incoming[bk] != null)
+                {
+                    result[bk] = JsonHelper.GetBool(incoming, bk, true);
+                }
+            }
+
+            if (incoming.ContainsKey("telemetryOrder"))
+            {
+                var rawList = JsonHelper.GetList(incoming, "telemetryOrder");
+                var order = new List<object>();
+                var seen = new HashSet<string>(StringComparer.Ordinal);
+                var validSet = new HashSet<string>(ValidTelemetryCards, StringComparer.Ordinal);
+                if (rawList != null)
+                {
+                    for (int i = 0; i < rawList.Count; i++)
+                    {
+                        if (rawList[i] == null) continue;
+                        string id = rawList[i].ToString().Trim();
+                        if (validSet.Contains(id) && seen.Add(id)) order.Add(id);
+                    }
+                }
+                for (int i = 0; i < ValidTelemetryCards.Length; i++)
+                {
+                    string id = ValidTelemetryCards[i];
+                    if (seen.Add(id)) order.Add(id);
+                }
+                result["telemetryOrder"] = order;
+            }
+
+            if (incoming.ContainsKey("telemetryVisible"))
+            {
+                var visIn = JsonHelper.GetDict(incoming, "telemetryVisible");
+                var visOut = new Dictionary<string, object>(StringComparer.Ordinal);
+                for (int i = 0; i < ValidTelemetryCards.Length; i++)
+                {
+                    string id = ValidTelemetryCards[i];
+                    visOut[id] = (visIn != null && visIn.ContainsKey(id)) ? JsonHelper.GetBool(visIn, id, true) : true;
+                }
+                result["telemetryVisible"] = visOut;
+            }
+
+            return result;
+        }
+
         private static Dictionary<string, object> SanitizeConfigPatch(Dictionary<string, object> incoming)
         {
             var clean = new Dictionary<string, object>(StringComparer.Ordinal);
@@ -301,6 +421,13 @@ namespace LlamaPulseNative
             foreach (var kv in incoming)
             {
                 if (!AllowedTopLevelConfigKeys.Contains(kv.Key) || kv.Value == null) continue;
+
+                if (kv.Key == "uiLayout")
+                {
+                    var layoutIn = kv.Value as Dictionary<string, object>;
+                    if (layoutIn != null) clean["uiLayout"] = SanitizeUiLayout(layoutIn);
+                    continue;
+                }
 
                 if (kv.Key == "sampling")
                 {
