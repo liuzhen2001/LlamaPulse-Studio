@@ -49,13 +49,13 @@ Running local LLMs on Windows usually means terminal commands, environment setup
 ## 🌟 Features
 
 - **Tiny native app & ready to use**: Pure C# + built-in WebView2, ~0.7 MB installer, no Node.js or Python needed, with built-in `llama.cpp` download and one-click in-app updates.
-- **Zero-VRAM standby & on-demand loading**: Uses no VRAM at startup; loads models on your first message, with one-click release and idle auto-sleep.
+- **Zero-VRAM standby & long-chat continuity**: Uses no VRAM at startup, loads on demand with idle auto-sleep; auto-compacts near the context limit and supports one-click continue when output is truncated.
 - **Built-in Model Hub & VRAM recommendations**: Search GGUF models from ModelScope, HF-Mirror, or Hugging Face with automatic quantization recommendations for your GPU and resumable downloads.
 - **All-in-one local monitor & export**: Live GPU VRAM/temp/power, gen & prefill speed, TTFT, KV cache hit rate, MTP acceptance, and token analytics dashboard — exportable as CSV or JSON.
 - **Per-model settings & deep tuning**: Auto-detects model metadata to suggest optimal defaults and remembers settings per model; supports 64K–1M+ custom context, K/V cache quantization, and MoE offloading.
 - **Local OpenAI-compatible API**: Optional persistent API key bound to `127.0.0.1` for Chatbox, Cherry Studio, Cursor, or Python scripts.
 - **Web search & multimodal tools**: Built-in web search with clickable sources (works with or without a proxy), image vision, document/project uploads, collapsible code blocks, and live SVG / HTML preview.
-- **8 themes**: 5 dark + 3 light Antigravity-style themes synced with the Windows 11 title bar.
+- **14 themes & bilingual UI**: 8 classic palettes plus 6 signature style themes (Aurora Glass, Cyber Terminal, Neo-Brutalism, Editorial Print, Liquid Frost, Blueprint CAD) synced with the Windows 11 title bar, with instant Chinese / English switching in Settings.
 
 ## 🚀 Quick Start
 

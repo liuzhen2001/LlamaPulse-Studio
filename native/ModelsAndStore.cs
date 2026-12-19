@@ -205,7 +205,9 @@ namespace LlamaPulseNative
                 { "closeAction", "exit" },
                 { "autoCollapseCodeLines", 18 },
                 { "sendShortcut", "enter" },
+                { "uiLang", "zh" },
                 { "historyRoundsLimit", 0 },
+                { "autoCompactContext", true },
                 { "enableWebSearch", false },
                 { "lastProjectDir", "" },
                 { "modelProfiles", new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase) },
@@ -241,7 +243,7 @@ namespace LlamaPulseNative
             "batchSize", "ubatchSize", "contextShift", "extraArgs", "llamaPort",
             "exposeLocalApi", "localApiKey",
             "autoStartEngine", "idleSleepMinutes", "closeAction", "autoCollapseCodeLines",
-            "sendShortcut", "historyRoundsLimit", "enableWebSearch", "lastProjectDir",
+            "sendShortcut", "uiLang", "historyRoundsLimit", "autoCompactContext", "enableWebSearch", "lastProjectDir",
             "sampling"
         };
 
@@ -423,6 +425,12 @@ namespace LlamaPulseNative
                             clean[kv.Key] = (sc == "shift_enter") ? "shift_enter" : "enter";
                             break;
                         }
+                    case "uiLang":
+                        {
+                            string lang = kv.Value.ToString().Trim().ToLowerInvariant();
+                            clean[kv.Key] = (lang == "en") ? "en" : "zh";
+                            break;
+                        }
                     case "localApiKey":
                         {
                             string k = kv.Value.ToString().Trim();
@@ -552,7 +560,7 @@ namespace LlamaPulseNative
             "enableVision", "ctxSize", "fitMode", "fitTargetMiB", "nGpuLayers",
             "nCpuMoe", "moeCacheMiB", "kvOffload", "threads", "threadsBatch",
             "flashAttn", "cacheTypeK", "cacheTypeV", "enableMtp", "mtpDraftMax",
-            "batchSize", "ubatchSize", "contextShift", "extraArgs", "historyRoundsLimit"
+            "batchSize", "ubatchSize", "contextShift", "extraArgs", "historyRoundsLimit", "autoCompactContext"
         };
 
         public static string NormalizeModelKey(string modelPath)
@@ -719,6 +727,7 @@ namespace LlamaPulseNative
                 { "contextShift", true },
                 { "extraArgs", "" },
                 { "historyRoundsLimit", 0 },
+                { "autoCompactContext", true },
                 {
                     "sampling", new Dictionary<string, object>(StringComparer.Ordinal)
                     {

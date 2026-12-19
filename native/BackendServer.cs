@@ -715,6 +715,12 @@ namespace LlamaPulseNative
                     return;
                 }
 
+                if (method == "POST" && path == "/api/chat/compact")
+                {
+                    await HandleChatCompactAsync(req, resp).ConfigureAwait(false);
+                    return;
+                }
+
                 if (method == "POST" && path == "/api/chat/abort")
                 {
                     engine.AbortActiveChat();
@@ -959,6 +965,7 @@ namespace LlamaPulseNative
             Dictionary<string, object> searchRecord = null;
             string fullReasoning = "";
             string fullContent = "";
+            bool continueMode = JsonHelper.GetBool(payload, "continueMode", false);
 
             try
             {
@@ -991,8 +998,10 @@ namespace LlamaPulseNative
                     ? JsonHelper.GetBool(payload, "enableWebSearch", false)
                     : JsonHelper.GetBool(cfg, "enableWebSearch", false);
 
+                string contextSummary = JsonHelper.GetStr(payload, "contextSummary").Trim();
+
                 var userMsg = JsonHelper.GetDict(payload, "userMessage");
-                if (!string.IsNullOrEmpty(chatId) && userMsg != null)
+                if (!continueMode && !string.IsNullOrEmpty(chatId) && userMsg != null)
                 {
                     var baseMsgs = JsonHelper.GetList(payload, "baseMessages");
                     if (baseMsgs != null) store.ResetChatBaseMessages(chatId, baseMsgs);
@@ -1115,9 +1124,10 @@ namespace LlamaPulseNative
 
                 var messages = new List<Dictionary<string, object>>();
                 string sysPrompt = JsonHelper.GetStr(samp, "systemPrompt").Trim();
-                if (!string.IsNullOrEmpty(sysPrompt))
+                string mergedSys = BuildMergedSystemPrompt(sysPrompt, contextSummary);
+                if (!string.IsNullOrEmpty(mergedSys))
                 {
-                    messages.Add(new Dictionary<string, object>(StringComparer.Ordinal) { { "role", "system" }, { "content", sysPrompt } });
+                    messages.Add(new Dictionary<string, object>(StringComparer.Ordinal) { { "role", "system" }, { "content", mergedSys } });
                 }
                 messages.AddRange(rawMessages);
 
@@ -1248,6 +1258,38 @@ namespace LlamaPulseNative
                     {
                         engine.PushLog(string.Format("[LlamaPulse] 当前模型模板不支持 reasoning_effort=\"{0}\"，已自动降级为非线性动态配额 ({1} tok)", thinkEffort, thinkBudget), "stdout");
                         upstream = await sendUpstream(false).ConfigureAwait(false);
+                    }
+                    else if (Regex.IsMatch(errPreview, @"exceed_context_size|context size|n_ctx|too long", RegexOptions.IgnoreCase) && rawMessages.Count > 2)
+                    {
+                        writeSse("status", new Dictionary<string, object> { { "phase", "compacting" }, { "message", "🗜️ 上下文超出窗口，正在自动压缩早期对话并重新计算上下文..." } });
+                        engine.PushLog("[LlamaPulse] 检测到上下文超出窗口限制，正在自动压缩早期对话并重试...", "warn");
+
+                        int keepCount = Math.Min(3, rawMessages.Count - 1);
+                        int splitIdx = rawMessages.Count - keepCount;
+                        var older = rawMessages.GetRange(0, splitIdx);
+                        var recent = rawMessages.GetRange(splitIdx, keepCount);
+
+                        string newSummary = await SummarizeMessagesAsync(older, contextSummary, llamaPort, modelAlias, ctxSize, reqAbort.Token).ConfigureAwait(false);
+                        int sumTok = SystemAndFiles.EstimateTokens(newSummary);
+                        contextSummary = newSummary;
+
+                        messages.Clear();
+                        string reSys = BuildMergedSystemPrompt(sysPrompt, contextSummary);
+                        if (!string.IsNullOrEmpty(reSys))
+                        {
+                            messages.Add(new Dictionary<string, object>(StringComparer.Ordinal) { { "role", "system" }, { "content", reSys } });
+                        }
+                        messages.AddRange(recent);
+
+                        writeSse("compacted", new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            { "summary", newSummary },
+                            { "summaryTokens", sumTok },
+                            { "keptRecentCount", keepCount },
+                            { "auto", true }
+                        });
+                        engine.ResetTurnLogStats();
+                        upstream = await sendUpstream(true).ConfigureAwait(false);
                     }
                     else
                     {
@@ -1432,7 +1474,7 @@ namespace LlamaPulseNative
                     { "maxTokensLimit", maxOutTokens }
                 };
 
-                if (!string.IsNullOrEmpty(chatId))
+                if (!continueMode && !string.IsNullOrEmpty(chatId))
                 {
                     store.UpsertChatTurn(chatId, chatTitle, null, new Dictionary<string, object>(StringComparer.Ordinal)
                     {
@@ -1450,7 +1492,7 @@ namespace LlamaPulseNative
             }
             catch (OperationCanceledException)
             {
-                if (!string.IsNullOrEmpty(chatId) && (!string.IsNullOrEmpty(fullContent) || !string.IsNullOrEmpty(fullReasoning)))
+                if (!continueMode && !string.IsNullOrEmpty(chatId) && (!string.IsNullOrEmpty(fullContent) || !string.IsNullOrEmpty(fullReasoning)))
                 {
                     store.UpsertChatTurn(chatId, chatTitle, null, new Dictionary<string, object>(StringComparer.Ordinal)
                     {
@@ -1474,6 +1516,186 @@ namespace LlamaPulseNative
                 engine.SetGenerating(false, null);
                 try { resp.Close(); } catch { }
             }
+        }
+
+        private static string BuildMergedSystemPrompt(string sysPrompt, string contextSummary)
+        {
+            string s = (sysPrompt ?? "").Trim();
+            string sum = (contextSummary ?? "").Trim();
+            if (string.IsNullOrEmpty(sum)) return s;
+            string block = "【以下是更早对话的压缩上下文摘要，请结合摘要与后续最新消息保持连贯理解】\n" + sum;
+            return string.IsNullOrEmpty(s) ? block : (s + "\n\n" + block);
+        }
+
+        private static string ExtractPlainMessageText(Dictionary<string, object> msg)
+        {
+            if (msg == null) return "";
+            if (msg.ContainsKey("content"))
+            {
+                var strC = msg["content"] as string;
+                if (strC != null) return strC;
+                var arrC = JsonHelper.GetList(msg, "content");
+                if (arrC != null)
+                {
+                    var parts = new List<string>();
+                    foreach (var part in arrC)
+                    {
+                        var pd = part as Dictionary<string, object>;
+                        if (pd == null) continue;
+                        string type = JsonHelper.GetStr(pd, "type");
+                        if (type == "text") parts.Add(JsonHelper.GetStr(pd, "text"));
+                        else if (type == "image_url") parts.Add("[图片附件]");
+                    }
+                    return string.Join("\n", parts.ToArray());
+                }
+            }
+            return JsonHelper.GetStr(msg, "text");
+        }
+
+        private async Task<string> SummarizeMessagesAsync(
+            List<Dictionary<string, object>> oldMessages,
+            string existingSummary,
+            int llamaPort,
+            string modelAlias,
+            int ctxSize,
+            CancellationToken ct)
+        {
+            int maxChars = Math.Min(120000, Math.Max(8000, (int)Math.Floor(ctxSize * 0.65 * 2.2)));
+            var sb = new StringBuilder();
+            if (!string.IsNullOrWhiteSpace(existingSummary))
+            {
+                sb.AppendLine("[已有早期摘要]");
+                sb.AppendLine(existingSummary.Trim());
+                sb.AppendLine();
+            }
+
+            var lines = new List<string>();
+            if (oldMessages != null)
+            {
+                foreach (var m in oldMessages)
+                {
+                    string role = JsonHelper.GetStr(m, "role", "user");
+                    string roleLabel = role == "assistant" ? "助手" : (role == "system" ? "系统" : "用户");
+                    string txt = ExtractPlainMessageText(m).Trim();
+                    if (txt.Length > 4000) txt = txt.Substring(0, 4000) + "...[已截断]";
+                    if (string.IsNullOrEmpty(txt)) continue;
+                    lines.Add(roleLabel + ": " + txt);
+                }
+            }
+
+            // Keep newer portion of oldMessages if combined transcript exceeds maxChars
+            var keptLines = new List<string>();
+            int used = sb.Length;
+            for (int i = lines.Count - 1; i >= 0; i--)
+            {
+                int need = lines[i].Length + 2;
+                if (used + need > maxChars && keptLines.Count > 0) break;
+                keptLines.Add(lines[i]);
+                used += need;
+            }
+            keptLines.Reverse();
+            foreach (var l in keptLines) sb.AppendLine(l);
+
+            string sysInstruction =
+                "你是对话上下文压缩助手。请将下面的历史对话（及已有摘要）压缩为简洁、准确、信息密度高的结构化中文摘要，供后续对话无缝衔接。\n" +
+                "必须包含三部分：\n" +
+                "1. 用户核心目标与约束偏好\n" +
+                "2. 已确认的关键结论、事实、文件路径/代码要点或参数\n" +
+                "3. 当前进展与待继续事项\n" +
+                "只输出摘要正文，不要寒暄，尽量控制在 800~1200 字以内。";
+
+            var reqObj = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                { "model", string.IsNullOrEmpty(modelAlias) ? "local-model" : modelAlias },
+                { "stream", false },
+                { "temperature", 0.2 },
+                { "max_tokens", 1800 },
+                { "reasoning_budget", 0 },
+                { "thinking_budget_tokens", 0 },
+                { "chat_template_kwargs", new Dictionary<string, object> { { "enable_thinking", false } } },
+                {
+                    "messages", new object[]
+                    {
+                        new Dictionary<string, object> { { "role", "system" }, { "content", sysInstruction } },
+                        new Dictionary<string, object> { { "role", "user" }, { "content", sb.ToString() } }
+                    }
+                }
+            };
+
+            string upstreamUrl = "http://127.0.0.1:" + llamaPort + "/v1/chat/completions";
+            using (var cts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            {
+                cts.CancelAfter(60000);
+                using (var m = new HttpRequestMessage(HttpMethod.Post, upstreamUrl))
+                {
+                    m.Headers.Authorization = new AuthenticationHeaderValue("Bearer", engine.LlamaApiKey);
+                    m.Content = new StringContent(JsonHelper.Serialize(reqObj), Encoding.UTF8, "application/json");
+                    using (var resp = await chatHttp.SendAsync(m, HttpCompletionOption.ResponseContentRead, cts.Token).ConfigureAwait(false))
+                    {
+                        if (!resp.IsSuccessStatusCode)
+                        {
+                            string err = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                            throw new Exception("上下文压缩摘要请求失败 (" + (int)resp.StatusCode + "): " + err);
+                        }
+                        string rawJson = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                        var parsed = JsonHelper.DeserializeDict(rawJson);
+                        var choices = JsonHelper.GetList(parsed, "choices");
+                        if (choices != null && choices.Count > 0)
+                        {
+                            var c0 = choices[0] as Dictionary<string, object>;
+                            var msg = JsonHelper.GetDict(c0, "message");
+                            string summary = JsonHelper.GetStr(msg, "content").Trim();
+                            if (!string.IsNullOrEmpty(summary)) return summary;
+                        }
+                    }
+                }
+            }
+            return !string.IsNullOrWhiteSpace(existingSummary) ? existingSummary.Trim() : "（早期对话已自动折叠压缩）";
+        }
+
+        private async Task HandleChatCompactAsync(HttpListenerRequest req, HttpListenerResponse resp)
+        {
+            var payload = ReadJsonBody(req);
+            var msgList = JsonHelper.GetList(payload, "messages");
+            string existingSummary = JsonHelper.GetStr(payload, "existingSummary").Trim();
+            if (msgList == null || msgList.Count == 0)
+            {
+                SendJson(resp, 400, new Dictionary<string, object> { { "ok", false }, { "error", "没有可压缩的历史消息" } });
+                return;
+            }
+
+            var oldMessages = new List<Dictionary<string, object>>();
+            foreach (var item in msgList)
+            {
+                var d = item as Dictionary<string, object>;
+                if (d != null) oldMessages.Add(d);
+            }
+
+            var cfg = store.GetConfigSnapshot();
+            string wantModel = JsonHelper.GetStr(cfg, "modelPath");
+            string loaded = engine.LoadedModelPath;
+            bool needSwitch = engine.State == "running" && !string.IsNullOrEmpty(loaded) && !string.IsNullOrEmpty(wantModel) && !string.Equals(loaded, wantModel, StringComparison.OrdinalIgnoreCase);
+            if (engine.State != "running" || needSwitch)
+            {
+                await engine.StartEngineAsync().ConfigureAwait(false);
+                cfg = store.GetConfigSnapshot();
+            }
+
+            int llamaPort = JsonHelper.GetInt(cfg, "llamaPort", 8088);
+            string modelAlias = JsonHelper.GetStr(cfg, "modelAlias", "local-model");
+            int ctxSize = JsonHelper.GetInt(cfg, "ctxSize", 65536);
+
+            string summary = await SummarizeMessagesAsync(oldMessages, existingSummary, llamaPort, modelAlias, ctxSize, serverCts.Token).ConfigureAwait(false);
+            int sumTokens = SystemAndFiles.EstimateTokens(summary);
+
+            engine.PushLog(string.Format("[LlamaPulse] 上下文已压缩 ({0} 条消息 -> ~{1} tok 摘要)", oldMessages.Count, sumTokens), "stdout");
+            SendJson(resp, 200, new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                { "ok", true },
+                { "summary", summary },
+                { "summaryTokens", sumTokens },
+                { "model", modelAlias }
+            });
         }
 
         public void Dispose()
