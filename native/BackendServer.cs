@@ -25,6 +25,7 @@ namespace LlamaPulseNative
         private readonly LlamaEngine engine;
         private readonly EngineDownloader downloader;
         private readonly ModelHubService modelHub;
+        private readonly AppUpdater appUpdater;
         private readonly Action onShutdownRequested;
         private readonly Func<Form> getOwnerForm;
 
@@ -70,6 +71,7 @@ namespace LlamaPulseNative
             engine = new LlamaEngine(store, jobManager, BroadcastSse, GetSseClientCount);
             downloader = new EngineDownloader(appDir, store, engine, BroadcastSse);
             modelHub = new ModelHubService(store, engine, BroadcastSse);
+            appUpdater = new AppUpdater(appDir, engine, BroadcastSse);
             pingTimer = new System.Threading.Timer(_ => BroadcastRaw(": ping\n\n"), null, 20000, 20000);
         }
 
@@ -646,6 +648,39 @@ namespace LlamaPulseNative
                 if (method == "POST" && path == "/api/hub/download/cancel")
                 {
                     modelHub.Cancel();
+                    SendJson(resp, 200, new Dictionary<string, object> { { "ok", true } });
+                    return;
+                }
+
+                if (method == "GET" && path == "/api/app/version")
+                {
+                    SendJson(resp, 200, new Dictionary<string, object> { { "ok", true }, { "version", AppUpdater.GetCurrentVersionString() } });
+                    return;
+                }
+
+                if (method == "GET" && path == "/api/app/update/check")
+                {
+                    var info = await appUpdater.CheckForUpdateAsync(serverCts.Token).ConfigureAwait(false);
+                    SendJson(resp, 200, info);
+                    return;
+                }
+
+                if (method == "GET" && path == "/api/app/update/status")
+                {
+                    SendJson(resp, 200, appUpdater.GetStatusSnapshot());
+                    return;
+                }
+
+                if (method == "POST" && path == "/api/app/update/apply")
+                {
+                    var _ = Task.Run(() => appUpdater.StartUpdateAsync(onShutdownRequested));
+                    SendJson(resp, 200, new Dictionary<string, object> { { "ok", true } });
+                    return;
+                }
+
+                if (method == "POST" && path == "/api/app/update/cancel")
+                {
+                    appUpdater.Cancel();
                     SendJson(resp, 200, new Dictionary<string, object> { { "ok", true } });
                     return;
                 }
@@ -1448,6 +1483,7 @@ namespace LlamaPulseNative
             try { listener.Stop(); listener.Close(); } catch { }
             try { downloader.Dispose(); } catch { }
             try { modelHub.Dispose(); } catch { }
+            try { appUpdater.Dispose(); } catch { }
             try { engine.Dispose(); } catch { }
             try { chatHttp.Dispose(); } catch { }
         }

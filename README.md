@@ -52,25 +52,20 @@
 | GPT4All | ~750 MB | 开源 · Qt | 基础 | 更新趋缓 |
 | Ollama (Windows) | ~1.7 GB | 开源 · Go | 仅命令行基础指标 | CLI 生态最强 |
 
-> **透明说明**：上述 `~0.7 MB` 为 LlamaPulse Studio 本体安装包体积。首次使用时，软件内一键下载官方 `llama.cpp` 引擎包的额外体积约为：CPU 版 `~25 MB` / Vulkan 版 `~39 MB` / NVIDIA CUDA 版 `~300–500 MB`（直接从官方 GitHub Releases 拉取并执行 SHA-256 校验）。
+> 首次使用时，软件内会一键下载官方 `llama.cpp` 引擎包（CPU ~25 MB / Vulkan ~39 MB / NVIDIA CUDA ~300–500 MB）。
 
 ---
 
 ## 🌟 核心特性
 
-- **零依赖原生桌面端**：纯 C# + 系统内置 WebView2，安装包仅 ~670 KB，无需配置 Node.js 或 Python 环境，支持常规安装向导、开始菜单/桌面快捷方式与干净卸载。
-- **内置 `llama.cpp` 引擎下载器**：软件内自动识别显卡类型（NVIDIA CUDA 13/12、Vulkan、CPU），一键拉取最新官方 `llama-server.exe`，告别手动折腾环境变量。
-- **零显存按需加载 & 自动回收**：启动软件不占显存，发送第一条消息或点击状态胶囊按需加载模型；支持一键释放显存与闲置自动休眠。
-- **多模型独立参数绑定 + GGUF 智能推荐**：自动解析模型 GGUF 元数据（架构、原生上下文、MoE/混合 KV、MTP 支持、思考模板）并结合本机显存与 CPU 核心数生成推荐配置；切换模型时自动独立保存与载入该模型专属的硬件与采样参数。
-- **内置模型中心 & 显存智能推荐（v1.2）**：支持在 **ModelScope 魔搭（国内直连）**、**HF-Mirror**、**Hugging Face** 一键搜索 GGUF 模型；自动识别本机显存与内存，标出最适配量化版本，支持分片自动归并、`mmproj` 视觉文件联选、**.part 断点续传**与流式 SHA-256 校验。
-- **遥测数据导出（v1.2）**：支持将单会话或全部历史推理记录（`tok/s`、预填充速度、TTFT、KV 命中率、MTP 接受率、思考/正文 Token）一键导出为 **CSV（兼容 Excel 中文）** 或 **JSON（含硬件信息与均值汇总）**，方便做基准测试与对比。
-- **本地 OpenAI 兼容 API 密钥管理（v1.2）**：默认关闭并始终仅监听 `127.0.0.1`；按需开启固定 API Key 后可一键复制 Base URL / Key 或重置密钥，内置 `curl` 与 Python SDK 示例，方便对接 Chatbox / Cherry Studio / Cursor 等本地客户端。
-- **安全与可靠性加固（v1.1）**：引擎下载 SHA-256 + 域名校验与原子 Staging 回滚、配置白名单与 `extraArgs` 防御、严格 CSP、SSRF/Office/GGUF 防护、`File.Replace` 原子落盘与 `.bak` 自动恢复、引擎崩溃状态自恢复。
-- **专业级推理调试与全维遥测**：实时监控 GPU 显存/温度/功耗/利用率、系统内存、KV 槽位、生成速度（tok/s）、预填充速度、首字延迟（TTFT）、**KV 前缀缓存命中率**、**MTP 投机解码接受率**与底层实时日志；内置独立 **Token 统计看板**。
-- **高自由度底层参数调控**：支持 `64K ~ 1M+` 及任意自定义上下文、独立 K/V 缓存量化（`-ctk / -ctv`）、`--fit` 智能分配或手动 `-ngl`、MoE CPU 卸载与显存缓存（`-ncmoe / --moe-cache-mib`）、无硬上限 Batch/线程/最大输出与额外 CLI 参数透传，并实时预览完整启动命令。
-- **免代理双模实时联网**：自动拆分多品牌/多实体检索关键词；开启代理时融合 Google News + Bing News + 国内实时新闻，关闭代理时通过国内免代理实时新闻频道直连获取当天最新资讯，并附带可点击来源气泡卡片。
-- **多模态与生产力增强**：支持粘贴/上传图片识图（自动挂载 `mmproj-*.gguf`）、上传文本/代码/Word/Excel 或整份代码工程文件夹；代码块带行号、可流式展开与折叠，内置 **SVG 矢量/动画与 HTML Canvas 沙箱实时预览**。
-- **8 套 Antigravity 风格外观主题**：内置 5 深 + 3 浅主题（极夜深空、东京夜幕、猫布奇诺、北欧极光、翡翠深林、纯净晨雾、暖纸米白、冰川晴蓝），联动 Windows 11 原生标题栏自动染色。
+- **极轻原生 & 开箱即用**：纯 C# + WebView2 原生桌面端，安装包仅 ~0.7 MB，无需 Node.js / Python，内置 `llama.cpp` 引擎一键下载与应用内一键更新。
+- **零显存待命 & 按需加载**：启动软件不占显存，发消息时自动加载模型；支持一键释放显存与闲置自动休眠。
+- **内置模型中心 & 显存推荐**：支持 ModelScope 魔搭、HF-Mirror、Hugging Face 搜索 GGUF 模型，自动按本机显存推荐合适量化版本，支持断点续传下载。
+- **全维本地实时监控 & 导出**：同屏查看 GPU 显存/温度/功耗、生成与预填充速度、TTFT、KV 缓存命中率、MTP 接受率与 Token 统计看板，支持一键导出 CSV / JSON。
+- **多模型独立记忆 & 自由调参**：自动识别模型架构并匹配硬件推荐参数，切换模型自动保存各自设置；支持 64K–1M+ 自定义上下文、K/V 缓存量化与 MoE 混合卸载。
+- **本地 OpenAI 兼容接口**：可按需开启本机固定 API Key（仅限 `127.0.0.1`），方便对接 Chatbox、Cherry Studio、Cursor 或 Python 脚本。
+- **实时联网 & 多模态生产力**：支持联网检索并附带可点击来源（直连与代理模式均可）；支持粘贴图片识图、上传文档/代码工程，内置代码块折叠与 SVG / HTML 实时预览。
+- **8 套精致主题**：内置 5 深 + 3 浅 Antigravity 风格主题，自动同步 Windows 11 标题栏配色。
 
 ---
 
@@ -80,8 +75,8 @@
    前往本仓库 **Releases** 页面下载 `LlamaPulse-Setup.exe`，双击运行按向导完成安装（约 3 秒）。
 2. **一键获取推理引擎**  
    打开 LlamaPulse Studio，点击引导卡片或进入 **设置 → 模型与引擎**，点击 **「⬇ 一键下载 / 更新」** 自动下载适配你显卡的 `llama-server.exe`。
-3. **放入大模型即开始对话**  
-   从 [ModelScope 魔搭 (Unsloth)](https://modelscope.cn/organization/unsloth) 或 [Hugging Face (Unsloth)](https://huggingface.co/unsloth) 下载任意 `.gguf` 模型（如带视觉识图可将同仓库的 `mmproj-*.gguf` 放同一子目录），放入你指定的模型目录（如 `D:\LLM\models`），在底部输入框左下角选择模型发消息即可自动加载！
+3. **添加大模型即可对话**  
+   在左侧 **「模型中心」** 直接搜索并下载 GGUF 模型（支持按显存推荐量化版本与断点续传）；也可手动把 `.gguf` 文件放入模型目录，选好模型发消息即可自动加载。
 
 > 📘 详细的模型选型、参数调优、遥测指标解读与常见问题，请查看 **[完整图文使用手册 (docs/USER_GUIDE.md)](docs/USER_GUIDE.md)**。
 
@@ -110,11 +105,12 @@ llama-pulse/
 │   ├── ModelsAndStore.cs       # 配置/会话持久化、多模型独立配置绑定、GGUF 智能参数推荐
 │   ├── SystemAndFiles.cs       # GGUF 元数据解析、硬件探测、文档/代码工程读取
 │   ├── WebSearchService.cs     # 双模实时联网检索（含免代理国内新闻直连）与正文提取
-│   ├── EngineDownloader.cs     # 官方 llama.cpp Release 在线检测、SHA-256 校验与原子回滚安装
-│   ├── ModelHubService.cs      # 模型中心搜索、显存量化推荐、分片归并与断点续传下载
-│   └── SetupProgram.cs         # 单文件安装向导与卸载程序
-├── public/                     # 前端界面（编译时自动内嵌进主程序资源）
-│   ├── index.html              # 主界面、Token 统计看板与 5 标签设置弹窗
+│   ├── EngineDownloader.cs     # llama.cpp 引擎下载与安装
+│   ├── ModelHubService.cs      # 模型中心搜索、量化推荐与下载
+│   ├── AppUpdater.cs           # 应用更新检查与升级
+│   └── SetupProgram.cs         # 安装与卸载向导
+├── public/                     # 前端界面（编译时内嵌进主程序）
+│   ├── index.html              # 主界面与弹窗布局
 │   ├── styles.css              # 8 套主题变量与 Antigravity 风格样式
 │   └── app.js                  # 流式渲染、代码折叠/预览、图表绘制与交互逻辑
 ├── docs/

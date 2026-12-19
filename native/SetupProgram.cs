@@ -847,6 +847,150 @@ namespace LlamaPulseSetup
                 MessageBox.Show("LlamaPulse Studio 已卸载完成。", "卸载完成", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
         }
+
+        public static int RunSilentUpdate(string targetDir, int waitPid, bool relaunch)
+        {
+            if (string.IsNullOrWhiteSpace(targetDir)) return 1;
+            string err = ValidateInstallDir(targetDir);
+            if (!string.IsNullOrEmpty(err)) return 2;
+
+            string resolvedRoot = Path.GetFullPath(targetDir.Trim());
+            string rootPrefix = resolvedRoot.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+
+            bool hasExistingInstall = File.Exists(Path.Combine(resolvedRoot, "LlamaPulse.exe")) ||
+                                      File.Exists(Path.Combine(resolvedRoot, InstallMarkerFile));
+            if (!hasExistingInstall) return 3;
+
+            // Wait for old process to exit cleanly first
+            if (waitPid > 0)
+            {
+                try
+                {
+                    using (var oldProc = Process.GetProcessById(waitPid))
+                    {
+                        oldProc.WaitForExit(8000);
+                    }
+                }
+                catch { }
+            }
+            StopRunningInstancesInDir(resolvedRoot);
+            Thread.Sleep(250);
+
+            try
+            {
+                var asm = Assembly.GetExecutingAssembly();
+                using (var resStream = asm.GetManifestResourceStream("payload.zip"))
+                {
+                    if (resStream == null) return 4;
+                    using (var zip = new ZipArchive(resStream, ZipArchiveMode.Read))
+                    {
+                        foreach (var entry in zip.Entries)
+                        {
+                            if (string.IsNullOrEmpty(entry.Name)) continue;
+                            string dest = Path.GetFullPath(Path.Combine(resolvedRoot, entry.FullName));
+                            if (!dest.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase)) continue;
+                            // Never touch user data, models or engine folders even if ever present
+                            string relLow = dest.Substring(rootPrefix.Length).ToLowerInvariant();
+                            if (relLow.StartsWith("data\\") || relLow.StartsWith("models\\") || relLow.StartsWith("llama-cpp\\")) continue;
+
+                            Directory.CreateDirectory(Path.GetDirectoryName(dest));
+                            Exception lastEx = null;
+                            for (int attempt = 0; attempt < 6; attempt++)
+                            {
+                                try
+                                {
+                                    entry.ExtractToFile(dest, true);
+                                    lastEx = null;
+                                    break;
+                                }
+                                catch (Exception ex)
+                                {
+                                    lastEx = ex;
+                                    Thread.Sleep(350);
+                                }
+                            }
+                            if (lastEx != null) throw lastEx;
+                        }
+                    }
+                }
+
+                // Refresh Uninstall.exe only if this folder was installed via Setup
+                string uninstExe = Path.Combine(resolvedRoot, "Uninstall.exe");
+                string selfExe = Application.ExecutablePath;
+                if (File.Exists(uninstExe) && !string.Equals(Path.GetFullPath(selfExe), Path.GetFullPath(uninstExe), StringComparison.OrdinalIgnoreCase))
+                {
+                    try { File.Copy(selfExe, uninstExe, true); } catch { }
+                }
+
+                if (File.Exists(Path.Combine(resolvedRoot, InstallMarkerFile)))
+                {
+                    try
+                    {
+                        File.WriteAllText(Path.Combine(resolvedRoot, InstallMarkerFile), "LlamaPulse Studio " + GetAppVersion() + Environment.NewLine, new UTF8Encoding(false));
+                    }
+                    catch { }
+                }
+
+                // Update HKCU DisplayVersion only if registry already points to this directory
+                try
+                {
+                    using (var key = Registry.CurrentUser.OpenSubKey(UninstallRegPath, true))
+                    {
+                        if (key != null)
+                        {
+                            string regLoc = (key.GetValue("InstallLocation") as string) ?? "";
+                            if (!string.IsNullOrEmpty(regLoc) &&
+                                string.Equals(Path.GetFullPath(regLoc).TrimEnd('\\'), resolvedRoot.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+                            {
+                                key.SetValue("DisplayVersion", GetAppVersion());
+                            }
+                        }
+                    }
+                }
+                catch { }
+
+                if (relaunch)
+                {
+                    string mainExe = Path.Combine(resolvedRoot, "LlamaPulse.exe");
+                    if (File.Exists(mainExe))
+                    {
+                        Process.Start(new ProcessStartInfo
+                        {
+                            FileName = mainExe,
+                            WorkingDirectory = resolvedRoot,
+                            UseShellExecute = false
+                        });
+                    }
+                }
+
+                // Self-clean temporary update installer inside %TEMP%\LlamaPulse-Update\
+                try
+                {
+                    string updateTempRoot = Path.GetFullPath(Path.Combine(Path.GetTempPath(), "LlamaPulse-Update")).TrimEnd('\\') + "\\";
+                    string selfFull = Path.GetFullPath(selfExe);
+                    if (selfFull.StartsWith(updateTempRoot, StringComparison.OrdinalIgnoreCase))
+                    {
+                        string cmdArgs = string.Format("/c ping 127.0.0.1 -n 3 >nul & del /f /q \"{0}\"", selfFull);
+                        Process.Start(new ProcessStartInfo("cmd.exe", cmdArgs)
+                        {
+                            CreateNoWindow = true,
+                            UseShellExecute = false
+                        });
+                    }
+                }
+                catch { }
+
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                if (relaunch)
+                {
+                    MessageBox.Show("自动更新失败：\n" + ex.Message + "\n\n您的对话记录与模型配置均未受影响，请稍后手动下载安装包覆盖安装。", "LlamaPulse 更新失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+                return 5;
+            }
+        }
     }
 
     static class SetupProgram
@@ -872,23 +1016,65 @@ namespace LlamaPulseSetup
             Application.SetCompatibleTextRenderingDefault(false);
 
             bool uninstallMode = false;
+            bool updateMode = false;
             bool quietMode = false;
+            bool relaunchMode = false;
+            string argDir = "";
+            int argPid = 0;
+
             if (args != null)
             {
-                foreach (var a in args)
+                for (int i = 0; i < args.Length; i++)
                 {
+                    string a = args[i] ?? "";
                     if (string.Equals(a, "--uninstall", StringComparison.OrdinalIgnoreCase) ||
                         string.Equals(a, "/uninstall", StringComparison.OrdinalIgnoreCase))
                         uninstallMode = true;
-                    if (string.Equals(a, "--quiet", StringComparison.OrdinalIgnoreCase) ||
+                    else if (string.Equals(a, "--update", StringComparison.OrdinalIgnoreCase))
+                        updateMode = true;
+                    else if (string.Equals(a, "--quiet", StringComparison.OrdinalIgnoreCase) ||
                         string.Equals(a, "/S", StringComparison.OrdinalIgnoreCase))
                         quietMode = true;
+                    else if (string.Equals(a, "--relaunch", StringComparison.OrdinalIgnoreCase))
+                        relaunchMode = true;
+                    else if (a.StartsWith("--dir=", StringComparison.OrdinalIgnoreCase))
+                        argDir = a.Substring(6).Trim('"');
+                    else if (string.Equals(a, "--dir", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                        argDir = (args[++i] ?? "").Trim('"');
+                    else if (a.StartsWith("--pid=", StringComparison.OrdinalIgnoreCase))
+                        int.TryParse(a.Substring(6), out argPid);
+                    else if (string.Equals(a, "--pid", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                        int.TryParse(args[++i], out argPid);
                 }
             }
 
             if (uninstallMode)
             {
                 InstallerCore.RunUninstallInteractive(quietMode);
+                return;
+            }
+
+            if (updateMode)
+            {
+                int rc = InstallerCore.RunSilentUpdate(argDir, argPid, relaunchMode);
+                Environment.Exit(rc);
+                return;
+            }
+
+            if (quietMode)
+            {
+                string defaultDir = !string.IsNullOrEmpty(argDir)
+                    ? argDir
+                    : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LlamaPulse Studio");
+                try
+                {
+                    InstallerCore.PerformInstall(defaultDir, true, true, true, (pct, msg) => { });
+                    Environment.Exit(0);
+                }
+                catch
+                {
+                    Environment.Exit(1);
+                }
                 return;
             }
 

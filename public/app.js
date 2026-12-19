@@ -2930,11 +2930,16 @@
 
   function openSettings(pane = 'models') {
     fillSettingsForm();
+    syncAppUpdateCardOnOpen();
     switchSettingsPane(pane);
     $('settingsModal').classList.remove('hidden');
   }
   function closeSettings() {
     $('settingsModal').classList.add('hidden');
+    if (!appUpdateActive && !(latestUpdateInfo && latestUpdateInfo.hasUpdate)) {
+      const card = $('appUpdateCard');
+      if (card) card.classList.add('hidden');
+    }
   }
 
   $('btnOpenSettingsTop').addEventListener('click', () => openSettings('models'));
@@ -3175,7 +3180,7 @@
     const mtpVals = rows.map((r) => r.mtpAcceptancePct).filter((v) => typeof v === 'number' && !Number.isNaN(v));
     const payload = {
       exportedAt: new Date().toISOString(),
-      appVersion: '1.2.0',
+      appVersion: currentAppVersion,
       hardware: latestHardware ? {
         gpuName: latestHardware.gpuName || '',
         vramTotalMiB: latestHardware.vramTotalMiB || 0,
@@ -3820,6 +3825,16 @@ print(resp.choices[0].message.content)`;
         $('liveStreamHint').textContent = `已自动识别新模型: ${d.repoId || ''} (${d.quantName || ''})`;
       }
     });
+    es.addEventListener('app_update', (ev) => applyAppUpdateProgressUI(JSON.parse(ev.data)));
+    fetch('/api/app/version').then((r) => r.json()).then((d) => {
+      if (d && d.version) {
+        currentAppVersion = d.version;
+        if ($('aboutVerPill')) $('aboutVerPill').textContent = `v${d.version}`;
+      }
+    }).catch(() => {});
+    fetch('/api/app/update/status').then((r) => r.json()).then((d) => {
+      if (d && d.state && d.state !== 'idle') applyAppUpdateProgressUI(d);
+    }).catch(() => {});
     fetch('/api/hub/download/status').then((r) => r.json()).then((d) => {
       if (d && d.state && d.state !== 'idle') updateModelDownloadUI(d);
     }).catch(() => {});
@@ -3838,5 +3853,155 @@ print(resp.choices[0].message.content)`;
     });
   }
 
+  // ================= v1.3.0: In-App Update Check & One-Click Update =================
+  let currentAppVersion = '1.3.0';
+  let latestUpdateInfo = null;
+  let appUpdateActive = false;
+
+  function renderAppUpdateCardFromInfo(r, allowShowUpToDate) {
+    const card = $('appUpdateCard');
+    const titleEl = $('appUpdateTitle');
+    const tagEl = $('appUpdateTag');
+    const metaEl = $('appUpdateMeta');
+    const notesEl = $('appUpdateNotes');
+    const btnApply = $('btnApplyAppUpdate');
+    const lnk = $('lnkAppUpdateRelease');
+    const wrap = $('appUpdateProgressWrap');
+    if (!card || !r) return;
+
+    if (r.currentVersion) {
+      currentAppVersion = r.currentVersion;
+      if ($('aboutVerPill')) $('aboutVerPill').textContent = `v${currentAppVersion}`;
+    }
+    const safeLink = safeHttpUrl(r.htmlUrl) || 'https://github.com/liuzhen2001/LlamaPulse-Studio/releases';
+    if (lnk) lnk.href = safeLink;
+
+    if (r.hasUpdate) {
+      card.classList.remove('hidden');
+      card.classList.add('has-update');
+      if (!appUpdateActive && wrap) wrap.classList.add('hidden');
+      if (titleEl) titleEl.textContent = `发现新版本 ${r.tag || ('v' + r.latestVersion)}`;
+      if (tagEl && !appUpdateActive) tagEl.textContent = '可更新';
+      const sizeMb = r.assetSize ? `${(r.assetSize / (1024 * 1024)).toFixed(2)} MB` : '';
+      const shaHint = r.sha256 ? ' · SHA-256 已就绪' : '';
+      if (metaEl) metaEl.textContent = `当前版本 v${r.currentVersion} → 最新版本 v${r.latestVersion}${sizeMb ? ' · 安装包 ' + sizeMb : ''}${shaHint}（更新将保留全部对话、配置与模型）`;
+      if (notesEl) {
+        if (r.releaseNotes) {
+          notesEl.textContent = r.releaseNotes;
+          notesEl.classList.remove('hidden');
+        } else {
+          notesEl.classList.add('hidden');
+        }
+      }
+      if (btnApply) {
+        btnApply.classList.toggle('hidden', !r.canAutoUpdate);
+        btnApply.disabled = appUpdateActive;
+      }
+    } else if (allowShowUpToDate) {
+      card.classList.remove('hidden', 'has-update');
+      if (wrap) wrap.classList.add('hidden');
+      if (notesEl) notesEl.classList.add('hidden');
+      if (btnApply) btnApply.classList.add('hidden');
+      if (titleEl) titleEl.textContent = '当前已是最新版本';
+      if (tagEl) tagEl.textContent = `v${r.currentVersion}`;
+      if (metaEl) metaEl.textContent = `已安装最新的 v${r.currentVersion}（GitHub 最新正式版：${r.tag || ('v' + r.latestVersion)}）。`;
+    } else {
+      card.classList.add('hidden');
+      card.classList.remove('has-update');
+    }
+  }
+
+  function syncAppUpdateCardOnOpen() {
+    if (appUpdateActive) return;
+    if (latestUpdateInfo && latestUpdateInfo.hasUpdate) {
+      renderAppUpdateCardFromInfo(latestUpdateInfo, false);
+    } else {
+      const card = $('appUpdateCard');
+      if (card) {
+        card.classList.add('hidden');
+        card.classList.remove('has-update');
+      }
+    }
+  }
+
+  function applyAppUpdateProgressUI(d) {
+    const card = $('appUpdateCard');
+    const wrap = $('appUpdateProgressWrap');
+    const fill = $('appUpdateProgressFill');
+    const txt = $('appUpdateStatusText');
+    const btnApply = $('btnApplyAppUpdate');
+    const btnCancel = $('btnCancelAppUpdate');
+    if (!card || !d || !d.state || d.state === 'idle') return;
+
+    const active = d.state === 'checking' || d.state === 'downloading' || d.state === 'verifying' || d.state === 'installing';
+    appUpdateActive = active;
+    card.classList.remove('hidden');
+    const pct = Math.max(0, Math.min(100, Number(d.pct) || 0));
+    if (wrap) wrap.classList.remove('hidden');
+    if (fill) fill.style.width = `${pct}%`;
+    if (txt) txt.textContent = d.message || '';
+    if (btnApply) btnApply.disabled = active;
+    if (btnCancel) btnCancel.classList.toggle('hidden', d.state !== 'downloading');
+    if (d.state === 'installing' && $('appUpdateTag')) $('appUpdateTag').textContent = '安装重启中';
+    if (d.state === 'error' && $('appUpdateTag')) $('appUpdateTag').textContent = '更新失败';
+    if (d.state === 'cancelled' && $('appUpdateTag')) $('appUpdateTag').textContent = '已取消';
+  }
+
+  async function runAppUpdateCheck(silent = false) {
+    const btn = $('btnCheckAppUpdate');
+    const card = $('appUpdateCard');
+    const titleEl = $('appUpdateTitle');
+    const tagEl = $('appUpdateTag');
+    const metaEl = $('appUpdateMeta');
+    const notesEl = $('appUpdateNotes');
+    const btnApply = $('btnApplyAppUpdate');
+    const wrap = $('appUpdateProgressWrap');
+
+    if (!silent) {
+      if (btn) { btn.disabled = true; btn.textContent = '检查中…'; }
+      if (card) card.classList.remove('hidden', 'has-update');
+      if (wrap) wrap.classList.add('hidden');
+      if (titleEl) titleEl.textContent = '正在检查 GitHub 最新版本…';
+      if (tagEl) tagEl.textContent = '请求中';
+      if (metaEl) metaEl.textContent = '';
+      if (notesEl) notesEl.classList.add('hidden');
+      if (btnApply) btnApply.classList.add('hidden');
+    }
+
+    try {
+      const r = await fetch('/api/app/update/check').then((x) => x.json());
+      if (!r || r.ok === false) throw new Error((r && r.error) || '检查更新失败');
+      latestUpdateInfo = r;
+      if (silent) {
+        if (r.hasUpdate) renderAppUpdateCardFromInfo(r, false);
+        else if (!appUpdateActive) renderAppUpdateCardFromInfo(r, false);
+      } else {
+        renderAppUpdateCardFromInfo(r, true);
+      }
+    } catch (err) {
+      if (!silent) {
+        if (titleEl) titleEl.textContent = '检查更新失败';
+        if (tagEl) tagEl.textContent = '网络异常';
+        if (metaEl) metaEl.textContent = `${err.message}。若国内直连 GitHub 超时，请开启系统代理后重试，或点击下方前往 Releases 手动查看。`;
+      }
+    } finally {
+      if (!silent && btn) {
+        btn.disabled = false;
+        btn.textContent = '↻ 检查更新';
+      }
+    }
+  }
+
+  $('btnCheckAppUpdate')?.addEventListener('click', () => runAppUpdateCheck(false));
+
+  $('btnApplyAppUpdate')?.addEventListener('click', async () => {
+    if (!confirm('将从官方 GitHub 下载新版本、校验 SHA-256 并自动重启应用（全部对话、配置与本地模型均会完整保留）。确定立即更新吗？')) return;
+    $('btnApplyAppUpdate').disabled = true;
+    await postJson('/api/app/update/apply', {});
+  });
+
+  $('btnCancelAppUpdate')?.addEventListener('click', () => postJson('/api/app/update/cancel', {}));
+
   init();
+  setTimeout(() => runAppUpdateCheck(true), 2000);
 })();

@@ -3593,3 +3593,49 @@ input[type="range"] { width: 100%; accent-color: var(--indigo); cursor: pointer;
     width: 100%;
   }
 }
+
+/* ================= v1.3.0: In-App Update Check & One-Click Self-Update ================= */
+.about-hero-top {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+.about-hero-text {
+  flex: 1;
+  min-width: 0;
+}
+.about-update-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.app-update-card {
+  border-color: rgba(99, 102, 241, 0.35);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.app-update-card.has-update {
+  border-color: rgba(16, 185, 129, 0.55);
+  background: rgba(16, 185, 129, 0.05);
+}
+.app-update-notes {
+  margin: 0;
+  padding: 9px 11px;
+  max-height: 140px;
+  overflow-y: auto;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-canvas);
+  font-family: inherit;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.app-update-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}

@@ -44,29 +44,24 @@ Running local LLMs on Windows usually means terminal commands, environment setup
 | GPT4All | ~750 MB | OSS · Qt | Basic | Slowed updates |
 | Ollama (Windows) | ~1.7 GB | OSS · Go | CLI basics only | Strongest CLI ecosystem |
 
-> **Transparency note**: `~0.7 MB` is the LlamaPulse Studio installer itself. On first use, its built-in downloader fetches the official `llama.cpp` runtime directly from GitHub Releases with SHA-256 verification (~25 MB CPU / ~39 MB Vulkan / ~300–500 MB NVIDIA CUDA).
+> On first use, the app downloads the official `llama.cpp` runtime directly from GitHub Releases (CPU ~25 MB / Vulkan ~39 MB / NVIDIA CUDA ~300–500 MB).
 
 ## 🌟 Features
 
-- **Zero-dependency native app**: Pure C# + built-in WebView2, installer is only ~670 KB. Standard install wizard, Start Menu/desktop shortcuts, clean uninstall.
-- **Built-in llama.cpp downloader**: Auto-detects your GPU (NVIDIA CUDA 13/12, Vulkan, CPU) and fetches the latest official `llama-server.exe` in one click.
-- **Zero-VRAM on-demand loading**: Uses no VRAM at startup; the model loads on your first message. One-click VRAM release and idle auto-sleep.
-- **Per-model parameter binding + smart GGUF recommendations**: Parses GGUF metadata (architecture, native context, MoE/hybrid KV, MTP, thinking template) and recommends settings based on your VRAM and CPU cores. Each model keeps its own hardware and sampling parameters.
-- **Built-in Model Hub & VRAM-aware recommendations (v1.2)**: Search GGUF models across **ModelScope** (direct in China), **HF-Mirror**, and **Hugging Face**; auto-detects your VRAM + RAM to highlight the best quantization, merges multi-shard GGUFs, offers optional `mmproj` vision pairing, and supports **resumable `.part` downloads** with streaming SHA-256 verification.
-- **Benchmark-ready data export (v1.2)**: Export per-chat or full history metrics (`tok/s`, prefill, TTFT, KV hit rate, MTP acceptance, reasoning/answer tokens) as **CSV (Excel UTF-8 BOM)** or **JSON (hardware info + summary averages)**.
-- **Local OpenAI-compatible API key manager (v1.2)**: Disabled by default and always bound to `127.0.0.1`; opt-in persistent API key with copy/reveal/rotate controls plus ready-to-paste `curl` & Python SDK snippets for Chatbox, Cherry Studio, Cursor, etc.
-- **Security & reliability hardening (v1.1)**: SHA-256 + origin-validated engine downloads with atomic staging rollback, strict config allowlist & `extraArgs` guard, CSP, SSRF/Office/GGUF limits, atomic `File.Replace` with `.bak` recovery, and crash-state reporting.
-- **Pro-grade local-only hardware monitor**: Live GPU VRAM/temperature/power/utilization, system RAM, KV slots, generation speed (tok/s), prefill speed, time-to-first-token (TTFT), **KV prefix-cache hit rate**, **MTP speculative-decoding acceptance rate**, raw logs, and a token statistics dashboard.
-- **Deep parameter control**: 64K–1M+ context, independent K/V cache quantization (`-ctk / -ctv`), `--fit` auto-allocation or manual `-ngl`, MoE CPU offload, uncapped batch/threads/max output, extra CLI args passthrough, with a live preview of the full launch command.
-- **Real-time web search, with or without a proxy**: Splits multi-entity queries automatically; combines Google News + Bing News + Chinese real-time news with a proxy, or uses direct domestic news channels without one. Clickable source cards included.
-- **Multimodal & productivity**: Paste/upload images (auto-mounts `mmproj-*.gguf`), upload text/code/Word/Excel or whole project folders; code blocks with line numbers, streaming expand/collapse, and a live **SVG/HTML Canvas sandbox preview**.
-- **8 Antigravity-style themes**: 5 dark + 3 light, synced with the Windows 11 title bar color.
+- **Tiny native app & ready to use**: Pure C# + built-in WebView2, ~0.7 MB installer, no Node.js or Python needed, with built-in `llama.cpp` download and one-click in-app updates.
+- **Zero-VRAM standby & on-demand loading**: Uses no VRAM at startup; loads models on your first message, with one-click release and idle auto-sleep.
+- **Built-in Model Hub & VRAM recommendations**: Search GGUF models from ModelScope, HF-Mirror, or Hugging Face with automatic quantization recommendations for your GPU and resumable downloads.
+- **All-in-one local monitor & export**: Live GPU VRAM/temp/power, gen & prefill speed, TTFT, KV cache hit rate, MTP acceptance, and token analytics dashboard — exportable as CSV or JSON.
+- **Per-model settings & deep tuning**: Auto-detects model metadata to suggest optimal defaults and remembers settings per model; supports 64K–1M+ custom context, K/V cache quantization, and MoE offloading.
+- **Local OpenAI-compatible API**: Optional persistent API key bound to `127.0.0.1` for Chatbox, Cherry Studio, Cursor, or Python scripts.
+- **Web search & multimodal tools**: Built-in web search with clickable sources (works with or without a proxy), image vision, document/project uploads, collapsible code blocks, and live SVG / HTML preview.
+- **8 themes**: 5 dark + 3 light Antigravity-style themes synced with the Windows 11 title bar.
 
 ## 🚀 Quick Start
 
 1. **Install** — Download `LlamaPulse-Setup.exe` from [Releases](https://github.com/liuzhen2001/LlamaPulse-Studio/releases/latest) and run the wizard (~3 seconds).
 2. **Get the engine** — Open LlamaPulse Studio, go to **Settings → Models & Engine**, and click **Download / Update** to fetch the `llama-server.exe` build for your GPU.
-3. **Add a model** — Download any `.gguf` model from [Hugging Face (Unsloth)](https://huggingface.co/unsloth) or [ModelScope](https://modelscope.cn/organization/unsloth) (put `mmproj-*.gguf` in the same folder for vision), place it in your model directory (e.g. `D:\LLM\models`), pick it in the input box, and start chatting — it loads automatically.
+3. **Add a model** — Search and download GGUF models right from the built-in **Model Hub**, or drop `.gguf` files into your model folder, pick one in the input box, and start chatting.
 
 ## 🛠️ Build from Source
 

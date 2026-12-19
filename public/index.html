@@ -1134,10 +1134,29 @@
               <div class="about-hero-text">
                 <div class="about-title-row">
                   <h3>LlamaPulse Studio</h3>
-                  <span class="about-ver-pill">v1.2.0</span>
+                  <span class="about-ver-pill" id="aboutVerPill">v1.3.0</span>
                 </div>
                 <p class="about-tagline">轻量原生 Windows 本地大模型工作台 · 基于 C# + WebView2 + llama.cpp</p>
               </div>
+              <button type="button" id="btnCheckAppUpdate" class="btn-subtle about-update-btn">↻ 检查更新</button>
+            </div>
+          </div>
+
+          <div class="s-card app-update-card hidden" id="appUpdateCard">
+            <div class="s-label-row">
+              <strong id="appUpdateTitle">检查更新</strong>
+              <span class="mini-tag" id="appUpdateTag">--</span>
+            </div>
+            <p class="about-desc" id="appUpdateMeta"></p>
+            <pre class="app-update-notes hidden" id="appUpdateNotes"></pre>
+            <div class="dl-progress-wrap hidden" id="appUpdateProgressWrap">
+              <div class="dl-progress-track"><div class="dl-progress-fill" id="appUpdateProgressFill" style="width:0%"></div></div>
+              <div class="dl-progress-text" id="appUpdateStatusText">准备中...</div>
+            </div>
+            <div class="app-update-actions">
+              <button type="button" id="btnApplyAppUpdate" class="btn-solid hidden">⚡ 立即一键更新</button>
+              <button type="button" id="btnCancelAppUpdate" class="btn-subtle hidden">取消</button>
+              <a class="btn-subtle about-link-btn" id="lnkAppUpdateRelease" href="https://github.com/liuzhen2001/LlamaPulse-Studio/releases" target="_blank" rel="noopener noreferrer">↗ GitHub Releases</a>
             </div>
           </div>
 
