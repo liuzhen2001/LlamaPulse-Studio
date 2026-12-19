@@ -4716,7 +4716,7 @@ print(resp.choices[0].message.content)`;
   }
 
   // ================= v1.3.0: In-App Update Check & One-Click Update =================
-  let currentAppVersion = '1.5.0';
+  let currentAppVersion = '1.5.1';
   let latestUpdateInfo = null;
   let appUpdateActive = false;
 

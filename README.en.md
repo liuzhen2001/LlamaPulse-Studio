@@ -62,7 +62,7 @@ Running local LLMs on Windows usually means terminal commands, environment setup
 
 ## 🚀 Quick Start
 
-1. **Install** — Download `LlamaPulse-Setup.exe` from [Releases](https://github.com/liuzhen2001/LlamaPulse-Studio/releases/latest) and run the wizard (~3 seconds).
+1. **Install** — Download `LlamaPulse-Setup.exe` from [Releases](https://github.com/liuzhen2001/LlamaPulse-Studio/releases/latest) and run the wizard (~3 seconds). *(If Windows SmartScreen warns "Unknown publisher", click **More info → Run anyway** — this is an unsigned open-source build with SHA-256 checksums.)*
 2. **Get the engine** — Open LlamaPulse Studio, go to **Settings → Models & Engine**, and click **Download / Update** to fetch the `llama-server.exe` build for your GPU.
 3. **Add a model** — Search and download GGUF models right from the built-in **Model Hub**, or drop `.gguf` files into your model folder, pick one in the input box, and start chatting.
 

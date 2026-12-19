@@ -20,14 +20,14 @@ namespace LlamaPulseSetup
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
-        private readonly Color bgCanvas = Color.FromArgb(13, 14, 18);
-        private readonly Color bgCard = Color.FromArgb(23, 26, 34);
-        private readonly Color bgInput = Color.FromArgb(18, 20, 27);
-        private readonly Color borderCol = Color.FromArgb(46, 52, 68);
-        private readonly Color fgPrimary = Color.FromArgb(236, 239, 244);
-        private readonly Color fgSecondary = Color.FromArgb(154, 163, 181);
-        private readonly Color indigo = Color.FromArgb(129, 140, 248);
-        private readonly Color emerald = Color.FromArgb(52, 211, 153);
+        private readonly Color bgCanvas = Color.FromArgb(247, 248, 250);
+        private readonly Color bgCard = Color.FromArgb(255, 255, 255);
+        private readonly Color bgInput = Color.FromArgb(255, 255, 255);
+        private readonly Color borderCol = Color.FromArgb(216, 222, 233);
+        private readonly Color fgPrimary = Color.FromArgb(17, 24, 39);
+        private readonly Color fgSecondary = Color.FromArgb(75, 85, 99);
+        private readonly Color accentBlue = Color.FromArgb(37, 99, 235);
+        private readonly Color emerald = Color.FromArgb(5, 150, 105);
 
         private Panel panelStep1;
         private Panel panelStep2;
@@ -36,7 +36,6 @@ namespace LlamaPulseSetup
         private TextBox txtInstallDir;
         private CheckBox chkDesktopShortcut;
         private CheckBox chkStartMenuShortcut;
-        private CheckBox chkRegisterUninstall;
         private Button btnStartInstall;
 
         private ProgressBar progressBar;
@@ -59,7 +58,7 @@ namespace LlamaPulseSetup
             AutoScaleMode = AutoScaleMode.Dpi;
 
             using (Graphics g = CreateGraphics()) { dpi = g.DpiX / 96.0f; }
-            ClientSize = new Size(S(560), S(410));
+            ClientSize = new Size(S(540), S(380));
 
             try
             {
@@ -67,44 +66,24 @@ namespace LlamaPulseSetup
             }
             catch { }
 
-            ApplyDarkTitlebar();
             BuildUI();
             ShowStep(1);
         }
 
         private int S(int v) { return (int)Math.Round(v * dpi); }
 
-        protected override void OnHandleCreated(EventArgs e)
-        {
-            base.OnHandleCreated(e);
-            ApplyDarkTitlebar();
-        }
-
-        private void ApplyDarkTitlebar()
-        {
-            try
-            {
-                int val = 1;
-                if (DwmSetWindowAttribute(Handle, 20, ref val, Marshal.SizeOf(typeof(int))) != 0)
-                {
-                    DwmSetWindowAttribute(Handle, 19, ref val, Marshal.SizeOf(typeof(int)));
-                }
-            }
-            catch { }
-        }
-
         private void BuildUI()
         {
             // Top Header
             var header = new Panel
             {
-                Bounds = new Rectangle(0, 0, ClientSize.Width, S(84)),
+                Bounds = new Rectangle(0, 0, ClientSize.Width, S(82)),
                 BackColor = bgCard
             };
             header.Paint += (s, e) =>
             {
                 e.Graphics.SmoothingMode = SmoothingMode.HighQuality;
-                float x = S(24), y = S(20), sz = S(42), r = S(10);
+                float x = S(24), y = S(19), sz = S(42), r = S(11);
                 using (var path = new GraphicsPath())
                 {
                     float d = r * 2f;
@@ -113,37 +92,34 @@ namespace LlamaPulseSetup
                     path.AddArc(x + sz - d, y + sz - d, d, d, 0f, 90f);
                     path.AddArc(x, y + sz - d, d, d, 90f, 90f);
                     path.CloseFigure();
-                    using (var br = new LinearGradientBrush(new RectangleF(x, y, sz, sz), Color.FromArgb(49, 46, 129), Color.FromArgb(6, 182, 212), 45f))
+                    using (var br = new LinearGradientBrush(new RectangleF(x, y, sz, sz), Color.FromArgb(248, 251, 255), Color.FromArgb(227, 240, 255), 45f))
                     {
                         e.Graphics.FillPath(br, path);
+                    }
+                    using (var bpen = new Pen(Color.FromArgb(197, 219, 248), Math.Max(1f, sz / 32f)))
+                    {
+                        e.Graphics.DrawPath(bpen, path);
                     }
                 }
                 float u = sz / 64f;
                 PointF[] wave = new PointF[] {
-                    new PointF(x + 10f * u, y + 36.5f * u),
-                    new PointF(x + 19f * u, y + 36.5f * u),
-                    new PointF(x + 25f * u, y + 20.5f * u),
-                    new PointF(x + 33f * u, y + 47f * u),
-                    new PointF(x + 39.5f * u, y + 30f * u),
-                    new PointF(x + 44.5f * u, y + 36.5f * u),
-                    new PointF(x + 54.5f * u, y + 36.5f * u)
+                    new PointF(x + 13f * u, y + 38f * u),
+                    new PointF(x + 21.5f * u, y + 38f * u),
+                    new PointF(x + 27f * u, y + 21.5f * u),
+                    new PointF(x + 34.5f * u, y + 43.5f * u),
+                    new PointF(x + 40.5f * u, y + 28.5f * u),
+                    new PointF(x + 45f * u, y + 35f * u),
+                    new PointF(x + 51f * u, y + 35f * u)
                 };
-                using (var pen = new Pen(Color.White, Math.Max(2f, 4.8f * u)) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+                using (var wbr = new LinearGradientBrush(new PointF(x + 12f * u, y + 36f * u), new PointF(x + 52f * u, y + 24f * u), Color.FromArgb(37, 99, 235), Color.FromArgb(13, 148, 136)))
+                using (var pen = new Pen(wbr, Math.Max(2f, 5.2f * u)) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
                 {
                     e.Graphics.DrawLines(pen, wave);
                 }
-                float cx = x + 46.5f * u, cy = y + 17f * u, sr = 7.5f * u, sk = 2.1f * u;
-                using (var star = new GraphicsPath())
+                float dotR = 3.4f * u;
+                using (var dotBr = new SolidBrush(Color.FromArgb(13, 148, 136)))
                 {
-                    star.AddBezier(cx, cy - sr, cx + sk * 0.35f, cy - sk, cx + sk, cy - sk * 0.35f, cx + sr, cy);
-                    star.AddBezier(cx + sr, cy, cx + sk, cy + sk * 0.35f, cx + sk * 0.35f, cy + sk, cx, cy + sr);
-                    star.AddBezier(cx, cy + sr, cx - sk * 0.35f, cy + sk, cx - sk, cy + sk * 0.35f, cx - sr, cy);
-                    star.AddBezier(cx - sr, cy, cx - sk, cy - sk * 0.35f, cx - sk * 0.35f, cy - sk, cx, cy - sr);
-                    star.CloseFigure();
-                    using (var sb = new SolidBrush(Color.FromArgb(240, 249, 255)))
-                    {
-                        e.Graphics.FillPath(sb, star);
-                    }
+                    e.Graphics.FillEllipse(dotBr, x + 51f * u - dotR, y + 35f * u - dotR, dotR * 2f, dotR * 2f);
                 }
                 using (var pen = new Pen(borderCol, 1))
                 {
@@ -157,23 +133,23 @@ namespace LlamaPulseSetup
                 Font = new Font("Segoe UI", 14.5f, FontStyle.Bold),
                 ForeColor = fgPrimary,
                 BackColor = Color.Transparent,
-                Location = new Point(S(80), S(18)),
+                Location = new Point(S(80), S(17)),
                 AutoSize = true
             };
             var lblSub = new Label
             {
-                Text = "本地大模型工作台 · 零依赖原生桌面版 (免装 Node.js · 内置引擎下载器)",
-                Font = new Font("Segoe UI", 9f),
+                Text = "轻量原生本地大模型工作台 · 免装 Node.js / Python · 约 3 秒完成",
+                Font = new Font("Segoe UI", 8.8f),
                 ForeColor = fgSecondary,
                 BackColor = Color.Transparent,
-                Location = new Point(S(81), S(47)),
+                Location = new Point(S(81), S(46)),
                 AutoSize = true
             };
             header.Controls.Add(lblTitle);
             header.Controls.Add(lblSub);
             Controls.Add(header);
 
-            Rectangle bodyRect = new Rectangle(0, S(84), ClientSize.Width, ClientSize.Height - S(84));
+            Rectangle bodyRect = new Rectangle(0, S(82), ClientSize.Width, ClientSize.Height - S(82));
 
             // ===== Step 1: Configuration =====
             panelStep1 = new Panel { Bounds = bodyRect, BackColor = bgCanvas };
@@ -183,15 +159,15 @@ namespace LlamaPulseSetup
                 Text = "选择安装位置",
                 Font = new Font("Segoe UI", 10f, FontStyle.Bold),
                 ForeColor = fgPrimary,
-                Location = new Point(S(28), S(22)),
+                Location = new Point(S(26), S(22)),
                 AutoSize = true
             };
             var lblPathDesc = new Label
             {
-                Text = "建议安装到当前用户应用目录（无需管理员权限），后续可随时移动或卸载。",
+                Text = "默认安装到当前用户目录（无需管理员权限），并自动注册到 Windows 应用列表。",
                 Font = new Font("Segoe UI", 8.8f),
                 ForeColor = fgSecondary,
-                Location = new Point(S(28), S(46)),
+                Location = new Point(S(26), S(46)),
                 AutoSize = true
             };
 
@@ -202,8 +178,8 @@ namespace LlamaPulseSetup
             txtInstallDir = new TextBox
             {
                 Text = defaultDir,
-                Location = new Point(S(28), S(74)),
-                Size = new Size(S(410), S(28)),
+                Location = new Point(S(26), S(74)),
+                Size = new Size(S(396), S(28)),
                 BackColor = bgInput,
                 ForeColor = fgPrimary,
                 BorderStyle = BorderStyle.FixedSingle,
@@ -213,7 +189,7 @@ namespace LlamaPulseSetup
             var btnBrowse = new Button
             {
                 Text = "浏览...",
-                Location = new Point(S(448), S(73)),
+                Location = new Point(S(430), S(73)),
                 Size = new Size(S(84), S(28)),
                 FlatStyle = FlatStyle.Flat,
                 BackColor = bgCard,
@@ -243,10 +219,10 @@ namespace LlamaPulseSetup
 
             var lblOpts = new Label
             {
-                Text = "快捷方式与系统集成",
+                Text = "快捷方式",
                 Font = new Font("Segoe UI", 10f, FontStyle.Bold),
                 ForeColor = fgPrimary,
-                Location = new Point(S(28), S(124)),
+                Location = new Point(S(26), S(124)),
                 AutoSize = true
             };
 
@@ -255,30 +231,22 @@ namespace LlamaPulseSetup
                 Text = "创建桌面快捷方式",
                 Checked = true,
                 ForeColor = fgPrimary,
-                Location = new Point(S(30), S(154)),
+                Location = new Point(S(28), S(154)),
                 AutoSize = true
             };
             chkStartMenuShortcut = new CheckBox
             {
-                Text = "添加到「开始」菜单（含卸载入口）",
+                Text = "添加到「开始」菜单",
                 Checked = true,
                 ForeColor = fgPrimary,
-                Location = new Point(S(30), S(182)),
-                AutoSize = true
-            };
-            chkRegisterUninstall = new CheckBox
-            {
-                Text = "在 Windows「设置 → 应用」中注册卸载项",
-                Checked = true,
-                ForeColor = fgPrimary,
-                Location = new Point(S(30), S(210)),
+                Location = new Point(S(28), S(184)),
                 AutoSize = true
             };
 
             var btnCancel = new Button
             {
                 Text = "取消",
-                Location = new Point(S(338), S(268)),
+                Location = new Point(S(318), S(240)),
                 Size = new Size(S(88), S(34)),
                 FlatStyle = FlatStyle.Flat,
                 BackColor = bgCard,
@@ -291,10 +259,10 @@ namespace LlamaPulseSetup
             btnStartInstall = new Button
             {
                 Text = "开始安装 →",
-                Location = new Point(S(436), S(268)),
-                Size = new Size(S(96), S(34)),
+                Location = new Point(S(416), S(240)),
+                Size = new Size(S(98), S(34)),
                 FlatStyle = FlatStyle.Flat,
-                BackColor = indigo,
+                BackColor = accentBlue,
                 ForeColor = Color.White,
                 Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
                 Cursor = Cursors.Hand
@@ -305,7 +273,7 @@ namespace LlamaPulseSetup
             panelStep1.Controls.AddRange(new Control[]
             {
                 lblPathTitle, lblPathDesc, txtInstallDir, btnBrowse,
-                lblOpts, chkDesktopShortcut, chkStartMenuShortcut, chkRegisterUninstall,
+                lblOpts, chkDesktopShortcut, chkStartMenuShortcut,
                 btnCancel, btnStartInstall
             });
             Controls.Add(panelStep1);
@@ -317,13 +285,13 @@ namespace LlamaPulseSetup
                 Text = "正在安装 LlamaPulse Studio...",
                 Font = new Font("Segoe UI", 11.5f, FontStyle.Bold),
                 ForeColor = fgPrimary,
-                Location = new Point(S(28), S(74)),
+                Location = new Point(S(26), S(72)),
                 AutoSize = true
             };
             progressBar = new ProgressBar
             {
-                Location = new Point(S(28), S(114)),
-                Size = new Size(S(504), S(18)),
+                Location = new Point(S(26), S(112)),
+                Size = new Size(S(488), S(18)),
                 Minimum = 0,
                 Maximum = 100,
                 Style = ProgressBarStyle.Continuous
@@ -333,8 +301,8 @@ namespace LlamaPulseSetup
                 Text = "准备释放原生运行组件...",
                 Font = new Font("Segoe UI", 9f),
                 ForeColor = fgSecondary,
-                Location = new Point(S(28), S(146)),
-                Size = new Size(S(504), S(24))
+                Location = new Point(S(26), S(144)),
+                Size = new Size(S(488), S(24))
             };
             panelStep2.Controls.AddRange(new Control[] { lblInstalling, progressBar, lblProgressText });
             Controls.Add(panelStep2);
@@ -346,7 +314,7 @@ namespace LlamaPulseSetup
                 Text = "✓ 安装完成",
                 Font = new Font("Segoe UI", 13.5f, FontStyle.Bold),
                 ForeColor = emerald,
-                Location = new Point(S(28), S(42)),
+                Location = new Point(S(26), S(38)),
                 AutoSize = true
             };
             lblDoneSummary = new Label
@@ -354,8 +322,8 @@ namespace LlamaPulseSetup
                 Text = "LlamaPulse Studio 已成功安装到目标目录。\n首次启动如未检测到引擎或模型，可在界面内一键下载并配置模型目录。",
                 Font = new Font("Segoe UI", 9.3f),
                 ForeColor = fgSecondary,
-                Location = new Point(S(28), S(82)),
-                Size = new Size(S(504), S(60))
+                Location = new Point(S(26), S(74)),
+                Size = new Size(S(488), S(96))
             };
             chkLaunchAfterFinish = new CheckBox
             {
@@ -363,16 +331,16 @@ namespace LlamaPulseSetup
                 Checked = true,
                 ForeColor = fgPrimary,
                 Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
-                Location = new Point(S(30), S(162)),
+                Location = new Point(S(28), S(182)),
                 AutoSize = true
             };
             btnFinish = new Button
             {
                 Text = "完成",
-                Location = new Point(S(436), S(268)),
-                Size = new Size(S(96), S(34)),
+                Location = new Point(S(416), S(240)),
+                Size = new Size(S(98), S(34)),
                 FlatStyle = FlatStyle.Flat,
-                BackColor = indigo,
+                BackColor = accentBlue,
                 ForeColor = Color.White,
                 Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
                 Cursor = Cursors.Hand
@@ -444,7 +412,7 @@ namespace LlamaPulseSetup
 
             bool mkDesktop = chkDesktopShortcut.Checked;
             bool mkStartMenu = chkStartMenuShortcut.Checked;
-            bool regUninst = chkRegisterUninstall.Checked;
+            bool regUninst = true;
 
             ShowStep(2);
             ControlBox = false;
@@ -489,7 +457,7 @@ namespace LlamaPulseSetup
                 if (v != null) return string.Format("{0}.{1}.{2}", v.Major, v.Minor, Math.Max(0, v.Build));
             }
             catch { }
-            return "1.1.0";
+            return "1.5.1";
         }
 
         public static string ValidateInstallDir(string rawDir)
@@ -718,23 +686,31 @@ namespace LlamaPulseSetup
             }
         }
 
-        public static void RunUninstallInteractive(bool quiet)
+        public static void RunUninstallInteractive(bool quiet, string overrideDir)
         {
             string installDir = "";
-            try
+            if (!string.IsNullOrWhiteSpace(overrideDir))
             {
-                using (var key = Registry.CurrentUser.OpenSubKey(UninstallRegPath))
-                {
-                    if (key != null) installDir = (key.GetValue("InstallLocation") as string) ?? "";
-                }
+                installDir = overrideDir.Trim();
             }
-            catch { }
+            else
+            {
+                try
+                {
+                    using (var key = Registry.CurrentUser.OpenSubKey(UninstallRegPath))
+                    {
+                        if (key != null) installDir = (key.GetValue("InstallLocation") as string) ?? "";
+                    }
+                }
+                catch { }
+            }
 
             if (string.IsNullOrEmpty(installDir))
             {
                 installDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\', '/');
             }
 
+            installDir = Path.GetFullPath(installDir).TrimEnd('\\');
             string err = ValidateInstallDir(installDir);
             bool hasInstallSig = false;
             try
@@ -757,31 +733,19 @@ namespace LlamaPulseSetup
                 return;
             }
 
-            bool removeUserData = false;
             if (!quiet)
             {
                 var dlgRes = MessageBox.Show(
-                    "确定要卸载 LlamaPulse Studio 吗？\n\n安装目录：\n" + installDir + "\n\n（默认保留 data 文件夹中的历史对话与配置）",
+                    "确定要完全卸载 LlamaPulse Studio 吗？\n\n将彻底移除安装目录及应用产生的所有文件与快捷方式：\n" + installDir + "\n\n（您在外部单独配置的模型文件夹不会被删除。）",
                     "卸载 LlamaPulse Studio",
                     MessageBoxButtons.YesNo,
                     MessageBoxIcon.Question
                 );
                 if (dlgRes != DialogResult.Yes) return;
-
-                if (Directory.Exists(Path.Combine(installDir, "data")) || Directory.Exists(Path.Combine(installDir, "llama-cpp")))
-                {
-                    var wipe = MessageBox.Show(
-                        "是否同时删除本地对话历史、配置文件及内置引擎目录（data / llama-cpp）？\n（您单独设置的外部模型目录不会被删除；选择「否」将保留个人数据仅卸载程序本体。）",
-                        "清理用户数据",
-                        MessageBoxButtons.YesNo,
-                        MessageBoxIcon.Information
-                    );
-                    removeUserData = wipe == DialogResult.Yes;
-                }
             }
 
             StopRunningInstancesInDir(installDir);
-            Thread.Sleep(250);
+            Thread.Sleep(450);
 
             try
             {
@@ -799,53 +763,66 @@ namespace LlamaPulseSetup
 
             try { Registry.CurrentUser.DeleteSubKeyTree(UninstallRegPath, false); } catch { }
 
-            string[] binFiles = new[] {
-                "LlamaPulse.exe",
-                "Microsoft.Web.WebView2.Core.dll",
-                "Microsoft.Web.WebView2.WinForms.dll",
-                "WebView2Loader.dll",
-                "app.ico",
-                InstallMarkerFile
-            };
-            foreach (var f in binFiles)
+            try
             {
-                string p = Path.Combine(installDir, f);
-                try { if (File.Exists(p)) File.Delete(p); } catch { }
+                string updateTempRoot = Path.Combine(Path.GetTempPath(), "LlamaPulse-Update");
+                if (Directory.Exists(updateTempRoot)) Directory.Delete(updateTempRoot, true);
             }
+            catch { }
 
-            if (removeUserData)
+            string selfPath = Path.GetFullPath(Application.ExecutablePath);
+            // Delete every file and subdirectory inside installDir (except running Uninstall.exe itself)
+            for (int attempt = 0; attempt < 5; attempt++)
             {
+                bool anyLeft = false;
                 try
                 {
-                    string dataDir = Path.Combine(installDir, "data");
-                    if (Directory.Exists(dataDir)) Directory.Delete(dataDir, true);
+                    string[] dirs = Directory.GetDirectories(installDir);
+                    for (int i = 0; i < dirs.Length; i++)
+                    {
+                        try { Directory.Delete(dirs[i], true); }
+                        catch { anyLeft = true; }
+                    }
+                    string[] files = Directory.GetFiles(installDir);
+                    for (int i = 0; i < files.Length; i++)
+                    {
+                        string fp = Path.GetFullPath(files[i]);
+                        if (string.Equals(fp, selfPath, StringComparison.OrdinalIgnoreCase)) continue;
+                        try
+                        {
+                            File.SetAttributes(fp, FileAttributes.Normal);
+                            File.Delete(fp);
+                        }
+                        catch { anyLeft = true; }
+                    }
                 }
-                catch { }
-                try
-                {
-                    string engineDir = Path.Combine(installDir, "llama-cpp");
-                    if (Directory.Exists(engineDir)) Directory.Delete(engineDir, true);
-                }
-                catch { }
+                catch { anyLeft = true; }
+                if (!anyLeft) break;
+                Thread.Sleep(300);
             }
 
-            // Self-delete Uninstall.exe (and installDir if empty) cleanly after exit
-            string selfPath = Application.ExecutablePath;
-            string cmdArgs = string.Format("/c ping 127.0.0.1 -n 2 >nul & del /f /q \"{0}\" & rmdir \"{1}\" 2>nul", selfPath, installDir);
+            if (!quiet)
+            {
+                // Show confirmation BEFORE spawning delayed self-delete so Uninstall.exe isn't locked while user reads the dialog
+                MessageBox.Show("LlamaPulse Studio 已完全卸载。", "卸载完成", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+
+            // Spawn self-delete from %TEMP% (NOT installDir!) with retry loop until folder is completely gone
+            string cmdArgs = string.Format(
+                "/c for /L %i in (1,1,12) do @(del /f /q \"{0}\" 2>nul & rmdir /s /q \"{1}\" 2>nul & if not exist \"{1}\" exit /b 0 & ping 127.0.0.1 -n 2 >nul)",
+                selfPath,
+                installDir
+            );
             try
             {
                 Process.Start(new ProcessStartInfo("cmd.exe", cmdArgs)
                 {
+                    WorkingDirectory = Path.GetTempPath(),
                     CreateNoWindow = true,
                     UseShellExecute = false
                 });
             }
             catch { }
-
-            if (!quiet)
-            {
-                MessageBox.Show("LlamaPulse Studio 已卸载完成。", "卸载完成", MessageBoxButtons.OK, MessageBoxIcon.Information);
-            }
         }
 
         public static int RunSilentUpdate(string targetDir, int waitPid, bool relaunch)
@@ -1050,7 +1027,7 @@ namespace LlamaPulseSetup
 
             if (uninstallMode)
             {
-                InstallerCore.RunUninstallInteractive(quietMode);
+                InstallerCore.RunUninstallInteractive(quietMode, argDir);
                 return;
             }
 
@@ -1065,7 +1042,7 @@ namespace LlamaPulseSetup
             {
                 string defaultDir = !string.IsNullOrEmpty(argDir)
                     ? argDir
-                    : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LlamaPulse Studio");
+                    : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Programs\LlamaPulse");
                 try
                 {
                     InstallerCore.PerformInstall(defaultDir, true, true, true, (pct, msg) => { });

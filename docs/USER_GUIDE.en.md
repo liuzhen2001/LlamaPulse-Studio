@@ -30,7 +30,7 @@ Welcome to **LlamaPulse Studio**! This guide walks you through installation, dow
 1. Download the latest **`LlamaPulse-Setup.exe`** installer from **GitHub Releases**.
 2. Run the wizard, pick an install directory (per-user install by default, no admin rights needed), and optionally create Desktop / Start Menu shortcuts.
 3. Click **Install** — setup finishes in ~3 seconds and launches **LlamaPulse Studio**.
-4. To uninstall, remove **LlamaPulse Studio** from Windows **Apps & Features** (you can choose whether to keep your chat history and settings).
+4. To uninstall, remove **LlamaPulse Studio** from Windows **Apps & Features** — the install folder, cached files, and shortcuts are removed completely (your external models folder is never touched).
 
 ---
 
