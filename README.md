@@ -30,11 +30,29 @@
 
 ## ✨ 界面预览
 
+### 实时推理与全维本地硬件监控（东京夜幕深色主题）
+![LlamaPulse Studio 实时遥测演示](docs/images/00-telemetry-live.gif)
+
+> 🔒 **100% 本地监控（Local-only Live Hardware Monitor）**：所有显存、温度、功耗、速度、KV/MTP 指标与对话记录均仅在本机采集和存储，零云端遥测上报，不会向任何外部服务器发送你的数据。
+
 ### 零显存待命主页（纯净晨雾浅色主题）
 ![LlamaPulse Studio 主界面](docs/images/01-home-light.png)
 
 ### 深度推理、SVG 实时预览与全维遥测（东京夜幕深色主题）
 ![对话与实时遥测](docs/images/02-chat-dark.png)
+
+---
+
+## 📊 与主流本地大模型桌面工具对比（2026-12）
+
+| 工具 | 安装包体积 | 开源 / 技术栈 | 实时硬件 & KV/MTP 监控 | 备注 |
+|---|---:|---|---|---|
+| **LlamaPulse Studio** | **~0.7 MB** | MIT · Native C# + WebView2 | ✅ 全维同屏 + CSV/JSON 导出 | 零依赖，安装包最小 |
+| LM Studio | ~660 MB | 闭源 · Electron | 需外部工具补充 | 生态成熟、体积较大 |
+| GPT4All | ~750 MB | 开源 · Qt | 基础 | 更新趋缓 |
+| Ollama (Windows) | ~1.7 GB | 开源 · Go | 仅命令行基础指标 | CLI 生态最强 |
+
+> **透明说明**：上述 `~0.7 MB` 为 LlamaPulse Studio 本体安装包体积。首次使用时，软件内一键下载官方 `llama.cpp` 引擎包的额外体积约为：CPU 版 `~25 MB` / Vulkan 版 `~39 MB` / NVIDIA CUDA 版 `~300–500 MB`（直接从官方 GitHub Releases 拉取并执行 SHA-256 校验）。
 
 ---
 
@@ -44,6 +62,10 @@
 - **内置 `llama.cpp` 引擎下载器**：软件内自动识别显卡类型（NVIDIA CUDA 13/12、Vulkan、CPU），一键拉取最新官方 `llama-server.exe`，告别手动折腾环境变量。
 - **零显存按需加载 & 自动回收**：启动软件不占显存，发送第一条消息或点击状态胶囊按需加载模型；支持一键释放显存与闲置自动休眠。
 - **多模型独立参数绑定 + GGUF 智能推荐**：自动解析模型 GGUF 元数据（架构、原生上下文、MoE/混合 KV、MTP 支持、思考模板）并结合本机显存与 CPU 核心数生成推荐配置；切换模型时自动独立保存与载入该模型专属的硬件与采样参数。
+- **内置模型中心 & 显存智能推荐（v1.2）**：支持在 **ModelScope 魔搭（国内直连）**、**HF-Mirror**、**Hugging Face** 一键搜索 GGUF 模型；自动识别本机显存与内存，标出最适配量化版本，支持分片自动归并、`mmproj` 视觉文件联选、**.part 断点续传**与流式 SHA-256 校验。
+- **遥测数据导出（v1.2）**：支持将单会话或全部历史推理记录（`tok/s`、预填充速度、TTFT、KV 命中率、MTP 接受率、思考/正文 Token）一键导出为 **CSV（兼容 Excel 中文）** 或 **JSON（含硬件信息与均值汇总）**，方便做基准测试与对比。
+- **本地 OpenAI 兼容 API 密钥管理（v1.2）**：默认关闭并始终仅监听 `127.0.0.1`；按需开启固定 API Key 后可一键复制 Base URL / Key 或重置密钥，内置 `curl` 与 Python SDK 示例，方便对接 Chatbox / Cherry Studio / Cursor 等本地客户端。
+- **安全与可靠性加固（v1.1）**：引擎下载 SHA-256 + 域名校验与原子 Staging 回滚、配置白名单与 `extraArgs` 防御、严格 CSP、SSRF/Office/GGUF 防护、`File.Replace` 原子落盘与 `.bak` 自动恢复、引擎崩溃状态自恢复。
 - **专业级推理调试与全维遥测**：实时监控 GPU 显存/温度/功耗/利用率、系统内存、KV 槽位、生成速度（tok/s）、预填充速度、首字延迟（TTFT）、**KV 前缀缓存命中率**、**MTP 投机解码接受率**与底层实时日志；内置独立 **Token 统计看板**。
 - **高自由度底层参数调控**：支持 `64K ~ 1M+` 及任意自定义上下文、独立 K/V 缓存量化（`-ctk / -ctv`）、`--fit` 智能分配或手动 `-ngl`、MoE CPU 卸载与显存缓存（`-ncmoe / --moe-cache-mib`）、无硬上限 Batch/线程/最大输出与额外 CLI 参数透传，并实时预览完整启动命令。
 - **免代理双模实时联网**：自动拆分多品牌/多实体检索关键词；开启代理时融合 Google News + Bing News + 国内实时新闻，关闭代理时通过国内免代理实时新闻频道直连获取当天最新资讯，并附带可点击来源气泡卡片。
@@ -88,7 +110,8 @@ llama-pulse/
 │   ├── ModelsAndStore.cs       # 配置/会话持久化、多模型独立配置绑定、GGUF 智能参数推荐
 │   ├── SystemAndFiles.cs       # GGUF 元数据解析、硬件探测、文档/代码工程读取
 │   ├── WebSearchService.cs     # 双模实时联网检索（含免代理国内新闻直连）与正文提取
-│   ├── EngineDownloader.cs     # 官方 llama.cpp Release 在线检测、下载与解压
+│   ├── EngineDownloader.cs     # 官方 llama.cpp Release 在线检测、SHA-256 校验与原子回滚安装
+│   ├── ModelHubService.cs      # 模型中心搜索、显存量化推荐、分片归并与断点续传下载
 │   └── SetupProgram.cs         # 单文件安装向导与卸载程序
 ├── public/                     # 前端界面（编译时自动内嵌进主程序资源）
 │   ├── index.html              # 主界面、Token 统计看板与 5 标签设置弹窗

@@ -38,8 +38,14 @@ namespace LlamaPulseNative
         private readonly Action<string, object> broadcastFn;
         private readonly Func<int> getSseClientCount;
 
-        public readonly string LlamaApiKey;
+        private readonly string sessionApiKey;
+        private string activeApiKey;
         private readonly object stateLock = new object();
+
+        public string LlamaApiKey
+        {
+            get { lock (stateLock) return activeApiKey; }
+        }
         private readonly object logLock = new object();
         private readonly List<Dictionary<string, object>> logHistory = new List<Dictionary<string, object>>();
         private int logSeq = 0;
@@ -73,7 +79,8 @@ namespace LlamaPulseNative
 
             byte[] kb = new byte[24];
             using (var rng = new RNGCryptoServiceProvider()) rng.GetBytes(kb);
-            LlamaApiKey = BitConverter.ToString(kb).Replace("-", "").ToLowerInvariant();
+            sessionApiKey = BitConverter.ToString(kb).Replace("-", "").ToLowerInvariant();
+            activeApiKey = sessionApiKey;
 
             var handler = new HttpClientHandler();
             handler.UseProxy = false;
@@ -248,6 +255,7 @@ namespace LlamaPulseNative
                     { "error", engineError },
                     { "pid", llamaProc != null ? (object)llamaProc.Id : null },
                     { "llamaPort", JsonHelper.GetInt(cfg, "llamaPort", 8088) },
+                    { "exposeLocalApi", JsonHelper.GetBool(cfg, "exposeLocalApi", false) },
                     { "llamaDir", llamaDir },
                     { "llamaInstalled", llamaInstalled },
                     { "modelPath", JsonHelper.GetStr(cfg, "modelPath") },
@@ -484,7 +492,17 @@ namespace LlamaPulseNative
             return res;
         }
 
-        private List<string> BuildLlamaArgs(Dictionary<string, object> cfg, bool enableMtp, bool flashAttn, string cacheTypeV)
+        private string ResolveDesiredApiKey(Dictionary<string, object> cfg)
+        {
+            if (JsonHelper.GetBool(cfg, "exposeLocalApi", false))
+            {
+                string customKey = JsonHelper.GetStr(cfg, "localApiKey").Trim();
+                if (!string.IsNullOrEmpty(customKey)) return customKey;
+            }
+            return sessionApiKey;
+        }
+
+        private List<string> BuildLlamaArgs(Dictionary<string, object> cfg, bool enableMtp, bool flashAttn, string cacheTypeV, string apiKeyOverride)
         {
             var samp = JsonHelper.GetDict(cfg, "sampling");
             int batchSize = Math.Max(64, JsonHelper.GetInt(cfg, "batchSize", 2048));
@@ -588,9 +606,10 @@ namespace LlamaPulseNative
             }
 
             // Security order defense: always bind host/port/api-key last so nothing can override them
+            string effectiveKey = !string.IsNullOrEmpty(apiKeyOverride) ? apiKeyOverride : LlamaApiKey;
             args.AddRange(new[]
             {
-                "--api-key", LlamaApiKey,
+                "--api-key", effectiveKey,
                 "--host", "127.0.0.1",
                 "--port", JsonHelper.GetInt(cfg, "llamaPort", 8088).ToString(CultureInfo.InvariantCulture)
             });
@@ -697,7 +716,9 @@ namespace LlamaPulseNative
             string modelAlias = JsonHelper.GetStr(cfg, "modelAlias", "local-model");
             int llamaPort = JsonHelper.GetInt(cfg, "llamaPort", 8088);
 
-            var args = BuildLlamaArgs(cfg, enableMtp, flashAttn, cacheTypeV);
+            string desiredKey = ResolveDesiredApiKey(cfg);
+            lock (stateLock) activeApiKey = desiredKey;
+            var args = BuildLlamaArgs(cfg, enableMtp, flashAttn, cacheTypeV, desiredKey);
             var masked = new List<string>(args.Count);
             for (int i = 0; i < args.Count; i++)
             {

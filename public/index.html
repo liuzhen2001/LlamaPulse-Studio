@@ -98,6 +98,10 @@
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
             <span>Token 统计</span>
           </button>
+          <button id="btnModelHubNav" class="sidebar-nav-btn">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            <span>模型中心</span>
+          </button>
         </div>
 
         <div class="sidebar-section-label">历史对话</div>
@@ -227,8 +231,9 @@
                       <button type="button" id="btnRescanModels" class="ag-popover-action" title="重新扫描模型目录">↻ 刷新列表</button>
                     </div>
                     <div class="ag-model-list" id="modelPopoverList"></div>
-                    <div class="ag-popover-footer">
-                      <button type="button" id="btnPopoverSettings" class="ag-popover-settings">📁 管理模型目录...</button>
+                    <div class="ag-popover-footer hub-popover-footer">
+                      <button type="button" id="btnPopoverOpenHub" class="ag-popover-settings">⬇ 下载新模型</button>
+                      <button type="button" id="btnPopoverSettings" class="ag-popover-settings">📁 管理目录...</button>
                     </div>
                   </div>
                 </div>
@@ -312,6 +317,8 @@
             </div>
             <div class="ts-head-actions">
               <span class="ts-date-filter-chip hidden" id="tsDateFilterChip"></span>
+              <button type="button" class="btn-subtle" id="btnExportAllTeleCsv" title="导出全部历史推理遥测记录为 CSV（兼容 Excel 中文）">⬇ 导出 CSV</button>
+              <button type="button" class="btn-subtle" id="btnExportAllTeleJson" title="导出全部历史推理遥测记录与汇总指标为 JSON">⬇ 导出 JSON</button>
               <button type="button" class="btn-subtle" id="btnBackToChat">← 返回对话</button>
             </div>
           </div>
@@ -420,6 +427,84 @@
         </div>
       </section>
 
+      <!-- Center Alternate View: Model Hub (Search, VRAM Fit Recommendation & Resumable Download) -->
+      <section class="model-hub-view hidden" id="modelHubView">
+        <div class="mh-container">
+          <div class="ts-head-row">
+            <div>
+              <div class="ts-title-line">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--indigo)" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                <h1>模型中心</h1>
+              </div>
+              <p class="ts-subtitle" id="mhHwHint">自动检测本机显存与内存，为你智能推荐最合适的 GGUF 量化版本 · 支持断点续传与 SHA-256 校验</p>
+            </div>
+            <div class="ts-head-actions">
+              <button type="button" class="btn-subtle" id="btnHubBackToChat">← 返回对话</button>
+            </div>
+          </div>
+
+          <div class="mh-search-card">
+            <div class="mh-search-row">
+              <select id="selHubSource" class="s-select mh-source-select" title="选择模型下载源">
+                <option value="modelscope" selected>ModelScope 魔搭 (国内直连高速)</option>
+                <option value="hf-mirror">HF-Mirror (国内镜像直连)</option>
+                <option value="huggingface">Hugging Face (国际 / 代理)</option>
+              </select>
+              <input type="text" id="inpHubQuery" class="s-input mh-query-input" placeholder="搜索 GGUF 模型或仓库，如 Qwen4、Gemma-4、DeepSeek..." value="Qwen4" />
+              <button type="button" id="btnHubSearch" class="btn-solid mh-search-btn">搜索模型</button>
+            </div>
+            <div class="mh-quick-row" id="mhQuickChips">
+              <span class="mh-quick-label">精选：</span>
+              <button type="button" class="mh-chip" data-q="Qwen4-35B-A3B">Qwen4-35B-A3B</button>
+              <button type="button" class="mh-chip" data-q="gemma-4-26B-A4B">Gemma-4-26B-A4B</button>
+              <button type="button" class="mh-chip" data-q="Qwen3">Qwen3</button>
+              <button type="button" class="mh-chip" data-q="DeepSeek">DeepSeek</button>
+              <button type="button" class="mh-chip" data-q="Llama-3.3">Llama-3.3</button>
+              <button type="button" class="mh-chip" data-q="GLM-4">GLM-4</button>
+            </div>
+          </div>
+
+          <div class="mh-dl-card hidden" id="mhDownloadCard">
+            <div class="mh-dl-head">
+              <strong id="mhDlTitle">正在下载模型...</strong>
+              <div class="mh-dl-actions">
+                <span class="mini-tag" id="mhDlPctTag">0%</span>
+                <button type="button" id="btnHubCancelDl" class="btn-subtle hidden">暂停 (保留断点)</button>
+              </div>
+            </div>
+            <div class="dl-progress-track"><div class="dl-progress-fill" id="mhDlFill" style="width:0%"></div></div>
+            <div class="dl-progress-text" id="mhDlMsg">准备中...</div>
+          </div>
+
+          <div class="mh-grid">
+            <div class="mh-col mh-repo-col">
+              <div class="mh-col-head">
+                <span>搜索结果</span>
+                <span class="mini-tag" id="mhRepoCount">0</span>
+              </div>
+              <div class="mh-repo-list" id="mhRepoList">
+                <div class="mh-empty">点击「搜索模型」或上方精选标签浏览最新 GGUF 模型</div>
+              </div>
+            </div>
+            <div class="mh-col mh-detail-col">
+              <div class="mh-col-head">
+                <span id="mhSelectedRepoTitle">量化版本与显存适配推荐</span>
+                <span class="mini-tag" id="mhSelectedRepoHint">请选择左侧模型</span>
+              </div>
+              <div class="mh-mmproj-bar hidden" id="mhMmprojBar">
+                <label class="s-toggle-inline">
+                  <input type="checkbox" id="chkHubIncludeMmproj" checked />
+                  <span>同时下载视觉投影文件 (<code id="mhMmprojName">mmproj</code> · 支持识图)</span>
+                </label>
+              </div>
+              <div class="mh-quant-list" id="mhQuantList">
+                <div class="mh-empty">从左侧选择一个模型仓库，自动解析各量化体积并标出最适合本机显卡/内存的版本</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <!-- Right Inspector: Pure Llama Telemetry & Logs -->
       <aside class="inspector" id="inspector">
         <div class="inspector-tabs">
@@ -498,6 +583,15 @@
                 <div class="seg seg-amber" id="barAnswerTok" style="width:0%" title="正式回答 Token"></div>
               </div>
               <div class="breakdown-sub" id="tOutSplitText">思考: 0 tok · 正文: 0 tok · 图复用: --</div>
+            </div>
+
+            <div class="tele-export-row">
+              <span>导出本会话遥测</span>
+              <div class="tele-export-btns">
+                <button type="button" id="btnExportTeleCsv" class="link-btn" title="导出当前对话各轮 tok/s、TTFT、KV 命中率、MTP 数据为 CSV">CSV</button>
+                <span class="tele-sep">·</span>
+                <button type="button" id="btnExportTeleJson" class="link-btn" title="导出当前对话完整遥测 JSON（含硬件与汇总均值）">JSON</button>
+              </div>
             </div>
           </div>
 
@@ -648,6 +742,39 @@
                   <option value="true">启动即加载上次模型</option>
                 </select>
               </div>
+            </div>
+          </div>
+
+          <div class="s-card">
+            <div class="s-label-row">
+              <span class="s-card-title" style="margin:0;">本地 OpenAI 兼容 API（外部客户端接入）</span>
+              <label class="s-toggle-inline">
+                <input type="checkbox" id="chkExposeLocalApi" />
+                <span>启用固定 API Key</span>
+              </label>
+            </div>
+            <p class="s-help-note">默认仅监听本机 <code>127.0.0.1</code>（不暴露到局域网）。开启后生成固定密钥供 Chatbox、Cherry Studio、Cursor、Python SDK 等本地工具调用。</p>
+            <div id="localApiDetailBox" class="local-api-box hidden">
+              <div class="s-group">
+                <label class="s-label">Base URL</label>
+                <div class="input-with-btn">
+                  <input type="text" id="inpLocalApiBaseUrl" class="s-input s-mono" readonly />
+                  <button type="button" id="btnCopyLocalApiUrl" class="btn-subtle">复制地址</button>
+                </div>
+              </div>
+              <div class="s-group">
+                <label class="s-label">API Key</label>
+                <div class="input-with-btn">
+                  <input type="password" id="inpLocalApiKey" class="s-input s-mono" readonly />
+                  <button type="button" id="btnToggleApiKeyVis" class="btn-subtle" title="显示/隐藏密钥">显示</button>
+                  <button type="button" id="btnCopyLocalApiKey" class="btn-subtle">复制</button>
+                  <button type="button" id="btnRotateLocalApiKey" class="btn-subtle">重置</button>
+                </div>
+              </div>
+              <details class="local-api-examples">
+                <summary>查看 curl / Python SDK 调用示例</summary>
+                <pre class="s-cmd-preview" id="localApiExampleCode"></pre>
+              </details>
             </div>
           </div>
         </div>
@@ -1007,7 +1134,7 @@
               <div class="about-hero-text">
                 <div class="about-title-row">
                   <h3>LlamaPulse Studio</h3>
-                  <span class="about-ver-pill">v1.1.0</span>
+                  <span class="about-ver-pill">v1.2.0</span>
                 </div>
                 <p class="about-tagline">轻量原生 Windows 本地大模型工作台 · 基于 C# + WebView2 + llama.cpp</p>
               </div>

@@ -2035,20 +2035,33 @@
   function setCenterView(view) {
     if (view === centerView) {
       if (view === 'stats') renderTokenStats();
+      else if (view === 'hub') refreshHubHwHint();
       return;
     }
+    const prevWasChat = centerView === 'chat';
     centerView = view;
     const inStats = view === 'stats';
-    $('chatStage').classList.toggle('hidden', inStats);
+    const inHub = view === 'hub';
+    const inFull = inStats || inHub;
+    $('chatStage').classList.toggle('hidden', inFull);
     $('tokenStatsView').classList.toggle('hidden', !inStats);
+    if ($('modelHubView')) $('modelHubView').classList.toggle('hidden', !inHub);
     $('btnTokenStatsNav').classList.toggle('active', inStats);
+    if ($('btnModelHubNav')) $('btnModelHubNav').classList.toggle('active', inHub);
 
-    if (inStats) {
-      inspectorWasCollapsed = $('inspector').classList.contains('collapsed');
+    if (inFull) {
+      if (prevWasChat) inspectorWasCollapsed = $('inspector').classList.contains('collapsed');
       $('inspector').classList.add('collapsed');
       $('btnToggleInspector').classList.remove('active');
       renderChatList();
-      renderTokenStats();
+      if (inStats) renderTokenStats();
+      if (inHub) {
+        refreshHubHwHint();
+        if (!hubLoadedOnce) {
+          hubLoadedOnce = true;
+          runHubSearch();
+        }
+      }
     } else {
       $('inspector').classList.toggle('collapsed', inspectorWasCollapsed);
       $('btnToggleInspector').classList.toggle('active', !inspectorWasCollapsed);
@@ -2602,11 +2615,12 @@
   $('btnRefreshQuotaPanel')?.addEventListener('click', refreshQuotaNow);
   $('btnCopyApi').addEventListener('click', () => {
     const port = engineStatus?.llamaPort || appConfig?.llamaPort || 8088;
+    const exposed = Boolean(appConfig?.exposeLocalApi);
     navigator.clipboard.writeText(`http://127.0.0.1:${port}/v1`);
     const el = $('btnCopyApi');
     const old = el.textContent;
-    el.textContent = '✓ 已复制 API 地址';
-    setTimeout(() => (el.textContent = old), 1200);
+    el.textContent = exposed ? '✓ 已复制 API 地址 (已启用固定 Key)' : '✓ 已复制 API 地址 (如需外部调用请在设置开启 Key)';
+    setTimeout(() => (el.textContent = old), 1600);
   });
 
   document.querySelectorAll('.tab-btn').forEach((btn) => {
@@ -2906,6 +2920,8 @@
       }
     }
     if ($('selEngineBackend')) $('selEngineBackend').value = getRecommendedEngineBackend();
+    if ($('chkExposeLocalApi')) $('chkExposeLocalApi').checked = Boolean(c.exposeLocalApi);
+    refreshLocalApiSettingsUI();
     checkLlamaDirStatus(c.llamaDir || '');
     $('settingsSaveHint').textContent = engineStatus.state === 'running'
       ? '引擎正在运行：若修改了硬件/引擎参数，保存后将自动热重启生效'
@@ -3064,13 +3080,411 @@
     $(id)?.addEventListener('input', syncSamplingPresetHighlight);
   });
 
-  $('btnExportChats')?.addEventListener('click', () => {
+    $('btnExportChats')?.addEventListener('click', () => {
     const blob = new Blob([JSON.stringify(chats, null, 2)], { type: 'application/json;charset=utf-8' });
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
+    const url = URL.createObjectURL(blob);
+    a.href = url;
     a.download = `llamapulse-chats-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  });
+
+  // ================= v1.2.0: Telemetry Export (CSV / JSON) =================
+  function collectTelemetryRows(scopeChats) {
+    const rows = [];
+    for (const c of scopeChats || []) {
+      const msgs = Array.isArray(c.messages) ? c.messages : [];
+      let turn = 0;
+      for (const m of msgs) {
+        if (m.role !== 'assistant' || !m.telemetry) continue;
+        turn++;
+        const t = m.telemetry;
+        const promptNew = Number(t.promptTokens ?? 0);
+        const cached = Number(t.cachedTokens ?? 0);
+        const totalPrompt = promptNew + cached;
+        rows.push({
+          chatId: c.id || '',
+          chatTitle: c.title || '未命名对话',
+          turn,
+          timestamp: t.ts || m.ts || c.updatedAt || '',
+          model: m.model || appConfig?.modelAlias || '',
+          promptTokens: promptNew,
+          cachedTokens: cached,
+          cacheHitPct: totalPrompt > 0 ? Number(((cached / totalPrompt) * 100).toFixed(1)) : Number(t.cacheHitPct ?? 0),
+          predictedTokens: Number(t.predictedTokens ?? 0),
+          reasoningTokens: Number(t.reasoningTokens ?? 0),
+          answerTokens: Number(t.answerTokens ?? 0),
+          promptPerSec: Number(t.promptPerSec ?? 0),
+          predictedPerSec: Number(t.predictedPerSec ?? 0),
+          ttftMs: Number(t.ttftMs ?? 0),
+          thinkMs: Number(t.thinkMs ?? 0),
+          totalMs: Number(t.totalMs ?? 0),
+          mtpAcceptancePct: t.mtpAcceptance ?? null,
+          finishReason: t.finishReason || '',
+          ctxLimit: Number(t.ctxLimit ?? 0),
+          ctxUsedTokens: Number(t.ctxUsedTokens ?? 0)
+        });
+      }
+    }
+    return rows;
+  }
+
+  function triggerBlobDownload(content, mime, filename) {
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  }
+
+  function csvCell(v) {
+    const s = v === null || v === undefined ? '' : String(v);
+    if (/[",\r\n]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
+    return s;
+  }
+
+  function exportTelemetryCsv(rows, filename) {
+    if (!rows.length) {
+      $('liveStreamHint').textContent = '暂无可导出的推理遥测记录';
+      return;
+    }
+    const cols = [
+      'chatTitle', 'turn', 'timestamp', 'model',
+      'promptTokens', 'cachedTokens', 'cacheHitPct',
+      'predictedTokens', 'reasoningTokens', 'answerTokens',
+      'promptPerSec', 'predictedPerSec', 'ttftMs', 'thinkMs', 'totalMs',
+      'mtpAcceptancePct', 'finishReason', 'ctxUsedTokens', 'ctxLimit'
+    ];
+    const header = cols.join(',');
+    const lines = rows.map((r) => cols.map((k) => csvCell(r[k])).join(','));
+    triggerBlobDownload('\uFEFF' + [header, ...lines].join('\r\n'), 'text/csv;charset=utf-8', filename);
+    $('liveStreamHint').textContent = `已导出 ${rows.length} 条遥测记录 (${filename})`;
+  }
+
+  function exportTelemetryJson(rows, filename) {
+    if (!rows.length) {
+      $('liveStreamHint').textContent = '暂无可导出的推理遥测记录';
+      return;
+    }
+    const avg = (arr) => arr.length ? Number((arr.reduce((a, b) => a + b, 0) / arr.length).toFixed(2)) : 0;
+    const mtpVals = rows.map((r) => r.mtpAcceptancePct).filter((v) => typeof v === 'number' && !Number.isNaN(v));
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      appVersion: '1.2.0',
+      hardware: latestHardware ? {
+        gpuName: latestHardware.gpuName || '',
+        vramTotalMiB: latestHardware.vramTotalMiB || 0,
+        cpuName: latestHardware.cpuName || '',
+        ramTotalGB: latestHardware.ramTotalGB || 0
+      } : null,
+      summary: {
+        turns: rows.length,
+        avgPredictedPerSec: avg(rows.map((r) => r.predictedPerSec).filter((v) => v > 0)),
+        avgPromptPerSec: avg(rows.map((r) => r.promptPerSec).filter((v) => v > 0)),
+        avgCacheHitPct: avg(rows.map((r) => r.cacheHitPct)),
+        avgTtftMs: avg(rows.map((r) => r.ttftMs).filter((v) => v > 0)),
+        avgMtpAcceptancePct: mtpVals.length ? avg(mtpVals) : null
+      },
+      records: rows
+    };
+    triggerBlobDownload(JSON.stringify(payload, null, 2), 'application/json;charset=utf-8', filename);
+    $('liveStreamHint').textContent = `已导出 ${rows.length} 条遥测记录 (${filename})`;
+  }
+
+  $('btnExportTeleCsv')?.addEventListener('click', () => {
+    const cur = getCurrentChat();
+    exportTelemetryCsv(collectTelemetryRows(cur ? [cur] : []), `llamapulse-telemetry-chat-${new Date().toISOString().slice(0, 10)}.csv`);
+  });
+  $('btnExportTeleJson')?.addEventListener('click', () => {
+    const cur = getCurrentChat();
+    exportTelemetryJson(collectTelemetryRows(cur ? [cur] : []), `llamapulse-telemetry-chat-${new Date().toISOString().slice(0, 10)}.json`);
+  });
+  $('btnExportAllTeleCsv')?.addEventListener('click', () => {
+    exportTelemetryCsv(collectTelemetryRows(chats), `llamapulse-telemetry-all-${new Date().toISOString().slice(0, 10)}.csv`);
+  });
+  $('btnExportAllTeleJson')?.addEventListener('click', () => {
+    exportTelemetryJson(collectTelemetryRows(chats), `llamapulse-telemetry-all-${new Date().toISOString().slice(0, 10)}.json`);
+  });
+
+  // ================= v1.2.0: Local OpenAI API Key UI =================
+  function refreshLocalApiSettingsUI() {
+    const chk = $('chkExposeLocalApi');
+    const box = $('localApiDetailBox');
+    if (!chk || !box) return;
+    const on = Boolean(chk.checked);
+    box.classList.toggle('hidden', !on);
+    const port = Number($('inpLlamaPort')?.value || appConfig?.llamaPort || 8088);
+    const baseUrl = `http://127.0.0.1:${port}/v1`;
+    const key = appConfig?.localApiKey || '（保存设置后自动生成）';
+    if ($('inpLocalApiBaseUrl')) $('inpLocalApiBaseUrl').value = baseUrl;
+    if ($('inpLocalApiKey')) $('inpLocalApiKey').value = key;
+    if ($('localApiExampleCode')) {
+      const model = appConfig?.modelAlias || 'local-model';
+      const dispKey = appConfig?.localApiKey || '<YOUR_LOCAL_API_KEY>';
+      $('localApiExampleCode').textContent =
+`# curl
+curl ${baseUrl}/chat/completions \\
+  -H "Authorization: Bearer ${dispKey}" \\
+  -H "Content-Type: application/json" \\
+  -d '{"model":"${model}","messages":[{"role":"user","content":"你好"}]}'
+
+# Python (pip install openai)
+from openai import OpenAI
+client = OpenAI(base_url="${baseUrl}", api_key="${dispKey}")
+resp = client.chat.completions.create(model="${model}", messages=[{"role":"user","content":"你好"}])
+print(resp.choices[0].message.content)`;
+    }
+  }
+
+  $('chkExposeLocalApi')?.addEventListener('change', refreshLocalApiSettingsUI);
+  $('inpLlamaPort')?.addEventListener('input', refreshLocalApiSettingsUI);
+  $('btnToggleApiKeyVis')?.addEventListener('click', () => {
+    const inp = $('inpLocalApiKey');
+    const btn = $('btnToggleApiKeyVis');
+    if (!inp || !btn) return;
+    const show = inp.type === 'password';
+    inp.type = show ? 'text' : 'password';
+    btn.textContent = show ? '隐藏' : '显示';
+  });
+  $('btnCopyLocalApiUrl')?.addEventListener('click', () => {
+    const val = $('inpLocalApiBaseUrl')?.value || '';
+    if (!val) return;
+    navigator.clipboard.writeText(val);
+    const b = $('btnCopyLocalApiUrl');
+    const old = b.textContent;
+    b.textContent = '已复制';
+    setTimeout(() => (b.textContent = old), 1200);
+  });
+  $('btnCopyLocalApiKey')?.addEventListener('click', () => {
+    const val = appConfig?.localApiKey || '';
+    if (!val) return;
+    navigator.clipboard.writeText(val);
+    const b = $('btnCopyLocalApiKey');
+    const old = b.textContent;
+    b.textContent = '已复制';
+    setTimeout(() => (b.textContent = old), 1200);
+  });
+  $('btnRotateLocalApiKey')?.addEventListener('click', async () => {
+    if (!confirm('确定重置 API Key？使用旧密钥的外部工具需要同步更新。')) return;
+    const r = await postJson('/api/local-api/rotate-key', {});
+    if (r && r.ok && r.config) {
+      appConfig = r.config;
+      refreshLocalApiSettingsUI();
+      $('settingsSaveHint').textContent = r.needsRestart ? '已生成新密钥，正在热重启引擎生效…' : '已生成并保存新密钥';
+    }
+  });
+
+  // ================= v1.2.0: Model Hub (Search, Fit Recommend & Resumable Download) =================
+  let hubLoadedOnce = false;
+  let hubRepos = [];
+  let hubSelectedRepo = null;
+  let hubCurrentFilesData = null;
+
+  function fmtNumCompact(n) {
+    n = Number(n) || 0;
+    if (n >= 1000000) return (n / 1000000).toFixed(1) + 'M';
+    if (n >= 1000) return (n / 1000).toFixed(1) + 'K';
+    return String(n);
+  }
+
+  function fmtEta(sec) {
+    sec = Number(sec);
+    if (!Number.isFinite(sec) || sec < 0) return '计算中';
+    if (sec < 60) return `${Math.round(sec)}s`;
+    if (sec < 3600) return `${Math.floor(sec / 60)}m ${Math.round(sec % 60)}s`;
+    return `${Math.floor(sec / 3600)}h ${Math.floor((sec % 3600) / 60)}m`;
+  }
+
+  function refreshHubHwHint() {
+    const el = $('mhHwHint');
+    if (!el) return;
+    const gpu = latestHardware?.gpuName || 'GPU';
+    const vramG = latestHardware?.vramTotalMiB ? (latestHardware.vramTotalMiB / 1024).toFixed(1) : '--';
+    const ramG = latestHardware?.ramTotalGB ? Number(latestHardware.ramTotalGB).toFixed(1) : '--';
+    el.textContent = `当前硬件：${gpu} (${vramG} GB VRAM) + ${ramG} GB RAM · 自动标出最适配量化版本 · 支持断点续传与 SHA-256 校验`;
+  }
+
+  function renderHubRepos() {
+    const list = $('mhRepoList');
+    if (!list) return;
+    $('mhRepoCount').textContent = String(hubRepos.length);
+    if (!hubRepos.length) {
+      list.innerHTML = '<div class="mh-empty">未找到匹配的 GGUF 模型仓库，可尝试切换下载源或更换关键词</div>';
+      return;
+    }
+    list.innerHTML = hubRepos.map((r, i) => {
+      const active = hubSelectedRepo && hubSelectedRepo.repoId === r.repoId;
+      const arch = r.architecture ? `<span>架构: ${escapeHtml(r.architecture)}</span>` : '';
+      return `<div class="mh-repo-item ${active ? 'active' : ''}" data-idx="${i}">
+        <div class="mh-repo-id">${escapeHtml(r.repoId)}</div>
+        <div class="mh-repo-meta">
+          <span>↓ ${fmtNumCompact(r.downloads)}</span>
+          <span>★ ${fmtNumCompact(r.likes)}</span>
+          ${arch}
+        </div>
+      </div>`;
+    }).join('');
+
+    list.querySelectorAll('.mh-repo-item').forEach((el) => {
+      el.addEventListener('click', () => {
+        const repo = hubRepos[Number(el.dataset.idx)];
+        if (repo) selectHubRepo(repo);
+      });
+    });
+  }
+
+  async function runHubSearch() {
+    const source = $('selHubSource')?.value || 'modelscope';
+    const q = ($('inpHubQuery')?.value || '').trim() || 'GGUF';
+    const list = $('mhRepoList');
+    const btn = $('btnHubSearch');
+    if (btn) { btn.disabled = true; btn.textContent = '搜索中…'; }
+    if (list) list.innerHTML = '<div class="mh-empty">正在检索模型仓库...</div>';
+    try {
+      const r = await fetch(`/api/hub/search?source=${encodeURIComponent(source)}&q=${encodeURIComponent(q)}`).then((x) => x.json());
+      if (!r || !r.ok) throw new Error((r && r.error) || '搜索失败');
+      hubRepos = Array.isArray(r.models) ? r.models : [];
+      hubSelectedRepo = null;
+      renderHubRepos();
+      if (hubRepos.length > 0) selectHubRepo(hubRepos[0]);
+    } catch (err) {
+      hubRepos = [];
+      $('mhRepoCount').textContent = '0';
+      if (list) list.innerHTML = `<div class="mh-empty">搜索失败：${escapeHtml(err.message)}<br/>若选择 Hugging Face 超时，建议切换至 ModelScope 魔搭或 HF-Mirror。</div>`;
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = '搜索模型'; }
+    }
+  }
+
+  async function selectHubRepo(repo) {
+    hubSelectedRepo = repo;
+    renderHubRepos();
+    const titleEl = $('mhSelectedRepoTitle');
+    const hintEl = $('mhSelectedRepoHint');
+    const qList = $('mhQuantList');
+    const mmBar = $('mhMmprojBar');
+    if (titleEl) titleEl.textContent = repo.repoId;
+    if (hintEl) hintEl.textContent = '读取文件列表中…';
+    if (qList) qList.innerHTML = '<div class="mh-empty">正在拉取仓库文件与计算显存适配推荐...</div>';
+    if (mmBar) mmBar.classList.add('hidden');
+
+    try {
+      const r = await fetch(`/api/hub/files?source=${encodeURIComponent(repo.source)}&repo=${encodeURIComponent(repo.repoId)}`).then((x) => x.json());
+      if (!r || !r.ok || !r.data) throw new Error((r && r.error) || '获取文件列表失败');
+      hubCurrentFilesData = r.data;
+      const quants = r.data.quants || [];
+      const mmFiles = r.data.mmprojFiles || [];
+      if (hintEl) hintEl.textContent = `共 ${quants.length} 个量化版本`;
+      if (mmFiles.length > 0 && mmBar) {
+        mmBar.classList.remove('hidden');
+        if ($('mhMmprojName')) $('mhMmprojName').textContent = `${mmFiles[0].name} (${mmFiles[0].sizeGB} GB)`;
+      }
+      renderHubQuants();
+    } catch (err) {
+      if (hintEl) hintEl.textContent = '加载失败';
+      if (qList) qList.innerHTML = `<div class="mh-empty">读取仓库文件失败：${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  function renderHubQuants() {
+    const qList = $('mhQuantList');
+    if (!qList || !hubCurrentFilesData) return;
+    const quants = hubCurrentFilesData.quants || [];
+    if (!quants.length) {
+      qList.innerHTML = '<div class="mh-empty">该仓库未发现可用的 .gguf 主权重文件</div>';
+      return;
+    }
+    qList.innerHTML = quants.map((q, i) => {
+      const shardTxt = q.shardCount > 1 ? ` · ${q.shardCount} 分片` : '';
+      const recBadge = q.recommended ? '<span class="mh-rec-star">★ 最适配本机</span>' : '';
+      const fitCls = `mh-fit-${escapeHtml(q.fitTier || 'hybrid_ok')}`;
+      const btnText = q.installed ? '✓ 已下载' : (q.hasPartial ? '↻ 断点续传' : '⬇ 下载');
+      const btnCls = q.installed ? 'btn-subtle mh-dl-btn' : (q.recommended ? 'btn-solid mh-dl-btn' : 'btn-subtle mh-dl-btn');
+      return `<div class="mh-quant-item ${q.recommended ? 'is-rec' : ''}">
+        <div class="mh-quant-info">
+          <div class="mh-quant-title">
+            <span>${escapeHtml(q.quant)}</span>
+            <span class="mh-fit-badge ${fitCls}">${escapeHtml(q.fitLabel)}</span>
+            ${recBadge}
+          </div>
+          <div class="mh-quant-sub">${q.sizeGB} GB${shardTxt} · ${escapeHtml(q.key)}</div>
+        </div>
+        <button type="button" class="${btnCls}" data-qidx="${i}" ${q.installed ? 'disabled' : ''}>${btnText}</button>
+      </div>`;
+    }).join('');
+
+    qList.querySelectorAll('.mh-dl-btn').forEach((btn) => {
+      btn.addEventListener('click', () => startHubDownload(quants[Number(btn.dataset.qidx)]));
+    });
+  }
+
+  async function startHubDownload(quantItem) {
+    if (!quantItem || !hubCurrentFilesData) return;
+    const files = [...(quantItem.files || [])];
+    const mmFiles = hubCurrentFilesData.mmprojFiles || [];
+    if (mmFiles.length > 0 && $('chkHubIncludeMmproj')?.checked && !mmFiles[0].installed) {
+      files.push({
+        name: mmFiles[0].name,
+        pathInRepo: mmFiles[0].pathInRepo,
+        url: mmFiles[0].url,
+        size: mmFiles[0].size,
+        sha256: mmFiles[0].sha256 || '',
+        isMmproj: true
+      });
+    }
+    const r = await postJson('/api/hub/download', {
+      source: hubCurrentFilesData.source,
+      repoId: hubCurrentFilesData.repoId,
+      quantName: quantItem.quant,
+      files
+    });
+    if (!r || r.ok === false) {
+      $('liveStreamHint').textContent = (r && r.error) || '启动下载失败';
+    }
+  }
+
+  function updateModelDownloadUI(d) {
+    const card = $('mhDownloadCard');
+    if (!card || !d || !d.state || d.state === 'idle') return;
+    card.classList.remove('hidden');
+    const active = d.state === 'downloading';
+    const pct = Math.max(0, Math.min(100, Number(d.pct) || 0));
+    $('mhDlTitle').textContent = d.repoId ? `${d.repoId} (${d.quantName || ''})` : '模型下载';
+    $('mhDlPctTag').textContent = d.state === 'done' ? '完成' : (d.state === 'error' ? '失败' : (d.state === 'cancelled' ? '已暂停' : `${pct}%`));
+    $('mhDlFill').style.width = `${d.state === 'done' ? 100 : pct}%`;
+    const etaTxt = active && d.etaSec >= 0 ? ` · 预计剩余 ${fmtEta(d.etaSec)}` : '';
+    $('mhDlMsg').textContent = `${d.message || ''}${etaTxt}`;
+    $('btnHubCancelDl')?.classList.toggle('hidden', !active);
+    if (d.state === 'done') {
+      $('liveStreamHint').textContent = d.message || '模型下载完成';
+      if (hubSelectedRepo && d.repoId === hubSelectedRepo.repoId) {
+        selectHubRepo(hubSelectedRepo);
+      }
+    }
+  }
+
+  $('btnModelHubNav')?.addEventListener('click', () => setCenterView('hub'));
+  $('btnHubBackToChat')?.addEventListener('click', () => setCenterView('chat'));
+  $('btnPopoverOpenHub')?.addEventListener('click', () => {
+    closeModelPopover();
+    setCenterView('hub');
+  });
+  $('btnHubSearch')?.addEventListener('click', runHubSearch);
+  $('inpHubQuery')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') runHubSearch();
+  });
+  $('selHubSource')?.addEventListener('change', runHubSearch);
+  $('btnHubCancelDl')?.addEventListener('click', () => postJson('/api/hub/download/cancel', {}));
+  document.querySelectorAll('.mh-chip').forEach((chip) => {
+    chip.addEventListener('click', () => {
+      if ($('inpHubQuery')) $('inpHubQuery').value = chip.dataset.q || '';
+      runHubSearch();
+    });
   });
 
   $('btnClearAllChats')?.addEventListener('click', async () => {
@@ -3133,6 +3547,7 @@
       modelsRoot: $('inpModelsRoot').value.trim(),
       llamaDir: $('inpLlamaDir').value.trim(),
       llamaPort: Number($('inpLlamaPort').value) || 8088,
+      exposeLocalApi: Boolean($('chkExposeLocalApi')?.checked),
       autoStartEngine: $('selAutoStart').value === 'true',
       ctxSize: ctxVal,
       fitMode: $('selFitMode')?.value || 'auto',
@@ -3397,6 +3812,17 @@
     });
     es.addEventListener('engine', (ev) => updateEngineUI(JSON.parse(ev.data)));
     es.addEventListener('engine_download', (ev) => updateEngineDownloadUI(JSON.parse(ev.data)));
+    es.addEventListener('model_download', (ev) => updateModelDownloadUI(JSON.parse(ev.data)));
+    es.addEventListener('models_updated', (ev) => {
+      const d = JSON.parse(ev.data);
+      if (d && Array.isArray(d.models)) {
+        populateModels(d.models);
+        $('liveStreamHint').textContent = `已自动识别新模型: ${d.repoId || ''} (${d.quantName || ''})`;
+      }
+    });
+    fetch('/api/hub/download/status').then((r) => r.json()).then((d) => {
+      if (d && d.state && d.state !== 'idle') updateModelDownloadUI(d);
+    }).catch(() => {});
     fetch('/api/engine/download/status').then((r) => r.json()).then((d) => {
       if (d && d.state && d.state !== 'idle') updateEngineDownloadUI(d);
     }).catch(() => {});

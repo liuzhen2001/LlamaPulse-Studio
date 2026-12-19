@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.IO;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Web.Script.Serialization;
@@ -197,6 +198,8 @@ namespace LlamaPulseNative
                 { "contextShift", false },
                 { "extraArgs", "" },
                 { "llamaPort", 8088 },
+                { "exposeLocalApi", false },
+                { "localApiKey", "" },
                 { "autoStartEngine", false },
                 { "idleSleepMinutes", 10 },
                 { "closeAction", "exit" },
@@ -236,6 +239,7 @@ namespace LlamaPulseNative
             "nCpuMoe", "moeCacheMiB", "kvOffload", "threads", "threadsBatch",
             "flashAttn", "cacheTypeK", "cacheTypeV", "enableMtp", "mtpDraftMax",
             "batchSize", "ubatchSize", "contextShift", "extraArgs", "llamaPort",
+            "exposeLocalApi", "localApiKey",
             "autoStartEngine", "idleSleepMinutes", "closeAction", "autoCollapseCodeLines",
             "sendShortcut", "historyRoundsLimit", "enableWebSearch", "lastProjectDir",
             "sampling"
@@ -258,6 +262,34 @@ namespace LlamaPulseNative
         {
             "off", "low", "medium", "high", "xhigh"
         };
+
+        public static string GenerateLocalApiKey()
+        {
+            byte[] buf = new byte[24];
+            using (var rng = new RNGCryptoServiceProvider()) rng.GetBytes(buf);
+            return "lp-sk-" + BitConverter.ToString(buf).Replace("-", "").ToLowerInvariant();
+        }
+
+        private static string SanitizeLocalApiKey(string raw)
+        {
+            string s = (raw ?? "").Trim();
+            if (s.Length >= 12 && s.Length <= 128 && Regex.IsMatch(s, @"^[\x21-\x7E]+$"))
+            {
+                return s;
+            }
+            return GenerateLocalApiKey();
+        }
+
+        public string RotateLocalApiKey()
+        {
+            lock (storeLock)
+            {
+                string next = GenerateLocalApiKey();
+                Config["localApiKey"] = next;
+                SaveJson(ConfigFile, Config);
+                return next;
+            }
+        }
 
         private static Dictionary<string, object> SanitizeConfigPatch(Dictionary<string, object> incoming)
         {
@@ -389,6 +421,13 @@ namespace LlamaPulseNative
                         {
                             string sc = kv.Value.ToString().Trim().ToLowerInvariant();
                             clean[kv.Key] = (sc == "shift_enter") ? "shift_enter" : "enter";
+                            break;
+                        }
+                    case "localApiKey":
+                        {
+                            string k = kv.Value.ToString().Trim();
+                            if (string.IsNullOrEmpty(k)) clean[kv.Key] = "";
+                            else clean[kv.Key] = SanitizeLocalApiKey(k);
                             break;
                         }
                     default:
@@ -709,6 +748,10 @@ namespace LlamaPulseNative
             lock (storeLock)
             {
                 Config = JsonHelper.DeepMergeDefaults(Config, sanitized);
+                if (JsonHelper.GetBool(Config, "exposeLocalApi", false) && string.IsNullOrWhiteSpace(JsonHelper.GetStr(Config, "localApiKey")))
+                {
+                    Config["localApiKey"] = GenerateLocalApiKey();
+                }
                 string curKey = NormalizeModelKey(JsonHelper.GetStr(Config, "modelPath"));
                 if (!string.IsNullOrEmpty(curKey))
                 {

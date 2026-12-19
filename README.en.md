@@ -24,11 +24,27 @@ Running local LLMs on Windows usually means terminal commands, environment setup
 
 ## ✨ Screenshots
 
+### Live inference & local-only hardware monitor (Tokyo Night dark theme)
+![LlamaPulse Studio live telemetry demo](docs/images/00-telemetry-live.gif)
+
+> 🔒 **100% Local-only Live Hardware Monitor**: All VRAM, temperature, power, speed, KV/MTP metrics, and chat histories stay strictly on your PC. Zero cloud telemetry or analytics leaves your machine.
+
 ### Zero-VRAM standby home (light theme)
 ![LlamaPulse Studio home](docs/images/01-home-light.png)
 
 ### Deep reasoning, live SVG preview and full telemetry (dark theme)
 ![Chat and real-time telemetry](docs/images/02-chat-dark.png)
+
+## 📊 Desktop Size Comparison (2026-12)
+
+| Tool | Installer Size | License / Stack | Live GPU & KV/MTP Monitor | Notes |
+|---|---:|---|---|---|
+| **LlamaPulse Studio** | **~0.7 MB** | MIT · Native C# + WebView2 | ✅ All-in-one + CSV/JSON export | Zero runtime dependencies |
+| LM Studio | ~660 MB | Closed · Electron | External tools needed | Rich ecosystem, heavy bundle |
+| GPT4All | ~750 MB | OSS · Qt | Basic | Slowed updates |
+| Ollama (Windows) | ~1.7 GB | OSS · Go | CLI basics only | Strongest CLI ecosystem |
+
+> **Transparency note**: `~0.7 MB` is the LlamaPulse Studio installer itself. On first use, its built-in downloader fetches the official `llama.cpp` runtime directly from GitHub Releases with SHA-256 verification (~25 MB CPU / ~39 MB Vulkan / ~300–500 MB NVIDIA CUDA).
 
 ## 🌟 Features
 
@@ -36,7 +52,11 @@ Running local LLMs on Windows usually means terminal commands, environment setup
 - **Built-in llama.cpp downloader**: Auto-detects your GPU (NVIDIA CUDA 13/12, Vulkan, CPU) and fetches the latest official `llama-server.exe` in one click.
 - **Zero-VRAM on-demand loading**: Uses no VRAM at startup; the model loads on your first message. One-click VRAM release and idle auto-sleep.
 - **Per-model parameter binding + smart GGUF recommendations**: Parses GGUF metadata (architecture, native context, MoE/hybrid KV, MTP, thinking template) and recommends settings based on your VRAM and CPU cores. Each model keeps its own hardware and sampling parameters.
-- **Pro-grade inference telemetry**: Live GPU VRAM/temperature/power/utilization, system RAM, KV slots, generation speed (tok/s), prefill speed, time-to-first-token (TTFT), **KV prefix-cache hit rate**, **MTP speculative-decoding acceptance rate**, raw logs, and a token statistics dashboard.
+- **Built-in Model Hub & VRAM-aware recommendations (v1.2)**: Search GGUF models across **ModelScope** (direct in China), **HF-Mirror**, and **Hugging Face**; auto-detects your VRAM + RAM to highlight the best quantization, merges multi-shard GGUFs, offers optional `mmproj` vision pairing, and supports **resumable `.part` downloads** with streaming SHA-256 verification.
+- **Benchmark-ready data export (v1.2)**: Export per-chat or full history metrics (`tok/s`, prefill, TTFT, KV hit rate, MTP acceptance, reasoning/answer tokens) as **CSV (Excel UTF-8 BOM)** or **JSON (hardware info + summary averages)**.
+- **Local OpenAI-compatible API key manager (v1.2)**: Disabled by default and always bound to `127.0.0.1`; opt-in persistent API key with copy/reveal/rotate controls plus ready-to-paste `curl` & Python SDK snippets for Chatbox, Cherry Studio, Cursor, etc.
+- **Security & reliability hardening (v1.1)**: SHA-256 + origin-validated engine downloads with atomic staging rollback, strict config allowlist & `extraArgs` guard, CSP, SSRF/Office/GGUF limits, atomic `File.Replace` with `.bak` recovery, and crash-state reporting.
+- **Pro-grade local-only hardware monitor**: Live GPU VRAM/temperature/power/utilization, system RAM, KV slots, generation speed (tok/s), prefill speed, time-to-first-token (TTFT), **KV prefix-cache hit rate**, **MTP speculative-decoding acceptance rate**, raw logs, and a token statistics dashboard.
 - **Deep parameter control**: 64K–1M+ context, independent K/V cache quantization (`-ctk / -ctv`), `--fit` auto-allocation or manual `-ngl`, MoE CPU offload, uncapped batch/threads/max output, extra CLI args passthrough, with a live preview of the full launch command.
 - **Real-time web search, with or without a proxy**: Splits multi-entity queries automatically; combines Google News + Bing News + Chinese real-time news with a proxy, or uses direct domestic news channels without one. Clickable source cards included.
 - **Multimodal & productivity**: Paste/upload images (auto-mounts `mmproj-*.gguf`), upload text/code/Word/Excel or whole project folders; code blocks with line numbers, streaming expand/collapse, and a live **SVG/HTML Canvas sandbox preview**.

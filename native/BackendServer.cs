@@ -24,6 +24,7 @@ namespace LlamaPulseNative
         private readonly AppStore store;
         private readonly LlamaEngine engine;
         private readonly EngineDownloader downloader;
+        private readonly ModelHubService modelHub;
         private readonly Action onShutdownRequested;
         private readonly Func<Form> getOwnerForm;
 
@@ -68,6 +69,7 @@ namespace LlamaPulseNative
 
             engine = new LlamaEngine(store, jobManager, BroadcastSse, GetSseClientCount);
             downloader = new EngineDownloader(appDir, store, engine, BroadcastSse);
+            modelHub = new ModelHubService(store, engine, BroadcastSse);
             pingTimer = new System.Threading.Timer(_ => BroadcastRaw(": ping\n\n"), null, 20000, 20000);
         }
 
@@ -555,6 +557,99 @@ namespace LlamaPulseNative
                     return;
                 }
 
+                if (method == "POST" && path == "/api/local-api/rotate-key")
+                {
+                    string nextKey = store.RotateLocalApiKey();
+                    var nextCfg = store.GetConfigSnapshot();
+                    bool needsRestart = JsonHelper.GetBool(nextCfg, "exposeLocalApi", false) && (engine.State == "running" || engine.State == "loading");
+                    if (needsRestart)
+                    {
+                        engine.StopEngineAsync("restart").ContinueWith(_ => engine.StartEngineAsync()).ContinueWith(t => { var __ = t.Exception; });
+                    }
+                    BroadcastSse("config", new Dictionary<string, object> { { "config", nextCfg }, { "needsRestart", needsRestart } });
+                    SendJson(resp, 200, new Dictionary<string, object>
+                    {
+                        { "ok", true },
+                        { "localApiKey", nextKey },
+                        { "config", nextCfg },
+                        { "needsRestart", needsRestart }
+                    });
+                    return;
+                }
+
+                if (method == "GET" && path == "/api/hub/search")
+                {
+                    string source = req.QueryString["source"] ?? "modelscope";
+                    string q = req.QueryString["q"] ?? "";
+                    var list = await modelHub.SearchReposAsync(source, q, serverCts.Token).ConfigureAwait(false);
+                    SendJson(resp, 200, new Dictionary<string, object> { { "ok", true }, { "source", source }, { "models", list } });
+                    return;
+                }
+
+                if (method == "GET" && path == "/api/hub/files")
+                {
+                    string source = req.QueryString["source"] ?? "modelscope";
+                    string repo = req.QueryString["repo"] ?? "";
+                    var cfg = store.GetConfigSnapshot();
+                    var hw = engine.GetHwStatsSnapshot();
+                    int vramMiB = (int)Math.Round(JsonHelper.GetDouble(hw, "vramTotalMiB", 0));
+                    double ramGB = JsonHelper.GetDouble(hw, "ramTotalGB", 0);
+                    string modelsRoot = JsonHelper.GetStr(cfg, "modelsRoot");
+                    var data = await modelHub.ListRepoFilesAsync(source, repo, vramMiB, ramGB, modelsRoot, serverCts.Token).ConfigureAwait(false);
+                    SendJson(resp, 200, new Dictionary<string, object> { { "ok", true }, { "data", data } });
+                    return;
+                }
+
+                if (method == "GET" && path == "/api/hub/download/status")
+                {
+                    SendJson(resp, 200, modelHub.GetStatusSnapshot());
+                    return;
+                }
+
+                if (method == "POST" && path == "/api/hub/download")
+                {
+                    var body = ReadJsonBody(req);
+                    string source = JsonHelper.GetStr(body, "source", "modelscope");
+                    string repoId = JsonHelper.GetStr(body, "repoId", "");
+                    string quantName = JsonHelper.GetStr(body, "quantName", "");
+                    var fileObjs = JsonHelper.GetList(body, "files");
+                    var specs = new List<HubDownloadFileSpec>();
+                    if (fileObjs != null)
+                    {
+                        foreach (var fo in fileObjs)
+                        {
+                            var fd = fo as Dictionary<string, object>;
+                            if (fd == null) continue;
+                            specs.Add(new HubDownloadFileSpec
+                            {
+                                Name = JsonHelper.GetStr(fd, "name"),
+                                PathInRepo = JsonHelper.GetStr(fd, "pathInRepo"),
+                                Url = JsonHelper.GetStr(fd, "url"),
+                                Size = JsonHelper.GetLong(fd, "size", 0),
+                                Sha256 = JsonHelper.GetStr(fd, "sha256", ""),
+                                IsMmproj = JsonHelper.GetBool(fd, "isMmproj", false)
+                            });
+                        }
+                    }
+                    var cfg = store.GetConfigSnapshot();
+                    string modelsRoot = JsonHelper.GetStr(cfg, "modelsRoot");
+                    if (!ModelHubService.IsValidRepoId(repoId) || specs.Count == 0)
+                    {
+                        SendJson(resp, 400, new Dictionary<string, object> { { "ok", false }, { "error", "参数无效：仓库 ID 或文件列表为空" } });
+                        return;
+                    }
+                    var _ = Task.Run(() => modelHub.StartDownloadAsync(source, repoId, quantName, specs, modelsRoot));
+                    SendJson(resp, 200, new Dictionary<string, object> { { "ok", true } });
+                    return;
+                }
+
+                if (method == "POST" && path == "/api/hub/download/cancel")
+                {
+                    modelHub.Cancel();
+                    SendJson(resp, 200, new Dictionary<string, object> { { "ok", true } });
+                    return;
+                }
+
                 if (method == "POST" && path == "/api/engine/start")
                 {
                     var _ = engine.StartEngineAsync().ContinueWith(t => { var __ = t.Exception; });
@@ -689,7 +784,9 @@ namespace LlamaPulseNative
                 JsonHelper.GetInt(cfg, "ubatchSize", 512).ToString(),
                 JsonHelper.GetBool(cfg, "contextShift", false).ToString(),
                 JsonHelper.GetStr(cfg, "extraArgs", ""),
-                JsonHelper.GetInt(cfg, "llamaPort").ToString()
+                JsonHelper.GetInt(cfg, "llamaPort").ToString(),
+                JsonHelper.GetBool(cfg, "exposeLocalApi", false).ToString(),
+                JsonHelper.GetStr(cfg, "localApiKey", "")
             });
         }
 
@@ -1350,6 +1447,7 @@ namespace LlamaPulseNative
             try { pingTimer.Dispose(); } catch { }
             try { listener.Stop(); listener.Close(); } catch { }
             try { downloader.Dispose(); } catch { }
+            try { modelHub.Dispose(); } catch { }
             try { engine.Dispose(); } catch { }
             try { chatHttp.Dispose(); } catch { }
         }
