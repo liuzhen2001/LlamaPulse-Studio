@@ -8,9 +8,11 @@
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0ea5e9?style=flat-square)](https://github.com)
 [![Engine](https://img.shields.io/badge/Backend-llama.cpp-6366f1?style=flat-square)](https://github.com/ggml-org/llama.cpp)
+[![Release](https://img.shields.io/github/v/release/liuzhen2001/LlamaPulse-Studio?style=flat-square)](https://github.com/liuzhen2001/LlamaPulse-Studio/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/liuzhen2001/LlamaPulse-Studio/total?style=flat-square)](https://github.com/liuzhen2001/LlamaPulse-Studio/releases)
 [![License](https://img.shields.io/badge/License-MIT-10b981?style=flat-square)](LICENSE)
 
-[📖 完整图文使用手册](docs/USER_GUIDE.md) · [🚀 快速安装](#三步快速上手) · [🛠️ 源码编译](#从源码编译)
+[English](README.en.md) · [📖 完整图文使用手册](docs/USER_GUIDE.md) · [🚀 快速安装](#三步快速上手) · [⬇ 下载安装包](https://github.com/liuzhen2001/LlamaPulse-Studio/releases/latest) · [🛠️ 源码编译](#从源码编译)
 
 </div>
 
