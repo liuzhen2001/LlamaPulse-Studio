@@ -399,18 +399,23 @@ namespace LlamaPulseNative
                             }
                         }
 
-                        // Verify official GitHub API SHA-256 digest before extracting anything
-                        if (!string.IsNullOrEmpty(asset.Digest) && asset.Digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
+                        // Verify official GitHub API SHA-256 digest before extracting anything (fail closed if missing)
+                        if (string.IsNullOrEmpty(asset.Digest) || !asset.Digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
                         {
-                            EmitStatus("verifying", string.Format("正在校验 ({0}/{1}) {2} 的 SHA-256 签名...", i + 1, downloadQueue.Count, asset.Name), 86, chosenBackend, tag, i + 1, downloadQueue.Count, asset.Name, 0, 0, 0, targetDir);
-                            string expectedHex = asset.Digest.Substring(7).Trim().ToLowerInvariant();
-                            string actualHex = ComputeFileSha256Hex(tmpZip);
-                            if (!string.Equals(expectedHex, actualHex, StringComparison.OrdinalIgnoreCase))
-                            {
-                                throw new Exception(string.Format("SHA-256 校验失败 ({0})，文件可能已损坏或被篡改", asset.Name));
-                            }
-                            engine.PushLog(string.Format("[LlamaPulse] SHA-256 校验通过: {0} ({1}...)", asset.Name, actualHex.Substring(0, 12)), "stdout");
+                            throw new Exception(string.Format("官方发行版缺少 SHA-256 校验摘要 ({0})，已拒绝自动解压安装", asset.Name));
                         }
+                        string expectedHex = asset.Digest.Substring(7).Trim().ToLowerInvariant();
+                        if (!Regex.IsMatch(expectedHex, "^[0-9a-f]{64}$"))
+                        {
+                            throw new Exception(string.Format("官方发行版 SHA-256 校验摘要格式无效 ({0})，已拒绝自动解压安装", asset.Name));
+                        }
+                        EmitStatus("verifying", string.Format("正在校验 ({0}/{1}) {2} 的 SHA-256 签名...", i + 1, downloadQueue.Count, asset.Name), 86, chosenBackend, tag, i + 1, downloadQueue.Count, asset.Name, 0, 0, 0, targetDir);
+                        string actualHex = ComputeFileSha256Hex(tmpZip);
+                        if (!string.Equals(expectedHex, actualHex, StringComparison.OrdinalIgnoreCase))
+                        {
+                            throw new Exception(string.Format("SHA-256 校验失败 ({0})，文件可能已损坏或被篡改", asset.Name));
+                        }
+                        engine.PushLog(string.Format("[LlamaPulse] SHA-256 校验通过: {0} ({1}...)", asset.Name, actualHex.Substring(0, 12)), "stdout");
 
                         grandDownloadedBefore += Math.Max(asset.Size, contentLen);
                     }

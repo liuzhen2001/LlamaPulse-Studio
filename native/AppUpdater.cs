@@ -30,7 +30,9 @@ namespace LlamaPulseNative
         private readonly object updateLock = new object();
         private CancellationTokenSource activeCts = null;
         private bool isUpdating = false;
+        private const int CheckCacheTtlMinutes = 10;
         private Dictionary<string, object> cachedCheck = null;
+        private DateTime cachedCheckUtc = DateTime.MinValue;
         private string cachedAssetUrl = "";
         private long cachedAssetSize = 0;
         private string cachedExpectedSha256 = "";
@@ -71,7 +73,12 @@ namespace LlamaPulseNative
                 }
             }
             catch { }
-            return "1.3.0";
+            return "1.6.0";
+        }
+
+        public bool IsUpdating
+        {
+            get { lock (updateLock) return isUpdating; }
         }
 
         public static int CompareSemVer(string a, string b)
@@ -147,13 +154,17 @@ namespace LlamaPulseNative
             using (var ms = new MemoryStream())
             {
                 byte[] buf = new byte[16384];
-                int remaining = maxBytes;
-                while (remaining > 0)
+                long total = 0;
+                while (true)
                 {
-                    int n = await stream.ReadAsync(buf, 0, Math.Min(buf.Length, remaining), ct).ConfigureAwait(false);
+                    int n = await stream.ReadAsync(buf, 0, buf.Length, ct).ConfigureAwait(false);
                     if (n <= 0) break;
+                    total += n;
+                    if (total > maxBytes)
+                    {
+                        throw new InvalidDataException("更新响应体超出安全大小上限");
+                    }
                     ms.Write(buf, 0, n);
-                    remaining -= n;
                 }
                 return System.Text.Encoding.UTF8.GetString(ms.ToArray());
             }
@@ -289,7 +300,9 @@ namespace LlamaPulseNative
                 }
 
                 Uri parsedAssetUri;
+                bool hasValidSha = !string.IsNullOrEmpty(expectedSha) && Regex.IsMatch(expectedSha, "^[0-9a-f]{64}$", RegexOptions.IgnoreCase);
                 bool canAuto = !string.IsNullOrEmpty(assetUrl) &&
+                               hasValidSha &&
                                Uri.TryCreate(assetUrl, UriKind.Absolute, out parsedAssetUri) &&
                                IsAllowedGitHubUri(parsedAssetUri);
                 bool hasUpdate = CompareSemVer(latestVer, currentVer) > 0;
@@ -314,6 +327,7 @@ namespace LlamaPulseNative
                 lock (updateLock)
                 {
                     cachedCheck = JsonHelper.CloneDict(result);
+                    cachedCheckUtc = DateTime.UtcNow;
                     cachedAssetUrl = assetUrl;
                     cachedAssetSize = assetSize;
                     cachedExpectedSha256 = expectedSha;
@@ -344,6 +358,7 @@ namespace LlamaPulseNative
                 cts = activeCts;
             }
 
+            string tempDir = "";
             string tmpFile = "";
             string finalFile = "";
             string tagLabel = "";
@@ -354,6 +369,7 @@ namespace LlamaPulseNative
                 long expectedSize;
                 string expectedSha;
                 bool hasUpdate;
+                bool cacheExpired;
                 lock (updateLock)
                 {
                     assetUrl = cachedAssetUrl;
@@ -361,9 +377,10 @@ namespace LlamaPulseNative
                     expectedSha = cachedExpectedSha256;
                     tagLabel = cachedTag;
                     hasUpdate = cachedCheck != null && JsonHelper.GetBool(cachedCheck, "hasUpdate", false);
+                    cacheExpired = cachedCheckUtc == DateTime.MinValue || (DateTime.UtcNow - cachedCheckUtc).TotalMinutes >= CheckCacheTtlMinutes;
                 }
 
-                if (string.IsNullOrEmpty(assetUrl) || !hasUpdate)
+                if (string.IsNullOrEmpty(assetUrl) || !hasUpdate || cacheExpired)
                 {
                     EmitStatus("checking", "正在检查最新版本信息...", 2, "", 0, 0, 0);
                     var info = await CheckForUpdateAsync(cts.Token).ConfigureAwait(false);
@@ -382,6 +399,12 @@ namespace LlamaPulseNative
                     }
                 }
 
+                // H4: Refuse auto-update without a valid 64-char SHA-256 checksum
+                if (string.IsNullOrEmpty(expectedSha) || !Regex.IsMatch(expectedSha, "^[0-9a-f]{64}$", RegexOptions.IgnoreCase))
+                {
+                    throw new Exception("该版本未提供有效的 SHA-256 校验文件，为保障安全已拒绝自动安装，请前往 GitHub Releases 手动下载更新");
+                }
+
                 Uri dlUri;
                 if (string.IsNullOrEmpty(assetUrl) || !Uri.TryCreate(assetUrl, UriKind.Absolute, out dlUri) || !IsAllowedGitHubUri(dlUri))
                 {
@@ -389,8 +412,17 @@ namespace LlamaPulseNative
                 }
 
                 string safeTag = Regex.Replace(string.IsNullOrEmpty(tagLabel) ? "latest" : tagLabel, @"[^A-Za-z0-9._-]", "_");
-                string tempDir = Path.Combine(Path.GetTempPath(), "LlamaPulse-Update");
+                // H4: Use an unpredictable per-run temp subdirectory and reject reparse points
+                tempDir = Path.Combine(Path.GetTempPath(), "LlamaPulse-Update-" + Guid.NewGuid().ToString("N").Substring(0, 12));
+                if (Directory.Exists(tempDir) || File.Exists(tempDir))
+                {
+                    throw new Exception("更新临时目录冲突，请重试");
+                }
                 Directory.CreateDirectory(tempDir);
+                if ((File.GetAttributes(tempDir) & FileAttributes.ReparsePoint) != 0)
+                {
+                    throw new Exception("更新临时目录存在不安全的链接点，已中止");
+                }
                 tmpFile = Path.Combine(tempDir, "LlamaPulse-Setup-" + safeTag + ".exe.tmp");
                 finalFile = Path.Combine(tempDir, "LlamaPulse-Setup-" + safeTag + ".exe");
                 if (File.Exists(tmpFile)) { try { File.Delete(tmpFile); } catch { } }
@@ -453,15 +485,12 @@ namespace LlamaPulseNative
                 }
 
                 EmitStatus("verifying", "正在校验安装包 SHA-256 完整性...", 95, safeTag, expectedSize, expectedSize, 0);
-                if (!string.IsNullOrEmpty(expectedSha))
+                if (!string.Equals(expectedSha, actualHex, StringComparison.OrdinalIgnoreCase))
                 {
-                    if (!string.Equals(expectedSha, actualHex, StringComparison.OrdinalIgnoreCase))
-                    {
-                        try { File.Delete(tmpFile); } catch { }
-                        throw new Exception("安装包 SHA-256 校验失败，已中止更新并删除临时文件");
-                    }
-                    engine.PushLog("[LlamaPulse] 更新包 SHA-256 校验通过: " + actualHex.Substring(0, 12) + "...", "stdout");
+                    try { File.Delete(tmpFile); } catch { }
+                    throw new Exception("安装包 SHA-256 校验失败，已中止更新并删除临时文件");
                 }
+                engine.PushLog("[LlamaPulse] 更新包 SHA-256 校验通过: " + actualHex.Substring(0, 12) + "...", "stdout");
 
                 File.Move(tmpFile, finalFile);
 
@@ -493,11 +522,13 @@ namespace LlamaPulseNative
             catch (OperationCanceledException)
             {
                 try { if (!string.IsNullOrEmpty(tmpFile) && File.Exists(tmpFile)) File.Delete(tmpFile); } catch { }
+                try { if (!string.IsNullOrEmpty(tempDir) && Directory.Exists(tempDir)) Directory.Delete(tempDir, true); } catch { }
                 EmitStatus("cancelled", "已取消更新下载", 0, tagLabel, 0, 0, 0);
             }
             catch (Exception ex)
             {
                 try { if (!string.IsNullOrEmpty(tmpFile) && File.Exists(tmpFile)) File.Delete(tmpFile); } catch { }
+                try { if (!string.IsNullOrEmpty(tempDir) && Directory.Exists(tempDir)) Directory.Delete(tempDir, true); } catch { }
                 engine.PushLog("[LlamaPulse] 检查/下载更新失败: " + ex.Message, "error");
                 EmitStatus("error", "更新失败: " + ex.Message, 0, tagLabel, 0, 0, 0);
             }

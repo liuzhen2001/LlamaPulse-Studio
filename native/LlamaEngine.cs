@@ -134,13 +134,28 @@ namespace LlamaPulseNative
         public string LoadedModelPath { get { lock (stateLock) return loadedModelPath; } }
         public bool IsGenerating { get { lock (stateLock) return isGenerating; } }
 
-        public void SetGenerating(bool generating, CancellationTokenSource cts = null)
+        public bool TryBeginGenerating(CancellationTokenSource cts)
         {
             lock (stateLock)
             {
-                isGenerating = generating;
-                activeChatCts = generating ? cts : null;
+                if (isGenerating) return false;
+                isGenerating = true;
+                activeChatCts = cts;
                 lastActiveMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                return true;
+            }
+        }
+
+        public void EndGenerating(CancellationTokenSource cts)
+        {
+            lock (stateLock)
+            {
+                if (cts == null || ReferenceEquals(activeChatCts, cts))
+                {
+                    isGenerating = false;
+                    activeChatCts = null;
+                    lastActiveMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                }
             }
         }
 
@@ -155,6 +170,7 @@ namespace LlamaPulseNative
             lock (stateLock) cts = activeChatCts;
             if (cts != null)
             {
+                PushLog("[LlamaPulse] 已触发停止当前生成", "stdout");
                 try { cts.Cancel(); } catch { }
             }
         }
@@ -380,8 +396,10 @@ namespace LlamaPulseNative
 
         private static readonly HashSet<string> BlockedExtraArgFlags = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            "--host", "--port", "--api-key", "-m", "--model", "--mmproj",
-            "--rpc", "--path", "--ssl-key-file", "--ssl-cert-file"
+            "--host", "--port", "--api-key", "--api-key-file", "-m", "--model", "--mmproj",
+            "--rpc", "--path", "--ssl-key-file", "--ssl-cert-file",
+            "--log-file", "-lf", "--slot-save-path", "--grammar-file", "--chat-template-file",
+            "-hf", "--hf-repo", "--hf-file", "--hf-token"
         };
 
         public static List<string> FindBlockedExtraArgs(string raw)
@@ -502,7 +520,7 @@ namespace LlamaPulseNative
             return sessionApiKey;
         }
 
-        private List<string> BuildLlamaArgs(Dictionary<string, object> cfg, bool enableMtp, bool flashAttn, string cacheTypeV, string apiKeyOverride)
+        private List<string> BuildLlamaArgs(Dictionary<string, object> cfg, bool enableMtp, bool flashAttn, string cacheTypeV, string apiKeyOverride, bool enableVision)
         {
             var samp = JsonHelper.GetDict(cfg, "sampling");
             int batchSize = Math.Max(64, JsonHelper.GetInt(cfg, "batchSize", 2048));
@@ -583,7 +601,7 @@ namespace LlamaPulseNative
             }
 
             string mmprojPath = JsonHelper.GetStr(cfg, "mmprojPath");
-            if (JsonHelper.GetBool(cfg, "enableVision", true) && !string.IsNullOrEmpty(mmprojPath) && File.Exists(mmprojPath))
+            if (enableVision && !string.IsNullOrEmpty(mmprojPath) && File.Exists(mmprojPath))
             {
                 args.Add("--mmproj");
                 args.Add(mmprojPath);
@@ -668,7 +686,7 @@ namespace LlamaPulseNative
 
                 if (llamaProc != null)
                 {
-                    await StopEngineAsync("restart").ConfigureAwait(false);
+                    await StopEngineAsync("restart", false).ConfigureAwait(false);
                 }
 
                 lock (stateLock)
@@ -681,19 +699,29 @@ namespace LlamaPulseNative
                 bool baseMtp = JsonHelper.GetBool(cfg, "enableMtp", true);
                 bool baseFa = JsonHelper.GetBool(cfg, "flashAttn", true);
                 string baseCacheV = JsonHelper.GetStr(cfg, "cacheTypeV", "q8_0");
+                string mmprojPath = JsonHelper.GetStr(cfg, "mmprojPath");
+                bool curVision = JsonHelper.GetBool(cfg, "enableVision", true) && !string.IsNullOrEmpty(mmprojPath) && File.Exists(mmprojPath);
 
-                var attempt = await TrySpawnAndWaitAsync(cfg, baseMtp, baseFa, baseCacheV, "").ConfigureAwait(false);
+                var attempt = await TrySpawnAndWaitAsync(cfg, baseMtp, baseFa, baseCacheV, "", curVision).ConfigureAwait(false);
                 if (!attempt.Ok && attempt.EarlyExit && State == "loading")
                 {
-                    if (baseMtp)
+                    string errLow = (attempt.Error ?? "").ToLowerInvariant();
+                    bool isMmprojFailure = curVision && (errLow.Contains("multimodal") || errLow.Contains("mmproj") || errLow.Contains("clip") || errLow.Contains("projector"));
+                    if (isMmprojFailure)
+                    {
+                        PushLog("[LlamaPulse] 视觉投影文件 (mmproj) 加载失败（常见原因：当前 llama.cpp 引擎版本较旧暂不支持该新视觉架构，或显存不足），正在自动降级为纯文本模式启动；如需识图请在「设置 → 模型与引擎」中一键更新 llama.cpp 引擎", "stderr");
+                        curVision = false;
+                        attempt = await TrySpawnAndWaitAsync(cfg, baseMtp, baseFa, baseCacheV, "降级: 纯文本模式 (跳过 mmproj)", false).ConfigureAwait(false);
+                    }
+                    if (!attempt.Ok && attempt.EarlyExit && State == "loading" && baseMtp)
                     {
                         PushLog("[LlamaPulse] 完整参数启动失败，正在降级关闭 MTP 投机解码重试...", "stderr");
-                        attempt = await TrySpawnAndWaitAsync(cfg, false, baseFa, baseCacheV, "降级: 关闭 MTP").ConfigureAwait(false);
+                        attempt = await TrySpawnAndWaitAsync(cfg, false, baseFa, baseCacheV, "降级: 关闭 MTP", curVision).ConfigureAwait(false);
                     }
                     if (!attempt.Ok && attempt.EarlyExit && State == "loading" && !string.Equals(baseCacheV, "f16", StringComparison.OrdinalIgnoreCase))
                     {
                         PushLog("[LlamaPulse] 正在降级 KV-V 精度至 f16 重试...", "stderr");
-                        attempt = await TrySpawnAndWaitAsync(cfg, false, baseFa, "f16", "降级: KV-V f16").ConfigureAwait(false);
+                        attempt = await TrySpawnAndWaitAsync(cfg, false, baseFa, "f16", "降级: KV-V f16", curVision).ConfigureAwait(false);
                     }
                 }
 
@@ -708,7 +736,7 @@ namespace LlamaPulseNative
             }
         }
 
-        private async Task<AttemptResult> TrySpawnAndWaitAsync(Dictionary<string, object> cfg, bool enableMtp, bool flashAttn, string cacheTypeV, string label)
+        private async Task<AttemptResult> TrySpawnAndWaitAsync(Dictionary<string, object> cfg, bool enableMtp, bool flashAttn, string cacheTypeV, string label, bool enableVision)
         {
             string llamaDir = JsonHelper.GetStr(cfg, "llamaDir");
             string exePath = Path.Combine(llamaDir, "llama-server.exe");
@@ -718,7 +746,7 @@ namespace LlamaPulseNative
 
             string desiredKey = ResolveDesiredApiKey(cfg);
             lock (stateLock) activeApiKey = desiredKey;
-            var args = BuildLlamaArgs(cfg, enableMtp, flashAttn, cacheTypeV, desiredKey);
+            var args = BuildLlamaArgs(cfg, enableMtp, flashAttn, cacheTypeV, desiredKey, enableVision);
             var masked = new List<string>(args.Count);
             for (int i = 0; i < args.Count; i++)
             {
@@ -844,7 +872,7 @@ namespace LlamaPulseNative
                 await Task.Delay(500).ConfigureAwait(false);
             }
 
-            await StopEngineAsync("timeout").ConfigureAwait(false);
+            await StopEngineAsync("timeout", false).ConfigureAwait(false);
             string timeoutTail = GetRecentErrorTail(3);
             string timeoutErr = string.IsNullOrEmpty(timeoutTail)
                 ? "引擎启动超时 (超过 90 秒)"
@@ -852,9 +880,12 @@ namespace LlamaPulseNative
             return new AttemptResult { Ok = false, TimedOut = true, Error = timeoutErr };
         }
 
-        public async Task StopEngineAsync(string reason = "manual")
+        public async Task StopEngineAsync(string reason = "manual", bool abortActiveChat = true)
         {
-            AbortActiveChat();
+            if (abortActiveChat)
+            {
+                AbortActiveChat();
+            }
             Process proc;
             lock (stateLock)
             {
@@ -889,12 +920,24 @@ namespace LlamaPulseNative
                                 UseShellExecute = false
                             });
                             if (kp != null) kp.WaitForExit(2000);
-                            if (!proc.HasExited) { try { proc.Kill(); } catch { } }
+                            if (!proc.HasExited)
+                            {
+                                try { proc.Kill(); } catch { }
+                                try { proc.WaitForExit(3000); } catch { }
+                            }
                         }
                     }
                     catch
                     {
-                        try { if (!proc.HasExited) proc.Kill(); } catch { }
+                        try
+                        {
+                            if (!proc.HasExited)
+                            {
+                                proc.Kill();
+                                proc.WaitForExit(3000);
+                            }
+                        }
+                        catch { }
                     }
                     try { proc.Dispose(); } catch { }
                 }).ConfigureAwait(false);

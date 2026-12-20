@@ -164,8 +164,27 @@ namespace LlamaPulseNative
             ConfigFile = Path.Combine(DataDir, "config.json");
             ChatsFile = Path.Combine(DataDir, "chats.json");
 
-            Config = LoadConfig(appDir);
-            SaveJson(ConfigFile, Config);
+            bool recoveredFromBackup;
+            Config = LoadConfig(appDir, out recoveredFromBackup);
+            if (recoveredFromBackup)
+            {
+                // Preserve intact .bak file instead of overwriting it with the corrupt primary config
+                try
+                {
+                    if (File.Exists(ConfigFile))
+                    {
+                        string corruptCopy = ConfigFile + ".corrupt";
+                        if (File.Exists(corruptCopy)) File.Delete(corruptCopy);
+                        File.Move(ConfigFile, corruptCopy);
+                    }
+                    SaveJsonWithoutOverwritingBak(ConfigFile, Config);
+                }
+                catch { }
+            }
+            else
+            {
+                SaveJson(ConfigFile, Config);
+            }
             Chats = LoadChats();
         }
 
@@ -580,8 +599,9 @@ namespace LlamaPulseNative
             return JsonHelper.DeserializeDict(raw);
         }
 
-        private Dictionary<string, object> LoadConfig(string appDir)
+        private Dictionary<string, object> LoadConfig(string appDir, out bool recoveredFromBackup)
         {
+            recoveredFromBackup = false;
             var defaults = CreateDefaultConfig();
             try
             {
@@ -593,7 +613,11 @@ namespace LlamaPulseNative
             try
             {
                 var bakParsed = TryReadConfigFile(ConfigFile + ".bak");
-                if (bakParsed != null) return JsonHelper.DeepMergeDefaults(defaults, bakParsed);
+                if (bakParsed != null)
+                {
+                    recoveredFromBackup = true;
+                    return JsonHelper.DeepMergeDefaults(defaults, bakParsed);
+                }
             }
             catch { }
 
@@ -641,6 +665,18 @@ namespace LlamaPulseNative
             catch { }
 
             return new List<object>();
+        }
+
+        private static void SaveJsonWithoutOverwritingBak(string filePath, object data)
+        {
+            string json = JsonHelper.Serialize(data);
+            string tmp = filePath + ".tmp";
+            var utf8NoBom = new UTF8Encoding(false);
+            string dir = Path.GetDirectoryName(filePath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            File.WriteAllText(tmp, json, utf8NoBom);
+            if (File.Exists(filePath)) File.Delete(filePath);
+            File.Move(tmp, filePath);
         }
 
         public static void SaveJson(string filePath, object data)
@@ -752,41 +788,55 @@ namespace LlamaPulseNative
             double modelGiB = meta.TotalModelBytes > 0 ? (meta.TotalModelBytes / (1024.0 * 1024.0 * 1024.0)) : 0.0;
             bool hasMmproj = !string.IsNullOrEmpty(mmprojPath) && File.Exists(mmprojPath);
             double mmprojGiB = hasMmproj ? (new FileInfo(mmprojPath).Length / (1024.0 * 1024.0 * 1024.0)) : 0.0;
-            double headroomGiB = vramGiB - modelGiB - mmprojGiB - 0.85;
+            // Reserve ~1.35 GiB for Windows desktop + WebView2 overhead
+            double usableVramGiB = Math.Max(0.0, vramGiB - 1.35);
+            double headroomTextGiB = usableVramGiB - modelGiB;
+            double headroomGiB = usableVramGiB - modelGiB - mmprojGiB;
 
             bool isMoE = meta.ExpertCount > 0 || nameLow.Contains("-a3b") || nameLow.Contains("-a4b") || nameLow.Contains("moe");
+            bool isDeltaNetMoE = isMoE && (archLow.Contains("qwen4") || nameLow.Contains("qwen4") || archLow.Contains("qwen35") || archLow.Contains("jamba") || archLow.Contains("mamba"));
             int nativeCtx = meta.ContextLength > 0 ? meta.ContextLength : 131072;
 
-            // Smart VRAM & architecture aware context recommendation
+            // Smart VRAM & architecture aware context recommendation (strictly separates Dense vs MoE)
             int recCtx;
-            if (meta.IsHybridKv)
+            if (isDeltaNetMoE)
             {
-                if (archLow.Contains("gemma4") || nameLow.Contains("gemma-4") || nameLow.Contains("gemma4"))
-                {
-                    // Gemma 4 uses 5:1 SWA (only ~5 global KV layers); keep 100% GPU fit with generous context
-                    if (headroomGiB >= 2.2) recCtx = Math.Min(nativeCtx, 131072);
-                    else if (headroomGiB >= 1.2) recCtx = Math.Min(nativeCtx, 65536);
-                    else recCtx = Math.Min(nativeCtx, 32768);
-                }
-                else
-                {
-                    // Qwen4 / DeltaNet hybrid attention: ultra-small KV growth, scales great on 16GB+ hybrid MoE
-                    if (vramGiB >= 15.0 && isMoE && nativeCtx >= 393216) recCtx = 393216;
-                    else if (vramGiB >= 15.0) recCtx = Math.Min(nativeCtx, 262144);
-                    else if (vramGiB >= 10.0) recCtx = Math.Min(nativeCtx, 131072);
-                    else recCtx = Math.Min(nativeCtx, 65536);
-                }
+                // Qwen4 / DeltaNet hybrid MoE: ultra-small KV growth, scales great on 16GB+ VRAM
+                if (vramGiB >= 15.0 && nativeCtx >= 393216) recCtx = 393216;
+                else if (vramGiB >= 15.0) recCtx = Math.Min(nativeCtx, 262144);
+                else if (vramGiB >= 10.0) recCtx = Math.Min(nativeCtx, 131072);
+                else recCtx = Math.Min(nativeCtx, 65536);
+            }
+            else if (isMoE && meta.IsHybridKv)
+            {
+                // SWA MoE (e.g. Gemma 4 5:1 SWA): keep 100% GPU fit with generous context
+                if (headroomTextGiB >= 5.0) recCtx = Math.Min(nativeCtx, 262144);
+                else if (headroomTextGiB >= 2.2) recCtx = Math.Min(nativeCtx, 131072);
+                else if (headroomTextGiB >= 1.2) recCtx = Math.Min(nativeCtx, 65536);
+                else recCtx = Math.Min(nativeCtx, 32768);
+            }
+            else if (!isMoE && meta.IsHybridKv)
+            {
+                // SWA Dense (e.g. Muse-Glimmer / Gemma 3 / Mistral SWA): must stay 100% in VRAM to avoid 10x decode slowdown
+                if (headroomTextGiB >= 6.0) recCtx = Math.Min(nativeCtx, 131072);
+                else if (headroomTextGiB >= 3.5) recCtx = Math.Min(nativeCtx, 65536);
+                else if (headroomTextGiB >= 2.6) recCtx = Math.Min(nativeCtx, 32768);
+                else if (headroomTextGiB >= 1.2) recCtx = Math.Min(nativeCtx, 16384);
+                else recCtx = Math.Min(nativeCtx, 8192);
             }
             else
             {
-                if (headroomGiB >= 8.0) recCtx = Math.Min(nativeCtx, 131072);
-                else if (headroomGiB >= 4.0) recCtx = Math.Min(nativeCtx, 65536);
-                else if (headroomGiB >= 2.0) recCtx = Math.Min(nativeCtx, 32768);
-                else recCtx = Math.Min(nativeCtx, 16384);
+                // Standard full-attention Dense or non-hybrid MoE
+                if (headroomTextGiB >= 8.0) recCtx = Math.Min(nativeCtx, 131072);
+                else if (headroomTextGiB >= 4.5) recCtx = Math.Min(nativeCtx, 65536);
+                else if (headroomTextGiB >= 2.2) recCtx = Math.Min(nativeCtx, 32768);
+                else if (headroomTextGiB >= 1.0) recCtx = Math.Min(nativeCtx, 16384);
+                else recCtx = Math.Min(nativeCtx, 8192);
             }
             recCtx = Math.Max(4096, recCtx);
 
-            int recFitTarget = vramGiB >= 14.0 ? 768 : 512;
+            string recCacheV = (!isMoE && headroomTextGiB < 2.6) ? "q4_0" : "q8_0";
+            int recFitTarget = (!isMoE && headroomTextGiB < 2.6) ? 256 : ((!isMoE && headroomTextGiB < 3.5) ? 512 : (vramGiB >= 14.0 ? 768 : 512));
             int recMaxTok = Math.Min(32768, Math.Max(4096, (recCtx / 4 / 1024) * 1024));
 
             // Family-accurate official sampling defaults
@@ -846,7 +896,7 @@ namespace LlamaPulseNative
                 { "threadsBatch", physCores },
                 { "flashAttn", true },
                 { "cacheTypeK", "q8_0" },
-                { "cacheTypeV", "q8_0" },
+                { "cacheTypeV", recCacheV },
                 { "enableMtp", meta.HasMtp },
                 { "mtpDraftMax", 1 },
                 { "batchSize", 2048 },

@@ -157,7 +157,7 @@
               </div>
               <p class="esc-desc" id="heroMissingDirDesc">当前目录尚未安装 llama.cpp 推理引擎。可直接一键下载官方 Windows 版本，或在设置中选择已有目录。</p>
               <div class="esc-actions">
-                <button type="button" id="btnQuickDownloadEngine" class="btn-solid">⬇ 一键下载 llama-server.exe</button>
+                <button type="button" id="btnQuickDownloadEngine" class="btn-solid"><svg class="btn-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg><span class="btn-lbl">一键下载 llama-server.exe</span></button>
                 <button type="button" id="btnOpenEngineDirSettings" class="btn-subtle">📁 在设置中选择目录...</button>
                 <button type="button" id="btnCancelHeroDownload" class="btn-subtle hidden">取消下载</button>
               </div>
@@ -239,11 +239,11 @@
                   <div class="ag-model-popover hidden" id="modelPopover">
                     <div class="ag-popover-header">
                       <span>选择模型</span>
-                      <button type="button" id="btnRescanModels" class="ag-popover-action" title="重新扫描模型目录">↻ 刷新列表</button>
+                      <button type="button" id="btnRescanModels" class="ag-popover-action" title="重新扫描模型目录"><svg class="btn-ico" width="11.5" height="11.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg><span>刷新列表</span></button>
                     </div>
                     <div class="ag-model-list" id="modelPopoverList"></div>
                     <div class="ag-popover-footer hub-popover-footer">
-                      <button type="button" id="btnPopoverOpenHub" class="ag-popover-settings">⬇ 下载新模型</button>
+                      <button type="button" id="btnPopoverOpenHub" class="ag-popover-settings"><svg class="btn-ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg><span>下载新模型</span></button>
                       <button type="button" id="btnPopoverSettings" class="ag-popover-settings">📁 管理目录...</button>
                     </div>
                   </div>
@@ -328,9 +328,9 @@
             </div>
             <div class="ts-head-actions">
               <span class="ts-date-filter-chip hidden" id="tsDateFilterChip"></span>
-              <button type="button" class="btn-subtle" id="btnExportAllTeleCsv" title="导出全部历史推理遥测记录为 CSV（兼容 Excel 中文）">⬇ 导出 CSV</button>
-              <button type="button" class="btn-subtle" id="btnExportAllTeleJson" title="导出全部历史推理遥测记录与汇总指标为 JSON">⬇ 导出 JSON</button>
-              <button type="button" class="btn-subtle" id="btnBackToChat">← 返回对话</button>
+              <button type="button" class="btn-subtle" id="btnExportAllTeleCsv" title="导出全部历史推理遥测记录为 CSV（兼容 Excel 中文）"><svg class="btn-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg><span>导出 CSV</span></button>
+              <button type="button" class="btn-subtle" id="btnExportAllTeleJson" title="导出全部历史推理遥测记录与汇总指标为 JSON"><svg class="btn-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg><span>导出 JSON</span></button>
+              <button type="button" class="btn-subtle" id="btnBackToChat"><svg class="btn-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg><span>返回对话</span></button>
             </div>
           </div>
 
@@ -450,28 +450,14 @@
               <p class="ts-subtitle" id="mhHwHint">自动检测本机显存与内存，为你智能推荐最合适的 GGUF 量化版本 · 支持断点续传与 SHA-256 校验</p>
             </div>
             <div class="ts-head-actions">
-              <button type="button" class="btn-subtle" id="btnHubBackToChat">← 返回对话</button>
+              <button type="button" class="btn-subtle" id="btnHubBackToChat"><svg class="btn-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg><span>返回对话</span></button>
             </div>
           </div>
 
-          <div class="mh-search-card">
-            <div class="mh-search-row">
-              <select id="selHubSource" class="s-select mh-source-select" title="选择模型下载源">
-                <option value="modelscope" selected>ModelScope 魔搭 (国内直连高速)</option>
-                <option value="hf-mirror">HF-Mirror (国内镜像直连)</option>
-                <option value="huggingface">Hugging Face (国际 / 代理)</option>
-              </select>
-              <input type="text" id="inpHubQuery" class="s-input mh-query-input" placeholder="搜索 GGUF 模型或仓库，如 Qwen4、Gemma-4、DeepSeek..." value="Qwen4" />
-              <button type="button" id="btnHubSearch" class="btn-solid mh-search-btn">搜索模型</button>
-            </div>
-            <div class="mh-quick-row" id="mhQuickChips">
-              <span class="mh-quick-label">精选：</span>
-              <button type="button" class="mh-chip" data-q="Qwen4-35B-A3B">Qwen4-35B-A3B</button>
-              <button type="button" class="mh-chip" data-q="gemma-4-26B-A4B">Gemma-4-26B-A4B</button>
-              <button type="button" class="mh-chip" data-q="Qwen3">Qwen3</button>
-              <button type="button" class="mh-chip" data-q="DeepSeek">DeepSeek</button>
-              <button type="button" class="mh-chip" data-q="Llama-3.3">Llama-3.3</button>
-              <button type="button" class="mh-chip" data-q="GLM-4">GLM-4</button>
+          <div class="mh-tabs-bar">
+            <div class="ts-tab-strip" id="mhMainTabs">
+              <button type="button" class="ts-tab active" data-mhtab="discover">在线发现与下载</button>
+              <button type="button" class="ts-tab" data-mhtab="local">已下载管理 <span class="mini-tag" id="mhLocalCountBadge">0</span></button>
             </div>
           </div>
 
@@ -480,37 +466,94 @@
               <strong id="mhDlTitle">正在下载模型...</strong>
               <div class="mh-dl-actions">
                 <span class="mini-tag" id="mhDlPctTag">0%</span>
-                <button type="button" id="btnHubCancelDl" class="btn-subtle hidden">暂停 (保留断点)</button>
+                <button type="button" id="btnHubResumeDl" class="btn-solid mh-dl-action-btn hidden">继续</button>
+                <button type="button" id="btnHubDiscardDl" class="btn-subtle mh-btn-danger mh-dl-action-btn hidden">删除</button>
+                <button type="button" id="btnHubCancelDl" class="btn-subtle mh-dl-action-btn hidden">暂停</button>
               </div>
             </div>
             <div class="dl-progress-track"><div class="dl-progress-fill" id="mhDlFill" style="width:0%"></div></div>
             <div class="dl-progress-text" id="mhDlMsg">准备中...</div>
+            <div class="mh-queue-wrap hidden" id="mhQueueWrap">
+              <div class="mh-queue-head">
+                <span id="mhQueueTitle">等待队列 (0)</span>
+                <button type="button" id="btnHubClearQueue" class="ag-popover-action">清空队列</button>
+              </div>
+              <div class="mh-queue-list" id="mhQueueList"></div>
+            </div>
           </div>
 
-          <div class="mh-grid">
-            <div class="mh-col mh-repo-col">
-              <div class="mh-col-head">
-                <span>搜索结果</span>
-                <span class="mini-tag" id="mhRepoCount">0</span>
+          <div id="mhDiscoverPane">
+            <div class="mh-search-card">
+              <div class="mh-search-row">
+                <select id="selHubSource" class="s-select mh-source-select" title="选择模型下载源">
+                  <option value="modelscope" selected>ModelScope 魔搭 (国内直连高速)</option>
+                  <option value="hf-mirror">HF-Mirror (国内镜像直连)</option>
+                  <option value="huggingface">Hugging Face (国际 / 代理)</option>
+                </select>
+                <input type="text" id="inpHubQuery" class="s-input mh-query-input" placeholder="搜索 GGUF 模型或仓库，如 Qwen4、Gemma-4、DeepSeek..." />
+                <button type="button" id="btnHubSearch" class="btn-solid mh-search-btn">搜索模型</button>
               </div>
-              <div class="mh-repo-list" id="mhRepoList">
-                <div class="mh-empty">点击「搜索模型」或上方精选标签浏览最新 GGUF 模型</div>
+              <div class="mh-quick-row" id="mhQuickChips">
+                <span class="mh-quick-label">精选：</span>
+                <button type="button" class="mh-chip" data-q="Qwen4-35B-A3B">Qwen4-35B-A3B</button>
+                <button type="button" class="mh-chip" data-q="gemma-4-26B-A4B">Gemma-4-26B-A4B</button>
+                <button type="button" class="mh-chip" data-q="Qwen3">Qwen3</button>
+                <button type="button" class="mh-chip" data-q="DeepSeek">DeepSeek</button>
+                <button type="button" class="mh-chip" data-q="Llama-3.3">Llama-3.3</button>
+                <button type="button" class="mh-chip" data-q="GLM-4">GLM-4</button>
               </div>
             </div>
-            <div class="mh-col mh-detail-col">
-              <div class="mh-col-head">
-                <span id="mhSelectedRepoTitle">量化版本与显存适配推荐</span>
-                <span class="mini-tag" id="mhSelectedRepoHint">请选择左侧模型</span>
+
+            <div class="mh-grid">
+              <div class="mh-col mh-repo-col">
+                <div class="mh-col-head">
+                  <span>搜索结果</span>
+                  <span class="mini-tag" id="mhRepoCount">0</span>
+                </div>
+                <div class="mh-repo-list" id="mhRepoList">
+                  <div class="mh-empty">点击「搜索模型」或上方精选标签浏览最新 GGUF 模型</div>
+                </div>
               </div>
-              <div class="mh-mmproj-bar hidden" id="mhMmprojBar">
-                <label class="s-toggle-inline">
-                  <input type="checkbox" id="chkHubIncludeMmproj" checked />
-                  <span>同时下载视觉投影文件 (<code id="mhMmprojName">mmproj</code> · 支持识图)</span>
-                </label>
+              <div class="mh-col mh-detail-col">
+                <div class="mh-col-head">
+                  <span id="mhSelectedRepoTitle">量化版本与显存适配推荐</span>
+                  <span class="mini-tag" id="mhSelectedRepoHint">请选择左侧模型</span>
+                </div>
+                <div class="mh-mmproj-bar hidden" id="mhMmprojBar">
+                  <label class="s-toggle-inline">
+                    <input type="checkbox" id="chkHubIncludeMmproj" checked />
+                    <span>同时下载视觉投影文件 (<code id="mhMmprojName">mmproj</code> · 支持识图)</span>
+                  </label>
+                </div>
+                <div class="mh-quant-list" id="mhQuantList">
+                  <div class="mh-empty">从左侧选择一个模型仓库，自动解析各量化体积并标出最适合本机显卡/内存的版本</div>
+                </div>
               </div>
-              <div class="mh-quant-list" id="mhQuantList">
-                <div class="mh-empty">从左侧选择一个模型仓库，自动解析各量化体积并标出最适合本机显卡/内存的版本</div>
+            </div>
+          </div>
+
+          <div id="mhLocalPane" class="hidden">
+            <div class="mh-local-card">
+              <div class="mh-local-head">
+                <div>
+                  <strong>已下载本地模型</strong>
+                  <div class="mh-local-sub" id="mhLocalSummary">正在扫描本地模型目录...</div>
+                </div>
+                <button type="button" class="btn-subtle" id="btnRefreshLocalModels"><svg class="btn-ico" width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg><span>刷新列表</span></button>
               </div>
+              <div class="mh-local-list" id="mhLocalModelList">
+                <div class="mh-empty">暂无已下载的本地 GGUF 模型</div>
+              </div>
+            </div>
+
+            <div class="mh-local-card hidden" id="mhPartialCard">
+              <div class="mh-local-head">
+                <div>
+                  <strong>未完成断点文件 (.part)</strong>
+                  <div class="mh-local-sub">可释放不再继续下载的临时分片文件</div>
+                </div>
+              </div>
+              <div class="mh-local-list" id="mhPartialList"></div>
             </div>
           </div>
         </div>
@@ -739,7 +782,7 @@
                 <option value="vulkan">Vulkan 通用 GPU 加速 (~39MB)</option>
                 <option value="cpu">纯 CPU 兼容版 (~25MB)</option>
               </select>
-              <button type="button" id="btnDownloadEngine" class="btn-solid">⬇ 一键下载 / 更新</button>
+              <button type="button" id="btnDownloadEngine" class="btn-solid"><svg class="btn-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg><span class="btn-lbl">一键下载 / 更新</span></button>
               <button type="button" id="btnCancelDownloadEngine" class="btn-subtle hidden">取消</button>
             </div>
             <div class="dl-progress-wrap hidden" id="dlProgressWrap">
@@ -1079,7 +1122,7 @@
           <div class="s-card">
             <div class="s-card-title">界面语言</div>
             <div class="s-group">
-              <label class="s-label">显示语言 (即时生效)</label>
+              <label class="s-label">显示语言</label>
               <select id="selUiLang" class="s-select">
                 <option value="zh" selected>简体中文 (Chinese)</option>
                 <option value="en">English</option>
@@ -1090,7 +1133,7 @@
           <div class="s-card">
             <div class="s-label-row">
               <span class="s-card-title" style="margin:0;">界面布局与展示项定制</span>
-              <span class="mini-tag">即时生效</span>
+              <span class="mini-tag">实时预览</span>
             </div>
             <div class="layout-preset-row">
               <button type="button" class="s-preset-btn layout-preset-btn" data-layout-preset="standard">标准三栏</button>
@@ -1276,7 +1319,7 @@
                 </div>
                 <p class="about-tagline">轻量原生 Windows 本地大模型工作台 · 基于 C# + WebView2 + llama.cpp</p>
               </div>
-              <button type="button" id="btnCheckAppUpdate" class="btn-subtle about-update-btn">↻ 检查更新</button>
+              <button type="button" id="btnCheckAppUpdate" class="btn-subtle about-update-btn"><svg class="btn-ico" width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg><span>检查更新</span></button>
             </div>
           </div>
 
@@ -1294,7 +1337,7 @@
             <div class="app-update-actions">
               <button type="button" id="btnApplyAppUpdate" class="btn-solid hidden">⚡ 立即一键更新</button>
               <button type="button" id="btnCancelAppUpdate" class="btn-subtle hidden">取消</button>
-              <a class="btn-subtle about-link-btn" id="lnkAppUpdateRelease" href="https://github.com/liuzhen2001/LlamaPulse-Studio/releases" target="_blank" rel="noopener noreferrer">↗ GitHub Releases</a>
+              <a class="btn-subtle about-link-btn" id="lnkAppUpdateRelease" href="https://github.com/liuzhen2001/LlamaPulse-Studio/releases" target="_blank" rel="noopener noreferrer"><svg class="btn-ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg><span>GitHub Releases</span></a>
             </div>
           </div>
 
@@ -1315,9 +1358,9 @@
               安装后只需两步即可开始对话：在「模型与引擎」中一键下载 <code>llama-server.exe</code>，并将任意 GGUF 模型放入模型目录，发消息时即按需自动加载、闲置自动释放显存。
             </p>
             <div class="about-links">
-              <a class="btn-subtle about-link-btn" href="https://github.com/ggml-org/llama.cpp/releases" target="_blank" rel="noopener noreferrer">↗ llama.cpp 官方引擎</a>
-              <a class="btn-subtle about-link-btn" href="https://modelscope.cn/organization/unsloth" target="_blank" rel="noopener noreferrer">↗ ModelScope (Unsloth GGUF)</a>
-              <a class="btn-subtle about-link-btn" href="https://huggingface.co/unsloth" target="_blank" rel="noopener noreferrer">↗ Hugging Face (Unsloth)</a>
+              <a class="btn-subtle about-link-btn" href="https://github.com/ggml-org/llama.cpp/releases" target="_blank" rel="noopener noreferrer"><svg class="btn-ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg><span>llama.cpp 官方引擎</span></a>
+              <a class="btn-subtle about-link-btn" href="https://modelscope.cn/organization/unsloth" target="_blank" rel="noopener noreferrer"><svg class="btn-ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg><span>ModelScope (Unsloth GGUF)</span></a>
+              <a class="btn-subtle about-link-btn" href="https://huggingface.co/unsloth" target="_blank" rel="noopener noreferrer"><svg class="btn-ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg><span>Hugging Face (Unsloth)</span></a>
             </div>
           </div>
         </div>

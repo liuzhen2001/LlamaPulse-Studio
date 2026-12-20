@@ -21,11 +21,22 @@
 
   const IFRAME_SANDBOX_CSP = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none';">`;
   function injectSandboxCsp(rawHtml) {
-    const str = String(rawHtml || '');
-    if (/<head[^>]*>/i.test(str)) {
-      return str.replace(/<head[^>]*>/i, (m) => `${m}${IFRAME_SANDBOX_CSP}`);
+    const cleaned = String(rawHtml || '').replace(/<meta[^>]*http-equiv\s*=\s*["']?content-security-policy["']?[^>]*>/gi, '');
+    const headMatch = /<head[^>]*>/i.exec(cleaned);
+    if (headMatch) {
+      const beforeHead = cleaned.slice(0, headMatch.index);
+      const safePrologue = beforeHead
+        .replace(/<!--[\s\S]*?-->/g, '')
+        .replace(/<!doctype[^>]*>/gi, '')
+        .replace(/<html[^>]*>/gi, '')
+        .trim();
+      if (!safePrologue) {
+        return cleaned.slice(0, headMatch.index + headMatch[0].length) + IFRAME_SANDBOX_CSP + cleaned.slice(headMatch.index + headMatch[0].length);
+      }
+      // Content/scripts appeared before <head> — wrap whole output in a safe skeleton so CSP always executes first
+      return `<!DOCTYPE html><html><head><meta charset="utf-8">${IFRAME_SANDBOX_CSP}</head><body>${cleaned}</body></html>`;
     }
-    return `${IFRAME_SANDBOX_CSP}${str}`;
+    return `<!DOCTYPE html><html><head><meta charset="utf-8">${IFRAME_SANDBOX_CSP}</head><body>${cleaned}</body></html>`;
   }
   const speedHistory = [];
   const gpuHistory = [];
@@ -558,9 +569,10 @@
       }
       if (showMissing && $('btnQuickDownloadEngine') && !$('btnQuickDownloadEngine').disabled) {
         const rec = getRecommendedEngineBackend();
-        $('btnQuickDownloadEngine').textContent = rec === 'cuda13'
-          ? L('⬇ 一键下载 llama-server.exe (CUDA 13)', '⬇ Download llama-server.exe (CUDA 13)')
-          : L('⬇ 一键下载 llama-server.exe (Vulkan)', '⬇ Download llama-server.exe (Vulkan)');
+        const qLbl = $('btnQuickDownloadEngine').querySelector('.btn-lbl') || $('btnQuickDownloadEngine');
+        qLbl.textContent = rec === 'cuda13'
+          ? L('一键下载 llama-server.exe (CUDA 13)', 'Download llama-server.exe (CUDA 13)')
+          : L('一键下载 llama-server.exe (Vulkan)', 'Download llama-server.exe (Vulkan)');
       }
     }
 
@@ -658,7 +670,7 @@
     $('gpuShortLabel').textContent = 'GPU';
     $('gpuChartTitle').textContent = L('GPU 显存与功耗实时监控', 'GPU VRAM & Power Monitor');
     $('gpuPowerLegend').innerHTML = pwrLimit > 0
-      ? `<i class="dot dot-amber"></i>${L(`功耗 (% of ${pwrLimit}W)`, `Power (% of ${pwrLimit}W)`)}`
+      ? `<i class="dot dot-amber"></i>${L(`功耗 (% of ${escapeHtml(String(Number(pwrLimit) || 0))}W)`, `Power (% of ${escapeHtml(String(Number(pwrLimit) || 0))}W)`)}`
       : `<i class="dot dot-amber"></i>${L('功耗 (%)', 'Power (%)')}`;
     if ($('vramChip')) $('vramChip').title = L(`${gpuFull}\n专用显存实时占用`, `${gpuFull}\nDedicated VRAM usage`);
     if ($('gpuCoreChip')) $('gpuCoreChip').title = L(`${gpuFull}\n核心温度 / 实时功耗 / 利用率`, `${gpuFull}\nTemp / Power / Utilization`);
@@ -786,7 +798,7 @@
     arc.style.strokeDashoffset = String(circ * (1 - q.pct / 100));
     arc.classList.toggle('warn', q.pct < 30 && q.pct >= 10);
     arc.classList.toggle('danger', q.pct < 10);
-    $('composerQuotaText').innerHTML = `<span class="quota-prefix">${L('剩余 ', 'Left ')}</span>${q.pct}%`;
+    $('composerQuotaText').innerHTML = `<span class="quota-prefix">${L('剩余 ', 'Left ')}</span>${Number(q.pct) || 0}%`;
     const quotaTip = L(
       `剩余额度：${q.remain.toLocaleString()} tokens (${fmtK(q.remain)})\n当前已用：${q.used.toLocaleString()} / ${q.limit.toLocaleString()} tokens`,
       `Remaining: ${q.remain.toLocaleString()} tokens (${fmtK(q.remain)})\nUsed: ${q.used.toLocaleString()} / ${q.limit.toLocaleString()} tokens`
@@ -852,26 +864,39 @@
 
   function buildTelemetryFooterHtml(t, canContinue = false) {
     if (!t) return '';
-    const ttft = t.ttftMs >= 1000 ? `${(t.ttftMs / 1000).toFixed(2)}s` : `${t.ttftMs}ms`;
-    const limit = t.ctxLimit || Number(appConfig?.ctxSize || 65536);
-    const used = t.ctxUsedTokens ?? ((t.promptTokensTotal || 0) + (t.completionTokens || 0));
-    const remain = t.ctxRemainingTokens ?? Math.max(0, limit - used);
-    const remainPct = t.ctxRemainingPct ?? Math.round((remain / Math.max(1, limit)) * 1000) / 10;
+    const num = (v) => {
+      const n = Number(v);
+      return Number.isFinite(n) ? n : 0;
+    };
+    const ttftMs = num(t.ttftMs);
+    const ttft = ttftMs >= 1000 ? `${(ttftMs / 1000).toFixed(2)}s` : `${ttftMs}ms`;
+    const limit = num(t.ctxLimit) || num(appConfig?.ctxSize || 65536);
+    const promptTotal = num(t.promptTokensTotal);
+    const compTokens = num(t.completionTokens);
+    const used = t.ctxUsedTokens !== undefined && t.ctxUsedTokens !== null ? num(t.ctxUsedTokens) : (promptTotal + compTokens);
+    const remain = t.ctxRemainingTokens !== undefined && t.ctxRemainingTokens !== null ? num(t.ctxRemainingTokens) : Math.max(0, limit - used);
+    const remainPct = t.ctxRemainingPct !== undefined && t.ctxRemainingPct !== null ? num(t.ctxRemainingPct) : Math.round((remain / Math.max(1, limit)) * 1000) / 10;
+    const maxTokLim = num(t.maxTokensLimit) || compTokens;
+    const genSpd = num(t.predictedPerSec);
+    const prefSpd = num(t.promptPerSec);
+    const cacheRate = num(t.cacheHitRate);
+    const cacheHits = num(t.cacheHitTokens);
+    const totalSec = (num(t.totalMs) / 1000).toFixed(2);
     const mtp = t.mtpAcceptance !== null && t.mtpAcceptance !== undefined
-      ? `<span class="t-pill t-pill-mtp" title="${L(`MTP 投机解码接受率 (${t.mtpAccepted}/${t.mtpGenerated})`, `MTP acceptance rate (${t.mtpAccepted}/${t.mtpGenerated})`)}">MTP ${t.mtpAcceptance}% · ${t.mtpMeanLen}x</span>`
+      ? `<span class="t-pill t-pill-mtp" title="${L(`MTP 投机解码接受率 (${num(t.mtpAccepted)}/${num(t.mtpGenerated)})`, `MTP acceptance rate (${num(t.mtpAccepted)}/${num(t.mtpGenerated)})`)}">MTP ${num(t.mtpAcceptance)}% · ${num(t.mtpMeanLen)}x</span>`
       : '';
     const truncWarn = t.finishReason === 'length'
-      ? `<span class="t-pill t-pill-warn" title="${L(`思考+正文合计已达到单次最大输出上限 (${t.maxTokensLimit || t.completionTokens} tok) 被截断；可直接点击「继续生成」，或在设置中调大单次最大输出`, `Output reached the max token limit (${t.maxTokensLimit || t.completionTokens} tok). Click Continue or raise Max Output in Settings.`)}">${L(`⚠️ 已达单次输出上限 (${t.maxTokensLimit || t.completionTokens} tok)`, `⚠️ Output limit reached (${t.maxTokensLimit || t.completionTokens} tok)`)}</span>${canContinue ? `<button type="button" class="btn-continue-gen" title="${L('紧接上一句无缝继续生成', 'Seamlessly continue from the end of this reply')}">${L('▶ 继续生成', '▶ Continue')}</button>` : ''}`
+      ? `<span class="t-pill t-pill-warn" title="${L(`思考+正文合计已达到单次最大输出上限 (${maxTokLim} tok) 被截断；可直接点击「继续生成」，或在设置中调大单次最大输出`, `Output reached the max token limit (${maxTokLim} tok). Click Continue or raise Max Output in Settings.`)}">${L(`⚠️ 已达单次输出上限 (${maxTokLim} tok)`, `⚠️ Output limit reached (${maxTokLim} tok)`)}</span>${canContinue ? `<button type="button" class="btn-continue-gen" title="${L('紧接上一句无缝继续生成', 'Seamlessly continue from the end of this reply')}">${L('▶ 继续生成', '▶ Continue')}</button>` : ''}`
       : '';
     return `
       ${truncWarn}
-      <span class="t-pill t-pill-speed" title="${L('生成速度', 'Decode speed')}">⚡ ${t.predictedPerSec} tok/s</span>
-      <span class="t-pill" title="${L('预填充速度', 'Prefill speed')}">${L('预填充', 'Prefill')} ${t.promptPerSec} tok/s</span>
-      <span class="t-pill t-pill-cache" title="${L('KV 前缀缓存命中', 'KV prefix cache hit')}">${L('缓存命中', 'Cache')} ${t.cacheHitRate}% (${t.cacheHitTokens}/${t.promptTokensTotal})</span>
+      <span class="t-pill t-pill-speed" title="${L('生成速度', 'Decode speed')}">⚡ ${genSpd} tok/s</span>
+      <span class="t-pill" title="${L('预填充速度', 'Prefill speed')}">${L('预填充', 'Prefill')} ${prefSpd} tok/s</span>
+      <span class="t-pill t-pill-cache" title="${L('KV 前缀缓存命中', 'KV prefix cache hit')}">${L('缓存命中', 'Cache')} ${cacheRate}% (${cacheHits}/${promptTotal})</span>
       ${mtp}
-      <span class="t-pill" title="${L('输入 / 输出 Token', 'Prompt / Output tokens')}">${L('输入', 'In')} ${t.promptTokensTotal} · ${L('输出', 'Out')} ${t.completionTokens} tok</span>
-      <span class="t-pill t-pill-quota" title="${L('本轮结束后上下文剩余额度', 'Remaining context quota after this turn')}">${L('剩余额度', 'Left')} ${remainPct}% (${fmtK(remain)})</span>
-      <span class="t-pill" title="${L('首字延迟 / 总耗时', 'TTFT / Total time')}">${L('首字', 'TTFT')} ${ttft} · ${L('总', 'Total')} ${(t.totalMs / 1000).toFixed(2)}s</span>
+      <span class="t-pill" title="${L('输入 / 输出 Token', 'Prompt / Output tokens')}">${L('输入', 'In')} ${promptTotal} · ${L('输出', 'Out')} ${compTokens} tok</span>
+      <span class="t-pill t-pill-quota" title="${L('本轮结束后上下文剩余额度', 'Remaining context quota after this turn')}">${L('剩余额度', 'Left')} ${remainPct}% (${escapeHtml(fmtK(remain))})</span>
+      <span class="t-pill" title="${L('首字延迟 / 总耗时', 'TTFT / Total time')}">${L('首字', 'TTFT')} ${ttft} · ${L('总', 'Total')} ${totalSec}s</span>
     `;
   }
 
@@ -981,6 +1006,7 @@
 
   function populateModels(models) {
     availableModels = models || [];
+    if ($('mhLocalCountBadge')) $('mhLocalCountBadge').textContent = String(availableModels.length);
     const listEl = $('modelPopoverList');
     listEl.innerHTML = '';
 
@@ -1007,7 +1033,7 @@
           <span class="ag-opt-title">${escapeHtml(parsed.shortName)}</span>
           <div class="ag-opt-meta">
             ${parsed.quant ? `<span class="ag-opt-tag">${escapeHtml(parsed.quant)}</span>` : ''}
-            <span>${m.sizeGB} GB</span>
+            <span>${escapeHtml(String(Number(m.sizeGB) || 0))} GB</span>
             ${m.mmprojPath ? `<span class="ag-opt-tag">${L('视觉', 'Vision')}</span>` : ''}
           </div>
         </div>
@@ -2975,7 +3001,7 @@
           <div class="theme-gallery-grid">${makeCards(classicThemes)}</div>
         </div>`;
       grid.querySelectorAll('[data-theme-pick]').forEach((btn) => {
-        btn.addEventListener('click', () => applyTheme(btn.dataset.themePick, true));
+        btn.addEventListener('click', () => applyTheme(btn.dataset.themePick, false));
       });
     }
   }
@@ -3228,8 +3254,10 @@
   function applyUiLayout(layout, persist = false) {
     const l = normalizeUiLayout(layout);
     currentUiLayout = l;
-    try { localStorage.setItem('lp-ui-layout', JSON.stringify(l)); } catch {}
-    if (appConfig) appConfig.uiLayout = l;
+    if (persist) {
+      try { localStorage.setItem('lp-ui-layout', JSON.stringify(l)); } catch {}
+      if (appConfig) appConfig.uiLayout = l;
+    }
 
     const wb = document.querySelector('.workbench');
     if (wb) {
@@ -3343,7 +3371,7 @@
         const id = chk.dataset.teleId;
         const next = normalizeUiLayout(currentUiLayout);
         next.telemetryVisible[id] = chk.checked;
-        applyUiLayout(next, true);
+        applyUiLayout(next, false);
       });
     });
 
@@ -3357,7 +3385,7 @@
         const tmp = next.telemetryOrder[idx];
         next.telemetryOrder[idx] = next.telemetryOrder[target];
         next.telemetryOrder[target] = tmp;
-        applyUiLayout(next, true);
+        applyUiLayout(next, false);
         renderTeleOrderList();
       });
     });
@@ -3400,7 +3428,7 @@
       $(elId)?.addEventListener('change', () => {
         const next = normalizeUiLayout(currentUiLayout);
         next[key] = $(elId).value;
-        applyUiLayout(next, true);
+        applyUiLayout(next, false);
       });
     });
 
@@ -3421,7 +3449,7 @@
       $(elId)?.addEventListener('change', () => {
         const next = normalizeUiLayout(currentUiLayout);
         next[key] = Boolean($(elId).checked);
-        applyUiLayout(next, true);
+        applyUiLayout(next, false);
       });
     });
 
@@ -3431,7 +3459,7 @@
         const target = (p === 'reset' || p === 'standard')
           ? UI_LAYOUT_PRESETS.standard
           : (UI_LAYOUT_PRESETS[p] || UI_LAYOUT_PRESETS.standard);
-        applyUiLayout(target, true);
+        applyUiLayout(target, false);
         fillUiLayoutForm();
       });
     });
@@ -3579,7 +3607,8 @@
       $('dlProgressFill').style.width = `${pct}%`;
       $('dlStatusText').textContent = d.message || '';
       $('btnDownloadEngine').disabled = active;
-      $('btnDownloadEngine').textContent = active ? L('下载安装中…', 'Installing…') : L('⬇ 一键下载 / 更新', '⬇ Download / Update');
+      const dlLbl = $('btnDownloadEngine').querySelector('.btn-lbl') || $('btnDownloadEngine');
+      dlLbl.textContent = active ? L('下载安装中…', 'Installing…') : L('一键下载 / 更新', 'Download / Update');
       $('btnCancelDownloadEngine').classList.toggle('hidden', !active);
     }
 
@@ -3728,14 +3757,40 @@
       : L('引擎未运行：保存后将在下次发送消息加载模型时生效', 'Engine idle: changes apply on the next model load');
   }
 
+  let settingsSnapshot = null;
+
   function openSettings(pane = 'models') {
+    settingsSnapshot = {
+      lang: window.LP_I18N ? window.LP_I18N.getLang() : (appConfig?.uiLang || 'zh'),
+      theme: document.documentElement.dataset.theme || localStorage.getItem('lp-theme') || 'dark',
+      layout: normalizeUiLayout(currentUiLayout)
+    };
     fillSettingsForm();
     syncAppUpdateCardOnOpen();
     switchSettingsPane(pane);
     $('settingsModal').classList.remove('hidden');
   }
-  function closeSettings() {
-    $('settingsModal').classList.add('hidden');
+  function closeSettings(revert = true) {
+    const modal = $('settingsModal');
+    if (!modal || modal.classList.contains('hidden')) return;
+    if (revert && settingsSnapshot) {
+      const snap = settingsSnapshot;
+      settingsSnapshot = null;
+      const curTheme = document.documentElement.dataset.theme || localStorage.getItem('lp-theme') || 'dark';
+      if (snap.theme && curTheme !== snap.theme) {
+        applyTheme(snap.theme, false);
+      }
+      if (snap.layout && JSON.stringify(normalizeUiLayout(currentUiLayout)) !== JSON.stringify(snap.layout)) {
+        applyUiLayout(snap.layout, false);
+      }
+      const curLang = window.LP_I18N ? window.LP_I18N.getLang() : 'zh';
+      if (snap.lang && curLang !== snap.lang) {
+        applyUiLanguage(snap.lang, false);
+      }
+    } else {
+      settingsSnapshot = null;
+    }
+    modal.classList.add('hidden');
     if (!appUpdateActive && !(latestUpdateInfo && latestUpdateInfo.hasUpdate)) {
       const card = $('appUpdateCard');
       if (card) card.classList.add('hidden');
@@ -3744,10 +3799,10 @@
 
   $('btnOpenSettingsTop').addEventListener('click', () => openSettings('models'));
   $('btnOpenSettingsSide').addEventListener('click', () => openSettings('models'));
-  $('btnCloseSettings').addEventListener('click', closeSettings);
-  $('btnCancelSettings').addEventListener('click', closeSettings);
-  $('settingsModal').addEventListener('mousedown', (e) => { if (e.target.id === 'settingsModal') closeSettings(); });
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeSettings(); });
+  $('btnCloseSettings').addEventListener('click', () => closeSettings(true));
+  $('btnCancelSettings').addEventListener('click', () => closeSettings(true));
+  $('settingsModal').addEventListener('mousedown', (e) => { if (e.target.id === 'settingsModal') closeSettings(true); });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeSettings(true); });
   document.querySelectorAll('.s-nav-btn').forEach((b) => b.addEventListener('click', () => switchSettingsPane(b.dataset.spane)));
 
   async function previewScan(root) {
@@ -3948,7 +4003,8 @@
   }
 
   function csvCell(v) {
-    const s = v === null || v === undefined ? '' : String(v);
+    let s = v === null || v === undefined ? '' : String(v);
+    if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
     if (/[",\r\n]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
     return s;
   }
@@ -4075,7 +4131,7 @@ print(resp.choices[0].message.content)`;
     setTimeout(() => (b.textContent = old), 1200);
   });
   $('btnRotateLocalApiKey')?.addEventListener('click', async () => {
-    if (!confirm('确定重置 API Key？使用旧密钥的外部工具需要同步更新。')) return;
+    if (!await lpConfirm(L('确定重置 API Key？使用旧密钥的外部工具需要同步更新。', 'Rotate API key? External apps using the old key will need to update.'), { title: L('重置 API Key', 'Rotate API Key'), confirmText: L('重置', 'Rotate'), danger: true })) return;
     const r = await postJson('/api/local-api/rotate-key', {});
     if (r && r.ok && r.config) {
       appConfig = r.config;
@@ -4107,13 +4163,14 @@ print(resp.choices[0].message.content)`;
 
   function applyUiLanguage(lang, persist = false) {
     const next = (String(lang || '').toLowerCase() === 'en') ? 'en' : 'zh';
-    if (window.LP_I18N) window.LP_I18N.setLang(next);
-    if (appConfig) appConfig.uiLang = next;
+    if (window.LP_I18N) window.LP_I18N.setLang(next, persist);
+    if (persist && appConfig) appConfig.uiLang = next;
     if ($('selUiLang')) $('selUiLang').value = next;
 
+    const curTheme = document.documentElement.dataset.theme || localStorage.getItem('lp-theme') || 'dark';
     renderThemePickers();
     syncThemeGalleryToggleBtn();
-    applyTheme(localStorage.getItem('lp-theme') || 'dark', false);
+    applyTheme(curTheme, false);
     if (appConfig) applyComposerFromConfig();
     updateEngineUI(engineStatus);
     if (latestHardware) updateHardwareUI(latestHardware);
@@ -4131,16 +4188,17 @@ print(resp.choices[0].message.content)`;
       const activeBtn = document.querySelector('.s-nav-btn.active');
       const paneName = activeBtn ? activeBtn.dataset.spane : 'models';
       $('settingsPaneTitle').textContent = getPaneTitle(paneName);
-      fillSettingsForm();
+      renderTeleOrderList();
       syncAppUpdateCardOnOpen();
     }
+    syncAllCustomSelects();
     if (persist) {
       postJson('/api/config', { uiLang: next }).catch(() => {});
     }
   }
 
   $('selUiLang')?.addEventListener('change', () => {
-    applyUiLanguage($('selUiLang').value, true);
+    applyUiLanguage($('selUiLang').value, false);
   });
 
   function refreshHubHwHint() {
@@ -4184,7 +4242,11 @@ print(resp.choices[0].message.content)`;
     });
   }
 
+  let hubSearchSeq = 0;
+  let hubFilesSeq = 0;
+
   async function runHubSearch() {
+    const seq = ++hubSearchSeq;
     const source = $('selHubSource')?.value || 'modelscope';
     const q = ($('inpHubQuery')?.value || '').trim() || 'GGUF';
     const list = $('mhRepoList');
@@ -4193,21 +4255,24 @@ print(resp.choices[0].message.content)`;
     if (list) list.innerHTML = `<div class="mh-empty">${L('正在检索模型仓库...', 'Searching repositories...')}</div>`;
     try {
       const r = await fetch(`/api/hub/search?source=${encodeURIComponent(source)}&q=${encodeURIComponent(q)}`).then((x) => x.json());
+      if (seq !== hubSearchSeq) return;
       if (!r || !r.ok) throw new Error((r && r.error) || L('搜索失败', 'Search failed'));
       hubRepos = Array.isArray(r.models) ? r.models : [];
       hubSelectedRepo = null;
       renderHubRepos();
       if (hubRepos.length > 0) selectHubRepo(hubRepos[0]);
     } catch (err) {
+      if (seq !== hubSearchSeq) return;
       hubRepos = [];
       $('mhRepoCount').textContent = '0';
       if (list) list.innerHTML = `<div class="mh-empty">${L('搜索失败：', 'Search failed: ')}${escapeHtml(err.message)}<br/>${L('若选择 Hugging Face 超时，建议切换至 ModelScope 魔搭或 HF-Mirror。', 'If Hugging Face times out, try switching mirror.')}</div>`;
     } finally {
-      if (btn) { btn.disabled = false; btn.textContent = L('搜索模型', 'Search'); }
+      if (seq === hubSearchSeq && btn) { btn.disabled = false; btn.textContent = L('搜索模型', 'Search'); }
     }
   }
 
   async function selectHubRepo(repo) {
+    const seq = ++hubFilesSeq;
     hubSelectedRepo = repo;
     renderHubRepos();
     const titleEl = $('mhSelectedRepoTitle');
@@ -4221,6 +4286,7 @@ print(resp.choices[0].message.content)`;
 
     try {
       const r = await fetch(`/api/hub/files?source=${encodeURIComponent(repo.source)}&repo=${encodeURIComponent(repo.repoId)}`).then((x) => x.json());
+      if (seq !== hubFilesSeq) return;
       if (!r || !r.ok || !r.data) throw new Error((r && r.error) || L('获取文件列表失败', 'Failed to list files'));
       hubCurrentFilesData = r.data;
       const quants = r.data.quants || [];
@@ -4228,13 +4294,54 @@ print(resp.choices[0].message.content)`;
       if (hintEl) hintEl.textContent = L(`共 ${quants.length} 个量化版本`, `${quants.length} quantizations`);
       if (mmFiles.length > 0 && mmBar) {
         mmBar.classList.remove('hidden');
-        if ($('mhMmprojName')) $('mhMmprojName').textContent = `${mmFiles[0].name} (${mmFiles[0].sizeGB} GB)`;
+        if ($('mhMmprojName')) $('mhMmprojName').textContent = `${mmFiles[0].name} (${Number(mmFiles[0].sizeGB) || 0} GB)`;
       }
       renderHubQuants();
     } catch (err) {
+      if (seq !== hubFilesSeq) return;
       if (hintEl) hintEl.textContent = L('加载失败', 'Load failed');
       if (qList) qList.innerHTML = `<div class="mh-empty">${L('读取仓库文件失败：', 'Failed to load repo files: ')}${escapeHtml(err.message)}</div>`;
     }
+  }
+
+  let activeHubDownload = { state: 'idle', repoId: '', quantName: '', pct: 0, queue: [] };
+
+  function getQueueSignature(q) {
+    if (!Array.isArray(q) || !q.length) return '';
+    return q.map((item) => `${item.id || ''}:${item.repoId || ''}:${item.quantName || ''}`).join('|');
+  }
+
+  function renderHubQueue(queue) {
+    const wrap = $('mhQueueWrap');
+    const titleEl = $('mhQueueTitle');
+    const listEl = $('mhQueueList');
+    if (!wrap || !listEl) return;
+    const arr = Array.isArray(queue) ? queue : [];
+    if (!arr.length) {
+      wrap.classList.add('hidden');
+      listEl.innerHTML = '';
+      if (titleEl) titleEl.textContent = L('等待队列 (0)', 'Queue (0)');
+      return;
+    }
+    wrap.classList.remove('hidden');
+    if (titleEl) titleEl.textContent = L(`等待队列 (${arr.length})`, `Queue (${arr.length})`);
+    listEl.innerHTML = arr.map((item, idx) => `
+      <div class="mh-queue-item">
+        <span class="mh-queue-idx">#${idx + 1}</span>
+        <span class="mh-queue-name" title="${escapeHtml(item.repoId)} (${escapeHtml(item.quantName)})">${escapeHtml(item.repoId)} (${escapeHtml(item.quantName)})</span>
+        <button type="button" class="mh-queue-rm" data-qid="${escapeHtml(item.id)}">${L('移除', 'Remove')}</button>
+      </div>
+    `).join('');
+    listEl.querySelectorAll('.mh-queue-rm').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const res = await postJson('/api/hub/queue/remove', { id: btn.dataset.qid });
+        if (res && Array.isArray(res.queue)) {
+          activeHubDownload.queue = res.queue;
+          renderHubQueue(res.queue);
+          renderHubQuants();
+        }
+      });
+    });
   }
 
   function renderHubQuants() {
@@ -4245,6 +4352,8 @@ print(resp.choices[0].message.content)`;
       qList.innerHTML = `<div class="mh-empty">${L('该仓库未发现可用的 .gguf 主权重文件', 'No .gguf weight files found in this repo')}</div>`;
       return;
     }
+    const isAnyDownloading = activeHubDownload.state === 'downloading';
+    const queue = Array.isArray(activeHubDownload.queue) ? activeHubDownload.queue : [];
     qList.innerHTML = quants.map((q, i) => {
       const shardTxt = q.shardCount > 1 ? L(` · ${q.shardCount} 分片`, ` · ${q.shardCount} shards`) : '';
       const recBadge = q.recommended ? `<span class="mh-rec-star">${L('★ 最适配本机', '★ Best Fit')}</span>` : '';
@@ -4252,8 +4361,34 @@ print(resp.choices[0].message.content)`;
       const fitLabelText = isEnLang()
         ? ({ vram_full: 'Full VRAM', hybrid_ok: 'Hybrid GPU+RAM', ram_heavy: 'RAM Heavy', too_large: 'Too Large' }[q.fitTier] || q.fitLabel)
         : q.fitLabel;
-      const btnText = q.installed ? L('✓ 已下载', '✓ Installed') : (q.hasPartial ? L('↻ 断点续传', '↻ Resume') : L('⬇ 下载', '⬇ Download'));
-      const btnCls = q.installed ? 'btn-subtle mh-dl-btn' : (q.recommended ? 'btn-solid mh-dl-btn' : 'btn-subtle mh-dl-btn');
+      const isThisDownloading = isAnyDownloading &&
+        activeHubDownload.repoId === hubCurrentFilesData.repoId &&
+        activeHubDownload.quantName === q.quant;
+      const qPos = queue.findIndex((item) => item.repoId === hubCurrentFilesData.repoId && item.quantName === q.quant);
+      let btnText;
+      let btnCls;
+      let btnDisabled = false;
+      let btnTitle = '';
+      if (isThisDownloading) {
+        btnText = L('下载中…', 'Downloading…');
+        btnCls = 'btn-subtle mh-dl-btn is-downloading';
+        btnDisabled = true;
+      } else if (qPos >= 0) {
+        btnText = L(`排队中 #${qPos + 1}`, `Queued #${qPos + 1}`);
+        btnCls = 'btn-subtle mh-dl-btn is-queued';
+        btnDisabled = true;
+      } else if (q.installed) {
+        btnText = L('已下载', 'Installed');
+        btnCls = 'btn-subtle mh-dl-btn';
+        btnDisabled = true;
+      } else if (isAnyDownloading) {
+        btnText = L('+ 加入队列', '+ Queue');
+        btnCls = 'btn-subtle mh-dl-btn';
+        btnTitle = ` title="${L('当前模型完成后将自动按顺序全速下载', 'Will auto-download after the current task finishes')}"`;
+      } else {
+        btnText = q.hasPartial ? L('断点续传', 'Resume') : L('下载', 'Download');
+        btnCls = q.recommended ? 'btn-solid mh-dl-btn' : 'btn-subtle mh-dl-btn';
+      }
       return `<div class="mh-quant-item ${q.recommended ? 'is-rec' : ''}">
         <div class="mh-quant-info">
           <div class="mh-quant-title">
@@ -4261,9 +4396,9 @@ print(resp.choices[0].message.content)`;
             <span class="mh-fit-badge ${fitCls}">${escapeHtml(fitLabelText)}</span>
             ${recBadge}
           </div>
-          <div class="mh-quant-sub">${q.sizeGB} GB${shardTxt} · ${escapeHtml(q.key)}</div>
+          <div class="mh-quant-sub">${Number(q.sizeGB) || 0} GB${escapeHtml(shardTxt)} · ${escapeHtml(q.key)}</div>
         </div>
-        <button type="button" class="${btnCls}" data-qidx="${i}" ${q.installed ? 'disabled' : ''}>${btnText}</button>
+        <button type="button" class="${btnCls}" data-qidx="${i}" ${btnDisabled ? 'disabled' : ''}${btnTitle}>${btnText}</button>
       </div>`;
     }).join('');
 
@@ -4286,6 +4421,18 @@ print(resp.choices[0].message.content)`;
         isMmproj: true
       });
     }
+    const wasDownloading = activeHubDownload.state === 'downloading';
+    const prevDownload = { ...activeHubDownload, queue: [...(activeHubDownload.queue || [])] };
+    if (!wasDownloading) {
+      activeHubDownload = {
+        ...activeHubDownload,
+        state: 'downloading',
+        repoId: hubCurrentFilesData.repoId,
+        quantName: quantItem.quant,
+        pct: 0
+      };
+      renderHubQuants();
+    }
     const r = await postJson('/api/hub/download', {
       source: hubCurrentFilesData.source,
       repoId: hubCurrentFilesData.repoId,
@@ -4293,35 +4440,245 @@ print(resp.choices[0].message.content)`;
       files
     });
     if (!r || r.ok === false) {
-      $('liveStreamHint').textContent = (r && r.error) || '启动下载失败';
+      activeHubDownload = prevDownload;
+      renderHubQuants();
+      $('liveStreamHint').textContent = (r && r.error) || L('启动下载失败', 'Failed to start download');
+      return;
+    }
+    if (Array.isArray(r.queue)) {
+      activeHubDownload.queue = r.queue;
+      renderHubQueue(r.queue);
+    }
+    if (r.queued) {
+      renderHubQuants();
+      $('liveStreamHint').textContent = r.alreadyQueued
+        ? L('该模型已在下载队列中', 'Already in download queue')
+        : L(`已加入下载队列: ${hubCurrentFilesData.repoId} (${quantItem.quant})`, `Added to download queue: ${hubCurrentFilesData.repoId} (${quantItem.quant})`);
+    }
+  }
+
+  let hubActiveTab = 'discover';
+
+  function setHubTab(tab) {
+    hubActiveTab = tab === 'local' ? 'local' : 'discover';
+    document.querySelectorAll('#mhMainTabs .ts-tab').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.mhtab === hubActiveTab);
+    });
+    $('mhDiscoverPane')?.classList.toggle('hidden', hubActiveTab !== 'discover');
+    $('mhLocalPane')?.classList.toggle('hidden', hubActiveTab !== 'local');
+    if (hubActiveTab === 'local') loadLocalModelsManager();
+  }
+
+  async function loadLocalModelsManager() {
+    const listEl = $('mhLocalModelList');
+    const partCard = $('mhPartialCard');
+    const partList = $('mhPartialList');
+    const summaryEl = $('mhLocalSummary');
+    if (listEl) listEl.innerHTML = `<div class="mh-empty">${L('正在扫描本地模型...', 'Scanning local models...')}</div>`;
+    try {
+      const r = await fetch('/api/models/local').then((x) => x.json());
+      if (!r || !r.ok) throw new Error((r && r.error) || L('读取失败', 'Failed to scan'));
+      const models = Array.isArray(r.models) ? r.models : [];
+      const partials = Array.isArray(r.partials) ? r.partials : [];
+      const loadedPath = (r.loadedModelPath || '').toLowerCase();
+      const selectedPath = (r.selectedModelPath || '').toLowerCase();
+      const isEngineActive = r.engineState === 'running' || r.engineState === 'loading';
+
+      if ($('mhLocalCountBadge')) $('mhLocalCountBadge').textContent = String(models.length);
+      populateModels(models);
+
+      const totalGB = models.reduce((acc, m) => acc + (Number(m.sizeGB) || 0) + (Number(m.mmprojSizeGB) || 0), 0);
+      const partGB = partials.reduce((acc, p) => acc + (Number(p.sizeGB) || 0), 0);
+      if (summaryEl) {
+        const rootTxt = r.modelsRoot ? ` · ${r.modelsRoot}` : '';
+        const partTxt = partials.length > 0 ? L(` · 另有 ${partials.length} 个未完成分片 (${partGB.toFixed(2)} GB)`, ` · ${partials.length} partial (${partGB.toFixed(2)} GB)`) : '';
+        summaryEl.textContent = L(`共 ${models.length} 个模型，约 ${totalGB.toFixed(2)} GB${partTxt}${rootTxt}`, `${models.length} models, ~${totalGB.toFixed(2)} GB${partTxt}${rootTxt}`);
+      }
+
+      if (listEl) {
+        if (!models.length) {
+          listEl.innerHTML = `<div class="mh-empty">${L('当前模型目录下暂无已下载的 GGUF 模型', 'No GGUF models found in your models folder')}</div>`;
+        } else {
+          listEl.innerHTML = models.map((m, i) => {
+            const pLow = (m.path || '').toLowerCase();
+            const isLoaded = isEngineActive && loadedPath && pLow === loadedPath;
+            const isSel = selectedPath && pLow === selectedPath;
+            const parsed = parseModelName(m.name || '');
+            const statusBadge = isLoaded
+              ? `<span class="mh-status-pill is-running">${L('运行中', 'Loaded')}</span>`
+              : (isSel ? `<span class="mh-status-pill is-selected">${L('当前选中', 'Selected')}</span>` : '');
+            const mmTxt = m.mmprojName ? L(` · 视觉: ${m.mmprojName} (${Number(m.mmprojSizeGB) || 0} GB)`, ` · Vision: ${m.mmprojName} (${Number(m.mmprojSizeGB) || 0} GB)`) : '';
+            const shardTxt = (Number(m.shardCount) || 1) > 1 ? L(` · ${Number(m.shardCount)} 分片`, ` · ${Number(m.shardCount)} shards`) : '';
+            const folderTxt = m.folderRel ? `${m.folderRel}` : (m.path || '');
+            return `<div class="mh-local-item">
+              <div class="mh-local-info">
+                <div class="mh-local-title">
+                  <span>${escapeHtml(parsed.shortName || m.name)}</span>
+                  ${parsed.quant ? `<span class="ag-opt-tag">${escapeHtml(parsed.quant)}</span>` : ''}
+                  ${statusBadge}
+                </div>
+                <div class="mh-local-meta">${Number(m.sizeGB) || 0} GB${escapeHtml(shardTxt)}${escapeHtml(mmTxt)} · ${escapeHtml(folderTxt)}</div>
+              </div>
+              <div class="mh-local-actions">
+                <button type="button" class="btn-subtle mh-use-local-btn" data-lidx="${i}">${L('使用', 'Use')}</button>
+                <button type="button" class="btn-subtle mh-btn-danger mh-del-local-btn" data-lidx="${i}">${L('🗑 删除', '🗑 Delete')}</button>
+              </div>
+            </div>`;
+          }).join('');
+
+          listEl.querySelectorAll('.mh-use-local-btn').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+              const m = models[Number(btn.dataset.lidx)];
+              if (!m) return;
+              await selectModel(m);
+              setCenterView('chat');
+            });
+          });
+          listEl.querySelectorAll('.mh-del-local-btn').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+              const m = models[Number(btn.dataset.lidx)];
+              if (!m) return;
+              const sizeInfo = `${Number(m.sizeGB) || 0} GB${m.mmprojName ? L(` + 视觉文件 ${Number(m.mmprojSizeGB) || 0} GB（若无其他模型共用将一并删除）`, ` + vision file ${Number(m.mmprojSizeGB) || 0} GB (if unused)`) : ''}`;
+              const warnLoaded = (isEngineActive && loadedPath && (m.path || '').toLowerCase() === loadedPath)
+                ? L('\n（该模型当前正在运行中，删除前会自动释放显存并停止引擎。）', '\n(This model is currently loaded and will be unloaded first.)')
+                : '';
+              const ok = await lpConfirm(L(`确定永久删除模型「${m.name}」吗？\n预计释放：${sizeInfo}${warnLoaded}\n此操作无法撤销。`, `Permanently delete "${m.name}"?\nSpace to free: ${sizeInfo}${warnLoaded}\nThis cannot be undone.`), { title: L('删除本地模型', 'Delete Local Model'), confirmText: L('确认删除', 'Delete'), danger: true });
+              if (!ok) return;
+              btn.disabled = true;
+              const res = await postJson('/api/models/delete', { path: m.path, deleteMmproj: true });
+              if (!res || res.ok === false) {
+                btn.disabled = false;
+                await lpAlert((res && res.error) || L('删除失败', 'Delete failed'), { title: L('删除失败', 'Delete Failed'), danger: true });
+                return;
+              }
+              if ($('liveStreamHint')) $('liveStreamHint').textContent = L(`已删除 ${m.name}，释放 ${Number(res.freedGB) || 0} GB`, `Deleted ${m.name}, freed ${Number(res.freedGB) || 0} GB`);
+              if (Array.isArray(res.models)) populateModels(res.models);
+              loadLocalModelsManager();
+              if (hubSelectedRepo) selectHubRepo(hubSelectedRepo);
+            });
+          });
+        }
+      }
+
+      if (partCard && partList) {
+        if (!partials.length) {
+          partCard.classList.add('hidden');
+          partList.innerHTML = '';
+        } else {
+          partCard.classList.remove('hidden');
+          partList.innerHTML = partials.map((p, i) => `
+            <div class="mh-local-item">
+              <div class="mh-local-info">
+                <div class="mh-local-title">
+                  <span>${escapeHtml(p.name)}</span>
+                  <span class="mh-status-pill is-part">${L('未完成', 'Partial')}</span>
+                </div>
+                <div class="mh-local-meta">${Number(p.sizeGB) || 0} GB${p.lastWrite ? ` · ${escapeHtml(p.lastWrite)}` : ''} · ${escapeHtml(p.relPath || p.path)}</div>
+              </div>
+              <div class="mh-local-actions">
+                <button type="button" class="btn-subtle mh-btn-danger mh-del-part-btn" data-pidx="${i}">${L('🗑 删除断点', '🗑 Delete')}</button>
+              </div>
+            </div>
+          `).join('');
+          partList.querySelectorAll('.mh-del-part-btn').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+              const p = partials[Number(btn.dataset.pidx)];
+              if (!p) return;
+              if (!await lpConfirm(L(`确定删除未完成断点文件「${p.name}」吗？（释放 ${Number(p.sizeGB) || 0} GB）`, `Delete partial file "${p.name}"? (frees ${Number(p.sizeGB) || 0} GB)`), { title: L('删除断点文件', 'Delete Partial File'), confirmText: L('删除', 'Delete'), danger: true })) return;
+              btn.disabled = true;
+              const res = await postJson('/api/hub/download/discard', { path: p.path });
+              if (!res || res.ok === false) {
+                btn.disabled = false;
+                await lpAlert((res && res.error) || L('删除失败', 'Delete failed'), { title: L('删除失败', 'Delete Failed'), danger: true });
+                return;
+              }
+              if ($('liveStreamHint')) $('liveStreamHint').textContent = L(`已删除断点文件，释放 ${Number(res.freedGB) || 0} GB`, `Deleted partial file, freed ${Number(res.freedGB) || 0} GB`);
+              loadLocalModelsManager();
+              if (hubSelectedRepo) selectHubRepo(hubSelectedRepo);
+            });
+          });
+        }
+      }
+    } catch (err) {
+      if (listEl) listEl.innerHTML = `<div class="mh-empty">${L('扫描本地模型失败：', 'Failed to scan local models: ')}${escapeHtml(err.message)}</div>`;
     }
   }
 
   function updateModelDownloadUI(d) {
     const card = $('mhDownloadCard');
-    if (!card || !d || !d.state || d.state === 'idle') return;
-    card.classList.remove('hidden');
-    const active = d.state === 'downloading';
+    if (!card) return;
+    const prevState = activeHubDownload.state;
+    const prevKey = `${activeHubDownload.repoId}|${activeHubDownload.quantName}`;
+    const prevQSig = getQueueSignature(activeHubDownload.queue);
+    const nextQueue = (d && Array.isArray(d.queue)) ? d.queue : [];
+
+    if (!d || !d.state || d.state === 'idle') {
+      activeHubDownload = { state: 'idle', repoId: '', quantName: '', pct: 0, queue: nextQueue };
+      renderHubQueue(nextQueue);
+      card.classList.toggle('hidden', nextQueue.length === 0);
+      if (prevState !== 'idle' || prevQSig !== getQueueSignature(nextQueue)) renderHubQuants();
+      return;
+    }
     const pct = Math.max(0, Math.min(100, Number(d.pct) || 0));
-    $('mhDlTitle').textContent = d.repoId ? `${d.repoId} (${d.quantName || ''})` : '模型下载';
-    $('mhDlPctTag').textContent = d.state === 'done' ? '完成' : (d.state === 'error' ? '失败' : (d.state === 'cancelled' ? '已暂停' : `${pct}%`));
+    activeHubDownload = {
+      state: d.state,
+      repoId: d.repoId || '',
+      quantName: d.quantName || '',
+      pct,
+      queue: nextQueue
+    };
+    const nextKey = `${activeHubDownload.repoId}|${activeHubDownload.quantName}`;
+    const nextQSig = getQueueSignature(nextQueue);
+
+    card.classList.remove('hidden');
+    renderHubQueue(nextQueue);
+    const active = d.state === 'downloading';
+    const pausedOrErr = d.state === 'cancelled' || d.state === 'error';
+    $('mhDlTitle').textContent = d.repoId ? `${d.repoId} (${d.quantName || ''})` : L('模型下载', 'Model Download');
+    $('mhDlPctTag').textContent = d.state === 'done' ? L('完成', 'Done') : (d.state === 'error' ? L('失败', 'Failed') : (d.state === 'cancelled' ? L('已暂停', 'Paused') : `${pct}%`));
     $('mhDlFill').style.width = `${d.state === 'done' ? 100 : pct}%`;
-    const etaTxt = active && d.etaSec >= 0 ? ` · 预计剩余 ${fmtEta(d.etaSec)}` : '';
+    const etaTxt = active && d.etaSec >= 0 ? L(` · 预计剩余 ${fmtEta(d.etaSec)}`, ` · ETA ${fmtEta(d.etaSec)}`) : '';
     $('mhDlMsg').textContent = `${d.message || ''}${etaTxt}`;
     $('btnHubCancelDl')?.classList.toggle('hidden', !active);
+    $('btnHubResumeDl')?.classList.toggle('hidden', !(pausedOrErr && d.canResume !== false && d.repoId));
+    $('btnHubDiscardDl')?.classList.toggle('hidden', !(pausedOrErr && d.hasPartial !== false));
+
+    if (activeHubDownload.state !== prevState || nextKey !== prevKey || nextQSig !== prevQSig) {
+      renderHubQuants();
+    }
     if (d.state === 'done') {
-      $('liveStreamHint').textContent = d.message || '模型下载完成';
+      $('liveStreamHint').textContent = d.message || L('模型下载完成', 'Model download complete');
       if (hubSelectedRepo && d.repoId === hubSelectedRepo.repoId) {
         selectHubRepo(hubSelectedRepo);
       }
+      if (hubActiveTab === 'local') loadLocalModelsManager();
+    } else if (d.state === 'cancelled' && hubActiveTab === 'local') {
+      loadLocalModelsManager();
     }
   }
 
-  $('btnModelHubNav')?.addEventListener('click', () => setCenterView('hub'));
+  $('btnHubClearQueue')?.addEventListener('click', async () => {
+    const res = await postJson('/api/hub/queue/remove', { id: '*' });
+    if (res && Array.isArray(res.queue)) {
+      activeHubDownload.queue = res.queue;
+      renderHubQueue(res.queue);
+      renderHubQuants();
+    }
+  });
+
+  document.querySelectorAll('#mhMainTabs .ts-tab').forEach((btn) => {
+    btn.addEventListener('click', () => setHubTab(btn.dataset.mhtab));
+  });
+  $('btnRefreshLocalModels')?.addEventListener('click', loadLocalModelsManager);
+  $('btnModelHubNav')?.addEventListener('click', () => {
+    setCenterView('hub');
+    if (hubActiveTab === 'local') loadLocalModelsManager();
+  });
   $('btnHubBackToChat')?.addEventListener('click', () => setCenterView('chat'));
   $('btnPopoverOpenHub')?.addEventListener('click', () => {
     closeModelPopover();
     setCenterView('hub');
+    if (hubActiveTab === 'local') loadLocalModelsManager();
   });
   $('btnHubSearch')?.addEventListener('click', runHubSearch);
   $('inpHubQuery')?.addEventListener('keydown', (e) => {
@@ -4329,6 +4686,26 @@ print(resp.choices[0].message.content)`;
   });
   $('selHubSource')?.addEventListener('change', runHubSearch);
   $('btnHubCancelDl')?.addEventListener('click', () => postJson('/api/hub/download/cancel', {}));
+  $('btnHubResumeDl')?.addEventListener('click', async () => {
+    const r = await postJson('/api/hub/download/resume', {});
+    if (!r || r.ok === false) {
+      if ($('liveStreamHint')) $('liveStreamHint').textContent = (r && r.error) || L('恢复下载失败', 'Failed to resume download');
+    }
+  });
+  $('btnHubDiscardDl')?.addEventListener('click', async () => {
+    if (!await lpConfirm(L('确定删除当前未完成下载的临时文件吗？已下载的分片进度将被清空。', 'Delete the incomplete downloaded files for this task? Partial progress will be cleared.'), { title: L('删除已下载部分', 'Delete Partial Download'), confirmText: L('删除', 'Delete'), danger: true })) return;
+    const r = await postJson('/api/hub/download/discard', {});
+    if (!r || r.ok === false) {
+      if ($('liveStreamHint')) $('liveStreamHint').textContent = (r && r.error) || L('清理失败', 'Failed to delete partial files');
+      return;
+    }
+    if (!activeHubDownload.queue || !activeHubDownload.queue.length) {
+      $('mhDownloadCard')?.classList.add('hidden');
+    }
+    if ($('liveStreamHint')) $('liveStreamHint').textContent = L(`已删除已下载部分，释放 ${Number(r.freedGB) || 0} GB`, `Deleted partial download, freed ${Number(r.freedGB) || 0} GB`);
+    if (hubSelectedRepo) selectHubRepo(hubSelectedRepo);
+    if (hubActiveTab === 'local') loadLocalModelsManager();
+  });
   document.querySelectorAll('.mh-chip').forEach((chip) => {
     chip.addEventListener('click', () => {
       if ($('inpHubQuery')) $('inpHubQuery').value = chip.dataset.q || '';
@@ -4337,7 +4714,7 @@ print(resp.choices[0].message.content)`;
   });
 
   $('btnClearAllChats')?.addEventListener('click', async () => {
-    if (!confirm('确定要清空所有历史对话记录吗？建议先导出备份，清空后不可恢复。')) return;
+    if (!await lpConfirm(L('确定要清空所有历史对话记录吗？建议先导出备份，清空后不可恢复。', 'Clear all chat history? Consider exporting a backup first — this cannot be undone.'), { title: L('清空历史对话', 'Clear All History'), confirmText: L('确认清空', 'Clear All'), danger: true })) return;
     chats = [];
     currentChatId = null;
     await postJson('/api/chats', { chats: [] });
@@ -4455,16 +4832,23 @@ print(resp.choices[0].message.content)`;
       const hint = $('settingsSaveHint');
       if (hint) hint.style.color = '';
       if (r.config) appConfig = r.config;
+      // Commit previewed language, theme, and layout permanently on Save
+      if (window.LP_I18N) window.LP_I18N.setLang(patch.uiLang, true);
+      const savedTheme = document.documentElement.dataset.theme || localStorage.getItem('lp-theme') || 'dark';
+      applyTheme(savedTheme, true);
+      try { localStorage.setItem('lp-ui-layout', JSON.stringify(patch.uiLayout)); } catch {}
+      applyUiLayout(patch.uiLayout, false);
       if (patch.modelsRoot !== prevRoot) {
         const m = await fetch('/api/models').then((x) => x.json());
         populateModels(m.models);
       }
       applyComposerFromConfig();
+      syncAllCustomSelects();
       renderCurrentChat();
       $('liveStreamHint').textContent = r.needsRestart
         ? L('设置已保存，正在热重启引擎应用新参数…', 'Settings saved — restarting engine to apply changes…')
         : L('设置已保存', 'Settings saved');
-      closeSettings();
+      closeSettings(false);
     } finally {
       btn.textContent = L('保存设置', 'Save Settings');
     }
@@ -4633,9 +5017,392 @@ print(resp.choices[0].message.content)`;
     window.addEventListener('blur', hideTooltip);
   }
 
+  // ================= Custom Theme-Aware Modal Dialog =================
+  let lpDialogEl = null;
+  let lpDialogActive = null;
+
+  function ensureLpDialog() {
+    if (lpDialogEl) return lpDialogEl;
+    const backdrop = document.createElement('div');
+    backdrop.id = 'lpDialogBackdrop';
+    backdrop.className = 'lp-dialog-backdrop hidden';
+    backdrop.setAttribute('role', 'dialog');
+    backdrop.setAttribute('aria-modal', 'true');
+    backdrop.innerHTML = `
+      <div class="lp-dialog">
+        <div class="lp-dialog-head">
+          <span class="lp-dialog-icon is-info" id="lpDialogIcon"></span>
+          <div class="lp-dialog-title" id="lpDialogTitle"></div>
+        </div>
+        <div class="lp-dialog-body" id="lpDialogBody"></div>
+        <div class="lp-dialog-footer">
+          <button type="button" class="btn-subtle" id="lpDialogCancel"></button>
+          <button type="button" class="btn-solid" id="lpDialogConfirm"></button>
+        </div>
+      </div>`;
+    document.body.appendChild(backdrop);
+
+    const resolveActive = (val) => {
+      if (!lpDialogActive) return;
+      const done = lpDialogActive.resolve;
+      lpDialogActive = null;
+      backdrop.classList.remove('open');
+      setTimeout(() => {
+        if (!lpDialogActive) backdrop.classList.add('hidden');
+      }, 140);
+      done(val);
+    };
+
+    backdrop.querySelector('#lpDialogCancel').addEventListener('click', () => resolveActive(false));
+    backdrop.querySelector('#lpDialogConfirm').addEventListener('click', () => resolveActive(true));
+    backdrop.addEventListener('mousedown', (e) => {
+      if (e.target === backdrop) resolveActive(false);
+    });
+    document.addEventListener('keydown', (e) => {
+      if (!lpDialogActive) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        resolveActive(false);
+      } else if (e.key === 'Enter' && e.target.tagName !== 'BUTTON') {
+        e.preventDefault();
+        e.stopPropagation();
+        resolveActive(!lpDialogActive.danger);
+      }
+    }, true);
+
+    lpDialogEl = backdrop;
+    return backdrop;
+  }
+
+  function showAppDialog(opts) {
+    const o = opts || {};
+    const backdrop = ensureLpDialog();
+    if (lpDialogActive) {
+      try { lpDialogActive.resolve(false); } catch {}
+    }
+    const danger = Boolean(o.danger);
+    const alertOnly = Boolean(o.alertOnly);
+
+    const iconEl = backdrop.querySelector('#lpDialogIcon');
+    iconEl.className = `lp-dialog-icon ${danger ? 'is-danger' : 'is-info'}`;
+    iconEl.innerHTML = danger
+      ? '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>'
+      : '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>';
+
+    backdrop.querySelector('#lpDialogTitle').textContent = o.title || (danger ? L('确认操作', 'Confirm Action') : L('提示', 'Notice'));
+    backdrop.querySelector('#lpDialogBody').textContent = String(o.message || '');
+
+    const btnCancel = backdrop.querySelector('#lpDialogCancel');
+    const btnConfirm = backdrop.querySelector('#lpDialogConfirm');
+    btnCancel.textContent = o.cancelText || L('取消', 'Cancel');
+    btnCancel.classList.toggle('hidden', alertOnly);
+    btnConfirm.textContent = o.confirmText || (alertOnly ? L('知道了', 'OK') : L('确定', 'Confirm'));
+    btnConfirm.classList.toggle('lp-dialog-btn-danger', danger && !alertOnly);
+
+    backdrop.classList.remove('hidden');
+    return new Promise((resolve) => {
+      lpDialogActive = { resolve, danger };
+      requestAnimationFrame(() => {
+        backdrop.classList.add('open');
+        try {
+          if (danger && !alertOnly) btnCancel.focus();
+          else btnConfirm.focus();
+        } catch {}
+      });
+    });
+  }
+
+  function lpConfirm(message, opts) {
+    return showAppDialog({ ...(opts || {}), message, alertOnly: false });
+  }
+
+  function lpAlert(message, opts) {
+    return showAppDialog({ ...(opts || {}), message, alertOnly: true });
+  }
+
+  // ================= Custom Theme-Aware Select Dropdown =================
+  const customSelectSyncers = [];
+  let customSelectInitialized = false;
+
+  function syncAllCustomSelects() {
+    for (const fn of customSelectSyncers) {
+      try { fn(); } catch {}
+    }
+  }
+
+  function initCustomSelects() {
+    if (customSelectInitialized) {
+      syncAllCustomSelects();
+      return;
+    }
+    customSelectInitialized = true;
+
+    const nativeValueDesc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value');
+    const menu = document.createElement('div');
+    menu.id = 'lpSelectMenu';
+    menu.className = 'lp-select-menu hidden';
+    menu.setAttribute('role', 'listbox');
+    document.body.appendChild(menu);
+
+    let openState = null; // { sel, trigger, sync, activeIdx, optBtns }
+
+    function closeMenu(restoreFocus = false) {
+      if (!openState) return;
+      const { trigger } = openState;
+      trigger.classList.remove('open');
+      trigger.setAttribute('aria-expanded', 'false');
+      menu.classList.remove('open');
+      menu.classList.add('hidden');
+      menu.innerHTML = '';
+      openState = null;
+      if (restoreFocus && trigger && document.body.contains(trigger)) {
+        try { trigger.focus(); } catch {}
+      }
+    }
+
+    function positionMenu(trigger) {
+      const rect = trigger.getBoundingClientRect();
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const margin = 10;
+      const minW = Math.max(rect.width, 160);
+      const maxW = Math.min(420, vw - margin * 2);
+
+      menu.style.minWidth = `${Math.min(minW, maxW)}px`;
+      menu.style.maxWidth = `${maxW}px`;
+      menu.style.left = '0px';
+      menu.style.top = '0px';
+
+      const mRect = menu.getBoundingClientRect();
+      let left = rect.left;
+      if (left + mRect.width > vw - margin) {
+        left = vw - mRect.width - margin;
+      }
+      if (left < margin) left = margin;
+
+      const spaceBelow = vh - rect.bottom - margin;
+      const spaceAbove = rect.top - margin;
+      let top;
+      if (spaceBelow >= Math.min(mRect.height, 260) + 6 || spaceBelow >= spaceAbove) {
+        top = rect.bottom + 5;
+        menu.style.maxHeight = `${Math.max(110, Math.min(260, spaceBelow - 6))}px`;
+      } else {
+        const capH = Math.max(110, Math.min(260, spaceAbove - 6));
+        menu.style.maxHeight = `${capH}px`;
+        const actualH = Math.min(mRect.height, capH);
+        top = Math.max(margin, rect.top - actualH - 5);
+      }
+
+      menu.style.left = `${Math.round(left)}px`;
+      menu.style.top = `${Math.round(top)}px`;
+    }
+
+    function setActiveIndex(idx) {
+      if (!openState || !openState.optBtns.length) return;
+      const max = openState.optBtns.length - 1;
+      const clamped = Math.max(0, Math.min(max, idx));
+      openState.optBtns.forEach((b, i) => b.classList.toggle('active', i === clamped));
+      openState.activeIdx = clamped;
+      openState.optBtns[clamped].scrollIntoView({ block: 'nearest' });
+    }
+
+    function commitOption(sel, value, sync) {
+      const prev = nativeValueDesc.get.call(sel);
+      nativeValueDesc.set.call(sel, value);
+      sync();
+      closeMenu(true);
+      if (prev !== value) {
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+    }
+
+    function openMenu(sel, trigger, sync) {
+      if (openState && openState.sel === sel) {
+        closeMenu(true);
+        return;
+      }
+      closeMenu(false);
+
+      const opts = Array.from(sel.options);
+      if (!opts.length) return;
+      const curVal = nativeValueDesc.get.call(sel);
+      menu.innerHTML = '';
+      const optBtns = [];
+      let selectedIdx = 0;
+
+      opts.forEach((opt, i) => {
+        const isSel = opt.value === curVal;
+        if (isSel) selectedIdx = i;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `lp-select-option${isSel ? ' selected' : ''}`;
+        btn.setAttribute('role', 'option');
+        btn.setAttribute('aria-selected', isSel ? 'true' : 'false');
+        btn.disabled = Boolean(opt.disabled);
+
+        const textSpan = document.createElement('span');
+        textSpan.className = 'lp-select-opt-text';
+        textSpan.textContent = (opt.textContent || '').trim();
+        btn.appendChild(textSpan);
+
+        if (isSel) {
+          const check = document.createElement('span');
+          check.className = 'lp-select-opt-check';
+          check.textContent = '✓';
+          btn.appendChild(check);
+        }
+
+        btn.addEventListener('mouseenter', () => setActiveIndex(i));
+        btn.addEventListener('click', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          if (!opt.disabled) commitOption(sel, opt.value, sync);
+        });
+        menu.appendChild(btn);
+        optBtns.push(btn);
+      });
+
+      openState = { sel, trigger, sync, activeIdx: selectedIdx, optBtns };
+      trigger.classList.add('open');
+      trigger.setAttribute('aria-expanded', 'true');
+      menu.classList.remove('hidden');
+      positionMenu(trigger);
+      setActiveIndex(selectedIdx);
+      requestAnimationFrame(() => {
+        if (openState && openState.sel === sel) menu.classList.add('open');
+      });
+    }
+
+    const selects = document.querySelectorAll('select.s-select');
+    selects.forEach((sel) => {
+      if (sel.dataset.lpCustom === '1') return;
+      sel.dataset.lpCustom = '1';
+
+      const wrap = document.createElement('div');
+      wrap.className = 'lp-select-wrap';
+      if (sel.classList.contains('mh-source-select')) {
+        wrap.classList.add('mh-source-select');
+      }
+
+      sel.parentNode.insertBefore(wrap, sel);
+      wrap.appendChild(sel);
+      sel.classList.add('lp-native-select-hidden');
+      sel.tabIndex = -1;
+      sel.setAttribute('aria-hidden', 'true');
+
+      const trigger = document.createElement('button');
+      trigger.type = 'button';
+      trigger.className = 'lp-select-trigger';
+      trigger.setAttribute('aria-haspopup', 'listbox');
+      trigger.setAttribute('aria-expanded', 'false');
+
+      const labelEl = document.createElement('span');
+      labelEl.className = 'lp-select-label';
+      trigger.appendChild(labelEl);
+
+      const chevron = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      chevron.setAttribute('class', 'lp-select-chevron');
+      chevron.setAttribute('width', '14');
+      chevron.setAttribute('height', '14');
+      chevron.setAttribute('viewBox', '0 0 24 24');
+      chevron.setAttribute('fill', 'none');
+      chevron.setAttribute('stroke', 'currentColor');
+      chevron.setAttribute('stroke-width', '2.1');
+      chevron.setAttribute('stroke-linecap', 'round');
+      chevron.setAttribute('stroke-linejoin', 'round');
+      const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      path.setAttribute('d', 'm6 9 6 6 6-6');
+      chevron.appendChild(path);
+      trigger.appendChild(chevron);
+
+      wrap.appendChild(trigger);
+
+      const syncTrigger = () => {
+        const opt = sel.options[sel.selectedIndex] || sel.options[0];
+        const txt = opt ? (opt.textContent || '').trim() : '';
+        labelEl.textContent = txt;
+        const explicitTip = sel.getAttribute('title') || '';
+        if (explicitTip) {
+          trigger.setAttribute('data-tip', explicitTip);
+        } else {
+          trigger.removeAttribute('data-tip');
+        }
+        trigger.removeAttribute('title');
+        trigger.disabled = Boolean(sel.disabled);
+      };
+
+      // Hook programmatic sel.value = ... assignments so custom trigger always stays synced
+      if (nativeValueDesc && nativeValueDesc.configurable) {
+        Object.defineProperty(sel, 'value', {
+          get() {
+            return nativeValueDesc.get.call(this);
+          },
+          set(val) {
+            nativeValueDesc.set.call(this, val);
+            syncTrigger();
+          },
+          configurable: true
+        });
+      }
+
+      sel.addEventListener('change', syncTrigger);
+      trigger.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (trigger.disabled) return;
+        openMenu(sel, trigger, syncTrigger);
+      });
+      trigger.addEventListener('keydown', (e) => {
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter' || e.key === ' ') {
+          if (!openState) {
+            e.preventDefault();
+            openMenu(sel, trigger, syncTrigger);
+          } else if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            setActiveIndex(openState.activeIdx + 1);
+          } else if (e.key === 'ArrowUp') {
+            e.preventDefault();
+            setActiveIndex(openState.activeIdx - 1);
+          } else if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            const chosen = openState.sel.options[openState.activeIdx];
+            if (chosen && !chosen.disabled) commitOption(openState.sel, chosen.value, openState.sync);
+          }
+        } else if (e.key === 'Escape' && openState) {
+          e.preventDefault();
+          closeMenu(true);
+        }
+      });
+
+      syncTrigger();
+      customSelectSyncers.push(syncTrigger);
+    });
+
+    document.addEventListener('mousedown', (e) => {
+      if (!openState) return;
+      if (menu.contains(e.target) || openState.trigger.contains(e.target)) return;
+      closeMenu(false);
+    });
+    document.addEventListener('keydown', (e) => {
+      if (!openState) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeMenu(true);
+      }
+    });
+    window.addEventListener('resize', () => closeMenu(false));
+    document.addEventListener('scroll', (e) => {
+      if (!openState) return;
+      if (menu.contains(e.target)) return;
+      closeMenu(false);
+    }, true);
+  }
+
   // ================= Init =================
   async function init() {
     window.LP_I18N?.applyToDom();
+    initCustomSelects();
     applyUiLayout(currentUiLayout, false);
     initUnifiedTooltips();
     try {
@@ -4662,9 +5429,24 @@ print(resp.choices[0].message.content)`;
       console.error('init failed', e);
     }
 
+    const safeParseSse = (ev) => {
+      try { return JSON.parse(ev.data); } catch { return null; }
+    };
+    let sseDisconnected = false;
     const es = new EventSource('/api/events');
+    es.onopen = () => {
+      if (sseDisconnected) {
+        sseDisconnected = false;
+        if ($('liveStreamHint')) $('liveStreamHint').textContent = L('实时通道已恢复连接', 'Live telemetry reconnected');
+      }
+    };
+    es.onerror = () => {
+      sseDisconnected = true;
+      if ($('liveStreamHint')) $('liveStreamHint').textContent = L('实时状态连接中断，正在自动重连…', 'Live connection lost, reconnecting…');
+    };
     es.addEventListener('init', (ev) => {
-      const d = JSON.parse(ev.data);
+      const d = safeParseSse(ev);
+      if (!d) return;
       if (d.config) { appConfig = d.config; applyComposerFromConfig(); }
       updateEngineUI(d.engine);
       updateHardwareUI(d.hardware);
@@ -4672,17 +5454,29 @@ print(resp.choices[0].message.content)`;
       $('logConsole').innerHTML = '';
       (d.logs || []).forEach(appendLogUI);
     });
-    es.addEventListener('engine', (ev) => updateEngineUI(JSON.parse(ev.data)));
-    es.addEventListener('engine_download', (ev) => updateEngineDownloadUI(JSON.parse(ev.data)));
-    es.addEventListener('model_download', (ev) => updateModelDownloadUI(JSON.parse(ev.data)));
+    es.addEventListener('engine', (ev) => {
+      const d = safeParseSse(ev);
+      if (d) updateEngineUI(d);
+    });
+    es.addEventListener('engine_download', (ev) => {
+      const d = safeParseSse(ev);
+      if (d) updateEngineDownloadUI(d);
+    });
+    es.addEventListener('model_download', (ev) => {
+      const d = safeParseSse(ev);
+      if (d) updateModelDownloadUI(d);
+    });
     es.addEventListener('models_updated', (ev) => {
-      const d = JSON.parse(ev.data);
+      const d = safeParseSse(ev);
       if (d && Array.isArray(d.models)) {
         populateModels(d.models);
         $('liveStreamHint').textContent = `已自动识别新模型: ${d.repoId || ''} (${d.quantName || ''})`;
       }
     });
-    es.addEventListener('app_update', (ev) => applyAppUpdateProgressUI(JSON.parse(ev.data)));
+    es.addEventListener('app_update', (ev) => {
+      const d = safeParseSse(ev);
+      if (d) applyAppUpdateProgressUI(d);
+    });
     fetch('/api/app/version').then((r) => r.json()).then((d) => {
       if (d && d.version) {
         currentAppVersion = d.version;
@@ -4699,14 +5493,18 @@ print(resp.choices[0].message.content)`;
       if (d && d.state && d.state !== 'idle') updateEngineDownloadUI(d);
     }).catch(() => {});
     es.addEventListener('hardware', (ev) => {
-      const d = JSON.parse(ev.data);
+      const d = safeParseSse(ev);
+      if (!d) return;
       updateHardwareUI(d.hardware);
       updateEngineUI(d.engine);
     });
-    es.addEventListener('log', (ev) => appendLogUI(JSON.parse(ev.data)));
+    es.addEventListener('log', (ev) => {
+      const d = safeParseSse(ev);
+      if (d) appendLogUI(d);
+    });
     es.addEventListener('config', (ev) => {
-      const d = JSON.parse(ev.data);
-      if (d.config) {
+      const d = safeParseSse(ev);
+      if (d && d.config) {
         appConfig = d.config;
         if (d.config.uiLayout) applyUiLayout(d.config.uiLayout, false);
         applyComposerFromConfig();
@@ -4716,7 +5514,7 @@ print(resp.choices[0].message.content)`;
   }
 
   // ================= v1.3.0: In-App Update Check & One-Click Update =================
-  let currentAppVersion = '1.5.1';
+  let currentAppVersion = '';
   let latestUpdateInfo = null;
   let appUpdateActive = false;
 
@@ -4866,7 +5664,7 @@ print(resp.choices[0].message.content)`;
   $('btnCheckAppUpdate')?.addEventListener('click', () => runAppUpdateCheck(false));
 
   $('btnApplyAppUpdate')?.addEventListener('click', async () => {
-    if (!confirm(L('将从官方 GitHub 下载新版本、校验 SHA-256 并自动重启应用（全部对话、配置与本地模型均会完整保留）。确定立即更新吗？', 'Download the latest release from GitHub, verify SHA-256, and restart automatically? All chats, settings, and local models will be preserved.'))) return;
+    if (!await lpConfirm(L('将从官方 GitHub 下载新版本、校验 SHA-256 并自动重启应用（全部对话、配置与本地模型均会完整保留）。确定立即更新吗？', 'Download the latest release from GitHub, verify SHA-256, and restart automatically? All chats, settings, and local models will be preserved.'), { title: L('立即更新应用', 'Update Application'), confirmText: L('开始更新', 'Update Now'), danger: false })) return;
     $('btnApplyAppUpdate').disabled = true;
     await postJson('/api/app/update/apply', {});
   });

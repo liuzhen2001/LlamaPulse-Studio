@@ -273,8 +273,27 @@ namespace LlamaPulseNative
             }
             catch { }
 
-            var fallbackQs = new List<string> { cleanQ };
-            EnsureMentionedEntities(cleanQ, fallbackQs, heuristicNews);
+            // Privacy gate: if LLM query planning failed, only fall back when input is a short, clean query without code or attachments
+            bool safeFallback = !string.IsNullOrWhiteSpace(cleanQ) &&
+                                cleanQ.Length <= 80 &&
+                                cleanQ.IndexOf("```", StringComparison.Ordinal) < 0 &&
+                                cleanQ.IndexOf('\n') < 0 &&
+                                cleanQ.IndexOf('\r') < 0 &&
+                                cleanQ.IndexOf("【代码工程目录", StringComparison.Ordinal) < 0 &&
+                                cleanQ.IndexOf("【附加文件", StringComparison.Ordinal) < 0 &&
+                                cleanQ.IndexOf("### 文件:", StringComparison.Ordinal) < 0;
+            if (!safeFallback)
+            {
+                return new SearchPlan
+                {
+                    Search = false,
+                    IsNews = false,
+                    Queries = new List<string>()
+                };
+            }
+            string safeShort = cleanQ.Length > 64 ? cleanQ.Substring(0, 64).Trim() : cleanQ;
+            var fallbackQs = new List<string> { safeShort };
+            EnsureMentionedEntities(safeShort, fallbackQs, heuristicNews);
             return new SearchPlan
             {
                 Search = true,
@@ -429,12 +448,14 @@ namespace LlamaPulseNative
             public string SourceEngine;
         }
 
-        private static async Task<List<RankedItem>> FetchRssFeedAsync(string url, string sourceEngine, int queryIdx, double baseWeight, int timeoutMs = 6500)
+        private static async Task<List<RankedItem>> FetchRssFeedAsync(string url, string sourceEngine, int queryIdx, double baseWeight, int timeoutMs = 6500, CancellationToken ct = default(CancellationToken))
         {
             var items = new List<RankedItem>();
             try
             {
-                using (var cts = new CancellationTokenSource(timeoutMs))
+                using (var cts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                {
+                cts.CancelAfter(timeoutMs);
                 using (var req = new HttpRequestMessage(HttpMethod.Get, url))
                 {
                     req.Headers.TryAddWithoutValidation("Accept-Language", "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7");
@@ -492,18 +513,21 @@ namespace LlamaPulseNative
                         }
                     }
                 }
+                }
             }
             catch { }
             return items;
         }
 
-        private static async Task<List<RankedItem>> FetchBingWebAsync(string query, int queryIdx, double baseWeight, int timeoutMs = 5000)
+        private static async Task<List<RankedItem>> FetchBingWebAsync(string query, int queryIdx, double baseWeight, int timeoutMs = 5000, CancellationToken ct = default(CancellationToken))
         {
             var items = new List<RankedItem>();
             try
             {
                 string url = "https://cn.bing.com/search?q=" + Uri.EscapeDataString(query) + "&count=8";
-                using (var cts = new CancellationTokenSource(timeoutMs))
+                using (var cts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                {
+                cts.CancelAfter(timeoutMs);
                 using (var req = new HttpRequestMessage(HttpMethod.Get, url))
                 {
                     req.Headers.TryAddWithoutValidation("Accept", "text/html,application/xhtml+xml");
@@ -555,18 +579,21 @@ namespace LlamaPulseNative
                         }
                     }
                 }
+                }
             }
             catch { }
             return items;
         }
 
-        private static async Task<List<RankedItem>> FetchSo360NewsAsync(string query, int queryIdx, double baseWeight)
+        private static async Task<List<RankedItem>> FetchSo360NewsAsync(string query, int queryIdx, double baseWeight, CancellationToken ct = default(CancellationToken))
         {
             var items = new List<RankedItem>();
             try
             {
                 string url = "https://news.so.com/ns?q=" + Uri.EscapeDataString(query) + "&rank=pdate";
-                using (var cts = new CancellationTokenSource(4500))
+                using (var cts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                {
+                cts.CancelAfter(4500);
                 using (var req = new HttpRequestMessage(HttpMethod.Get, url))
                 {
                     req.Headers.TryAddWithoutValidation("Accept", "text/html,application/xhtml+xml");
@@ -626,18 +653,21 @@ namespace LlamaPulseNative
                         }
                     }
                 }
+                }
             }
             catch { }
             return items;
         }
 
-        private static async Task<List<RankedItem>> FetchSo360WebAsync(string query, int queryIdx, double baseWeight, bool recentWeek = false)
+        private static async Task<List<RankedItem>> FetchSo360WebAsync(string query, int queryIdx, double baseWeight, bool recentWeek = false, CancellationToken ct = default(CancellationToken))
         {
             var items = new List<RankedItem>();
             try
             {
                 string url = "https://www.so.com/s?q=" + Uri.EscapeDataString(query) + (recentWeek ? "&adv_t=w" : "");
-                using (var cts = new CancellationTokenSource(4500))
+                using (var cts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                {
+                cts.CancelAfter(4500);
                 using (var req = new HttpRequestMessage(HttpMethod.Get, url))
                 {
                     req.Headers.TryAddWithoutValidation("Accept", "text/html,application/xhtml+xml");
@@ -686,18 +716,20 @@ namespace LlamaPulseNative
                         }
                     }
                 }
+                }
             }
             catch { }
             return items;
         }
 
-        private static async Task<string> ExtractReadablePageAsync(string url, int maxChars = 1500)
+        private static async Task<string> ExtractReadablePageAsync(string url, int maxChars = 1500, CancellationToken ct = default(CancellationToken))
         {
             try
             {
                 if (url.IndexOf("news.google.com/rss/articles/", StringComparison.OrdinalIgnoreCase) >= 0) return "";
-                using (var cts = new CancellationTokenSource(3200))
+                using (var cts = CancellationTokenSource.CreateLinkedTokenSource(ct))
                 {
+                    cts.CancelAfter(3200);
                     Uri currentUri;
                     if (!Uri.TryCreate(url, UriKind.Absolute, out currentUri)) return "";
 
@@ -728,8 +760,8 @@ namespace LlamaPulseNative
                         }
 
                         if (resp == null || !resp.IsSuccessStatusCode) return "";
-                        string ct = resp.Content.Headers.ContentType != null ? resp.Content.Headers.ContentType.MediaType : "";
-                        if (!Regex.IsMatch(ct ?? "", @"text/html|xhtml", RegexOptions.IgnoreCase)) return "";
+                        string contentType = resp.Content.Headers.ContentType != null ? resp.Content.Headers.ContentType.MediaType : "";
+                        if (!Regex.IsMatch(contentType ?? "", @"text/html|xhtml", RegexOptions.IgnoreCase)) return "";
                         string html = await ReadStringWithLimitAsync(resp.Content, MaxSearchResponseBytes, cts.Token).ConfigureAwait(false);
 
                         // Prefer <article> or <main> subtree if present to skip site menus
@@ -779,9 +811,10 @@ namespace LlamaPulseNative
             catch { return ""; }
         }
 
-        public static async Task<List<Dictionary<string, object>>> PerformSmartWebSearchAsync(List<string> queries, bool isNews = true)
+        public static async Task<List<Dictionary<string, object>>> PerformSmartWebSearchAsync(List<string> queries, bool isNews = true, CancellationToken ct = default(CancellationToken))
         {
             if (queries == null || queries.Count == 0) return new List<Dictionary<string, object>>();
+            ct.ThrowIfCancellationRequested();
 
             var tasks = new List<Task<List<RankedItem>>>();
             for (int qi = 0; qi < queries.Count; qi++)
@@ -795,27 +828,28 @@ namespace LlamaPulseNative
                     string q3d = Uri.EscapeDataString(q + " when:3d");
                     if (asciiQ)
                     {
-                        tasks.Add(FetchRssFeedAsync("https://news.google.com/rss/search?q=" + q3d + "&hl=en-US&gl=US&ceid=US:en", "gnews-en", qi, 100.0, 6200));
-                        tasks.Add(FetchRssFeedAsync("https://www.bing.com/news/search?q=" + eq + "&format=rss&mkt=en-US&setlang=en-US&qft=interval%3d%227%22", "bing-news-en", qi, 95.0, 4800));
+                        tasks.Add(FetchRssFeedAsync("https://news.google.com/rss/search?q=" + q3d + "&hl=en-US&gl=US&ceid=US:en", "gnews-en", qi, 100.0, 6200, ct));
+                        tasks.Add(FetchRssFeedAsync("https://www.bing.com/news/search?q=" + eq + "&format=rss&mkt=en-US&setlang=en-US&qft=interval%3d%227%22", "bing-news-en", qi, 95.0, 4800, ct));
                     }
                     else
                     {
-                        tasks.Add(FetchRssFeedAsync("https://news.google.com/rss/search?q=" + q3d + "&hl=zh-CN&gl=CN&ceid=CN:zh-Hans", "gnews-zh", qi, 100.0, 6200));
-                        tasks.Add(FetchRssFeedAsync("https://www.bing.com/news/search?q=" + eq + "&format=rss&mkt=zh-CN&setlang=zh-CN&qft=interval%3d%227%22", "bing-news-zh", qi, 96.0, 4800));
+                        tasks.Add(FetchRssFeedAsync("https://news.google.com/rss/search?q=" + q3d + "&hl=zh-CN&gl=CN&ceid=CN:zh-Hans", "gnews-zh", qi, 100.0, 6200, ct));
+                        tasks.Add(FetchRssFeedAsync("https://www.bing.com/news/search?q=" + eq + "&format=rss&mkt=zh-CN&setlang=zh-CN&qft=interval%3d%227%22", "bing-news-zh", qi, 96.0, 4800, ct));
                     }
                     // Fast (~500ms) direct domestic China news engine: works seamlessly even with proxy OFF!
-                    tasks.Add(FetchSo360NewsAsync(q, qi, 90.0));
+                    tasks.Add(FetchSo360NewsAsync(q, qi, 90.0, ct));
                 }
                 else
                 {
-                    tasks.Add(FetchBingWebAsync(q, qi, 98.0, 5000));
+                    tasks.Add(FetchBingWebAsync(q, qi, 98.0, 5000, ct));
                     string gLocale = asciiQ ? "&hl=en-US&gl=US&ceid=US:en" : "&hl=zh-CN&gl=CN&ceid=CN:zh-Hans";
-                    tasks.Add(FetchRssFeedAsync("https://news.google.com/rss/search?q=" + eq + gLocale, "gnews", qi, 84.0, 5000));
-                    tasks.Add(FetchSo360WebAsync(q, qi, 76.0, false));
+                    tasks.Add(FetchRssFeedAsync("https://news.google.com/rss/search?q=" + eq + gLocale, "gnews", qi, 84.0, 5000, ct));
+                    tasks.Add(FetchSo360WebAsync(q, qi, 76.0, false, ct));
                 }
             }
 
             var batches = await Task.WhenAll(tasks).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
             var allCandidates = new List<RankedItem>();
             foreach (var list in batches) allCandidates.AddRange(list);
 
@@ -823,8 +857,9 @@ namespace LlamaPulseNative
             if (isNews && allCandidates.Count < 3)
             {
                 var fbTasks = new List<Task<List<RankedItem>>>();
-                for (int qi = 0; qi < queries.Count; qi++) fbTasks.Add(FetchSo360WebAsync(queries[qi], qi, 65.0, true));
+                for (int qi = 0; qi < queries.Count; qi++) fbTasks.Add(FetchSo360WebAsync(queries[qi], qi, 65.0, true, ct));
                 var fbBatches = await Task.WhenAll(fbTasks).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
                 foreach (var list in fbBatches) allCandidates.AddRange(list);
             }
 
@@ -905,7 +940,7 @@ namespace LlamaPulseNative
                     var target = it;
                     deepTasks.Add(Task.Run(async () =>
                     {
-                        string ext = await ExtractReadablePageAsync(urlStr, 1500).ConfigureAwait(false);
+                        string ext = await ExtractReadablePageAsync(urlStr, 1500, ct).ConfigureAwait(false);
                         if (!string.IsNullOrEmpty(ext))
                         {
                             lock (target) target["pageExtract"] = ext;
@@ -917,6 +952,7 @@ namespace LlamaPulseNative
             {
                 try { await Task.WhenAll(deepTasks).ConfigureAwait(false); } catch { }
             }
+            ct.ThrowIfCancellationRequested();
 
             return merged;
         }

@@ -33,9 +33,29 @@ namespace LlamaPulseNative
         private readonly HttpClient directHttp;
         private readonly HttpClient proxyHttp;
 
+        private sealed class QueuedDownloadTask
+        {
+            public string Id;
+            public string Source;
+            public string RepoId;
+            public string QuantName;
+            public List<HubDownloadFileSpec> Files;
+            public string ModelsRoot;
+        }
+
+        private const int MaxQueueLength = 20;
         private readonly object dlLock = new object();
+        private readonly List<QueuedDownloadTask> downloadQueue = new List<QueuedDownloadTask>();
         private CancellationTokenSource activeCts = null;
         private bool isDownloading = false;
+        private string lastTaskSource = "";
+        private string lastTaskRepoId = "";
+        private string lastTaskQuantName = "";
+        private List<HubDownloadFileSpec> lastTaskRequestedFiles = null;
+        private string lastTaskTargetDir = "";
+        private int lastPct = 0;
+        private long lastReceivedBytes = 0;
+        private long lastTotalBytes = 0;
         private Dictionary<string, object> lastStatus = new Dictionary<string, object>(StringComparer.Ordinal)
         {
             { "state", "idle" },
@@ -174,19 +194,89 @@ namespace LlamaPulseNative
             throw new Exception("无法完成模型源请求");
         }
 
+        private static readonly HashSet<string> ReservedWindowsNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "CON", "PRN", "AUX", "NUL",
+            "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+            "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+        };
+
+        private const int MaxDownloadFileCount = 32;
+        private const long MaxTotalDownloadBytes = 256L * 1024 * 1024 * 1024;
+        private const long MaxSingleUnknownFileBytes = 64L * 1024 * 1024 * 1024;
+        private const long DiskSpaceReserveBytes = 256L * 1024 * 1024;
+
+        private static bool IsReservedWindowsName(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name)) return true;
+            string s = name.Trim().TrimEnd('.', ' ');
+            if (string.IsNullOrEmpty(s)) return true;
+            int dot = s.IndexOf('.');
+            string stem = dot > 0 ? s.Substring(0, dot) : s;
+            return ReservedWindowsNames.Contains(stem);
+        }
+
+        private static bool ContainsReparsePointInChain(string targetDir, string stopAtRoot)
+        {
+            try
+            {
+                string rootFull = Path.GetFullPath(stopAtRoot).TrimEnd(Path.DirectorySeparatorChar);
+                string cur = Path.GetFullPath(targetDir).TrimEnd(Path.DirectorySeparatorChar);
+                while (!string.IsNullOrEmpty(cur))
+                {
+                    if (Directory.Exists(cur) || File.Exists(cur))
+                    {
+                        var attrs = File.GetAttributes(cur);
+                        if ((attrs & FileAttributes.ReparsePoint) != 0) return true;
+                    }
+                    if (string.Equals(cur, rootFull, StringComparison.OrdinalIgnoreCase)) break;
+                    string parent = Path.GetDirectoryName(cur);
+                    if (string.IsNullOrEmpty(parent) || string.Equals(parent, cur, StringComparison.OrdinalIgnoreCase)) break;
+                    cur = parent.TrimEnd(Path.DirectorySeparatorChar);
+                }
+            }
+            catch
+            {
+                return true;
+            }
+            return false;
+        }
+
+        private static string ComputeFileSha256Hex(string filePath, CancellationToken ct)
+        {
+            using (var sha = SHA256.Create())
+            using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read, 1024 * 1024, false))
+            {
+                byte[] buf = new byte[1024 * 1024];
+                while (true)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    int n = fs.Read(buf, 0, buf.Length);
+                    if (n <= 0) break;
+                    sha.TransformBlock(buf, 0, n, null, 0);
+                }
+                sha.TransformFinalBlock(new byte[0], 0, 0);
+                return BitConverter.ToString(sha.Hash).Replace("-", "").ToLowerInvariant();
+            }
+        }
+
         private static async Task<string> ReadStringWithLimitAsync(HttpContent content, int maxBytes, CancellationToken ct)
         {
             using (var stream = await content.ReadAsStreamAsync().ConfigureAwait(false))
             using (var ms = new MemoryStream())
             {
                 byte[] buf = new byte[16384];
-                int remaining = maxBytes;
-                while (remaining > 0)
+                long total = 0;
+                while (true)
                 {
-                    int n = await stream.ReadAsync(buf, 0, Math.Min(buf.Length, remaining), ct).ConfigureAwait(false);
+                    int n = await stream.ReadAsync(buf, 0, buf.Length, ct).ConfigureAwait(false);
                     if (n <= 0) break;
+                    total += n;
+                    if (total > maxBytes)
+                    {
+                        throw new InvalidDataException("响应体超出安全大小上限");
+                    }
                     ms.Write(buf, 0, n);
-                    remaining -= n;
                 }
                 return Encoding.UTF8.GetString(ms.ToArray());
             }
@@ -195,8 +285,13 @@ namespace LlamaPulseNative
         public static bool IsValidRepoId(string repoId)
         {
             if (string.IsNullOrWhiteSpace(repoId)) return false;
-            if (repoId.Contains("..")) return false;
-            return RepoIdRegex.IsMatch(repoId.Trim());
+            string trimmed = repoId.Trim();
+            if (trimmed.Contains("..")) return false;
+            if (!RepoIdRegex.IsMatch(trimmed)) return false;
+            string[] parts = trimmed.Split('/');
+            if (parts.Length != 2) return false;
+            if (IsReservedWindowsName(parts[0]) || IsReservedWindowsName(parts[1])) return false;
+            return true;
         }
 
         private static string SanitizeSafeSegment(string seg)
@@ -427,9 +522,24 @@ namespace LlamaPulseNative
         {
             string low = (fileName ?? "").ToLowerInvariant();
             if (!low.EndsWith(".gguf")) return true;
-            if (low.StartsWith("imatrix") || low.Contains("imatrix")) return true;
-            if (low.Contains("engram")) return true;
-            if (low.StartsWith("mtp-") || low.Contains("/mtp-")) return true;
+            if (low.Contains("imatrix") || low.Contains("engram")) return true;
+            string baseName = Path.GetFileName(low);
+            if (baseName.StartsWith("mtp-") ||
+                baseName.StartsWith("dflash-") ||
+                baseName.StartsWith("dspark-") ||
+                baseName.StartsWith("eagle-") ||
+                baseName.StartsWith("draft-") ||
+                baseName.Contains("-dflash-") ||
+                baseName.Contains("-dspark-") ||
+                baseName.Contains("-draft.") ||
+                low.Contains("/mtp-") ||
+                low.Contains("/dflash-") ||
+                low.Contains("/dspark-") ||
+                low.Contains("/eagle-") ||
+                low.Contains("/draft-"))
+            {
+                return true;
+            }
             return false;
         }
 
@@ -617,12 +727,8 @@ namespace LlamaPulseNative
             };
         }
 
-        public async Task<Dictionary<string, object>> ListRepoFilesAsync(string source, string repoId, int gpuVramMiB, double ramTotalGB, string modelsRoot, CancellationToken ct)
+        private async Task<List<HubDownloadFileSpec>> FetchRawRepoFilesAsync(string src, string repoId, CancellationToken ct)
         {
-            string src = NormalizeSource(source);
-            if (!IsValidRepoId(repoId)) throw new Exception("无效的模型仓库 ID");
-            repoId = repoId.Trim();
-
             var rawFiles = new List<HubDownloadFileSpec>();
             var client = GetClientForSource(src);
 
@@ -708,13 +814,390 @@ namespace LlamaPulseNative
                     }
                 }
             }
+            return rawFiles;
+        }
 
+        public async Task<Dictionary<string, object>> ListRepoFilesAsync(string source, string repoId, int gpuVramMiB, double ramTotalGB, string modelsRoot, CancellationToken ct)
+        {
+            string src = NormalizeSource(source);
+            if (!IsValidRepoId(repoId)) throw new Exception("无效的模型仓库 ID");
+            repoId = repoId.Trim();
+
+            var rawFiles = await FetchRawRepoFilesAsync(src, repoId, ct).ConfigureAwait(false);
             return BuildRepoQuantPayload(src, repoId, rawFiles, gpuVramMiB, ramTotalGB, modelsRoot);
+        }
+
+        public bool IsDownloading
+        {
+            get { lock (dlLock) return isDownloading; }
+        }
+
+        private List<Dictionary<string, object>> BuildQueueSnapshotLocked()
+        {
+            var list = new List<Dictionary<string, object>>(downloadQueue.Count);
+            foreach (var item in downloadQueue)
+            {
+                list.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    { "id", item.Id },
+                    { "source", item.Source },
+                    { "repoId", item.RepoId },
+                    { "quantName", item.QuantName },
+                    { "fileCount", item.Files != null ? item.Files.Count : 0 }
+                });
+            }
+            return list;
         }
 
         public Dictionary<string, object> GetStatusSnapshot()
         {
-            lock (dlLock) return JsonHelper.CloneDict(lastStatus);
+            lock (dlLock)
+            {
+                var snap = JsonHelper.CloneDict(lastStatus);
+                snap["queue"] = BuildQueueSnapshotLocked();
+                return snap;
+            }
+        }
+
+        public Dictionary<string, object> EnqueueDownload(string source, string repoId, string quantName, List<HubDownloadFileSpec> requestedFiles, string modelsRoot, out bool shouldStartNow)
+        {
+            string src = NormalizeSource(source);
+            if (!IsValidRepoId(repoId)) throw new Exception("无效的模型仓库 ID");
+            if (requestedFiles == null || requestedFiles.Count == 0) throw new Exception("下载文件列表为空");
+            if (requestedFiles.Count > MaxDownloadFileCount) throw new Exception("单次下载文件数量超出上限");
+            if (string.IsNullOrWhiteSpace(modelsRoot)) throw new Exception("尚未配置本地模型目录");
+
+            var cloned = new List<HubDownloadFileSpec>();
+            foreach (var rf in requestedFiles)
+            {
+                if (rf == null || string.IsNullOrWhiteSpace(rf.Name)) continue;
+                cloned.Add(new HubDownloadFileSpec { Name = Path.GetFileName(rf.Name.Trim()), IsMmproj = rf.IsMmproj });
+            }
+            if (cloned.Count == 0) throw new Exception("下载文件列表为空");
+
+            string cleanRepo = repoId.Trim();
+            string cleanQuant = quantName ?? "";
+            Dictionary<string, object> broadcastPayload = null;
+            List<Dictionary<string, object>> qSnap;
+            bool alreadyQueued = false;
+
+            lock (dlLock)
+            {
+                if (!isDownloading)
+                {
+                    shouldStartNow = true;
+                    return new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        { "ok", true },
+                        { "queued", false },
+                        { "queue", BuildQueueSnapshotLocked() }
+                    };
+                }
+
+                shouldStartNow = false;
+                if (string.Equals(lastTaskRepoId, cleanRepo, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(lastTaskQuantName, cleanQuant, StringComparison.OrdinalIgnoreCase))
+                {
+                    alreadyQueued = true;
+                }
+                else
+                {
+                    foreach (var exItem in downloadQueue)
+                    {
+                        if (string.Equals(exItem.RepoId, cleanRepo, StringComparison.OrdinalIgnoreCase) &&
+                            string.Equals(exItem.QuantName, cleanQuant, StringComparison.OrdinalIgnoreCase))
+                        {
+                            alreadyQueued = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (!alreadyQueued)
+                {
+                    if (downloadQueue.Count >= MaxQueueLength)
+                    {
+                        throw new Exception("下载队列已满（最多 20 项）");
+                    }
+                    downloadQueue.Add(new QueuedDownloadTask
+                    {
+                        Id = "q_" + Guid.NewGuid().ToString("N").Substring(0, 8),
+                        Source = src,
+                        RepoId = cleanRepo,
+                        QuantName = cleanQuant,
+                        Files = cloned,
+                        ModelsRoot = modelsRoot
+                    });
+                }
+
+                qSnap = BuildQueueSnapshotLocked();
+                lastStatus["queue"] = qSnap;
+                broadcastPayload = JsonHelper.CloneDict(lastStatus);
+            }
+
+            if (broadcastPayload != null)
+            {
+                broadcastFn("model_download", broadcastPayload);
+            }
+            if (!alreadyQueued)
+            {
+                engine.PushLog(string.Format("[ModelHub] 已加入顺序下载队列: {0} ({1})", cleanRepo, cleanQuant), "stdout");
+            }
+            return new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                { "ok", true },
+                { "queued", true },
+                { "alreadyQueued", alreadyQueued },
+                { "queue", qSnap }
+            };
+        }
+
+        public Dictionary<string, object> RemoveFromQueue(string queueId)
+        {
+            Dictionary<string, object> broadcastPayload;
+            List<Dictionary<string, object>> qSnap;
+            lock (dlLock)
+            {
+                if (string.Equals(queueId, "*", StringComparison.Ordinal))
+                {
+                    downloadQueue.Clear();
+                }
+                else if (!string.IsNullOrEmpty(queueId))
+                {
+                    downloadQueue.RemoveAll(q => string.Equals(q.Id, queueId, StringComparison.Ordinal));
+                }
+                qSnap = BuildQueueSnapshotLocked();
+                lastStatus["queue"] = qSnap;
+                broadcastPayload = JsonHelper.CloneDict(lastStatus);
+            }
+            broadcastFn("model_download", broadcastPayload);
+            return new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                { "ok", true },
+                { "queue", qSnap }
+            };
+        }
+
+        public bool TryDequeueNextTask(out string source, out string repoId, out string quantName, out List<HubDownloadFileSpec> files, out string modelsRoot)
+        {
+            lock (dlLock)
+            {
+                if (isDownloading || downloadQueue.Count == 0)
+                {
+                    source = "";
+                    repoId = "";
+                    quantName = "";
+                    files = null;
+                    modelsRoot = "";
+                    return false;
+                }
+                var next = downloadQueue[0];
+                downloadQueue.RemoveAt(0);
+                source = next.Source;
+                repoId = next.RepoId;
+                quantName = next.QuantName;
+                files = next.Files;
+                modelsRoot = next.ModelsRoot;
+                return true;
+            }
+        }
+
+        private bool HasPartialFilesInDir(string dir, List<HubDownloadFileSpec> reqFiles)
+        {
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return false;
+            try
+            {
+                if (reqFiles != null && reqFiles.Count > 0)
+                {
+                    foreach (var rf in reqFiles)
+                    {
+                        if (rf == null || string.IsNullOrWhiteSpace(rf.Name)) continue;
+                        string sn = SanitizeSafeSegment(Path.GetFileName(rf.Name));
+                        if (File.Exists(Path.Combine(dir, sn + ".part"))) return true;
+                    }
+                }
+                string[] parts = Directory.GetFiles(dir, "*.gguf.part");
+                return parts != null && parts.Length > 0;
+            }
+            catch { return false; }
+        }
+
+        public bool TryGetLastDownloadTask(out string source, out string repoId, out string quantName, out List<HubDownloadFileSpec> files)
+        {
+            lock (dlLock)
+            {
+                source = lastTaskSource;
+                repoId = lastTaskRepoId;
+                quantName = lastTaskQuantName;
+                files = new List<HubDownloadFileSpec>();
+                if (isDownloading || string.IsNullOrEmpty(lastTaskRepoId) || lastTaskRequestedFiles == null || lastTaskRequestedFiles.Count == 0)
+                {
+                    return false;
+                }
+                foreach (var rf in lastTaskRequestedFiles)
+                {
+                    files.Add(new HubDownloadFileSpec { Name = rf.Name, IsMmproj = rf.IsMmproj });
+                }
+                return true;
+            }
+        }
+
+        private static void CleanupEmptyParentDirs(string startDir, string rootDir)
+        {
+            try
+            {
+                string rootFull = Path.GetFullPath(rootDir).TrimEnd(Path.DirectorySeparatorChar);
+                string cur = Path.GetFullPath(startDir).TrimEnd(Path.DirectorySeparatorChar);
+                while (!string.IsNullOrEmpty(cur) && !string.Equals(cur, rootFull, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!cur.StartsWith(rootFull + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) break;
+                    if (!Directory.Exists(cur)) break;
+                    if (Directory.GetFileSystemEntries(cur).Length > 0) break;
+                    Directory.Delete(cur, false);
+                    string parent = Path.GetDirectoryName(cur);
+                    if (string.IsNullOrEmpty(parent) || string.Equals(parent, cur, StringComparison.OrdinalIgnoreCase)) break;
+                    cur = parent.TrimEnd(Path.DirectorySeparatorChar);
+                }
+            }
+            catch { }
+        }
+
+        public Dictionary<string, object> DiscardPartialFiles(string modelsRoot, string specificPartPath)
+        {
+            string taskDir;
+            List<HubDownloadFileSpec> taskFiles;
+            lock (dlLock)
+            {
+                if (isDownloading) throw new Exception("正在下载中，请先点击暂停后再删除已下载部分");
+                taskDir = lastTaskTargetDir;
+                taskFiles = lastTaskRequestedFiles;
+            }
+
+            if (string.IsNullOrWhiteSpace(modelsRoot) || !Directory.Exists(modelsRoot))
+            {
+                throw new Exception("模型目录未配置或不存在");
+            }
+
+            string resolvedRoot = Path.GetFullPath(modelsRoot.Trim());
+            string rootPrefix = resolvedRoot.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            int deletedCount = 0;
+            long freedBytes = 0;
+            bool resetCard = false;
+
+            if (!string.IsNullOrWhiteSpace(specificPartPath))
+            {
+                string full = Path.GetFullPath(specificPartPath.Trim());
+                if (!full.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase) ||
+                    !full.EndsWith(".gguf.part", StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new Exception("仅允许删除模型目录内的 .gguf.part 断点文件");
+                }
+                string parentDir = Path.GetDirectoryName(full);
+                if (ContainsReparsePointInChain(parentDir, resolvedRoot))
+                {
+                    throw new Exception("目标路径包含不安全的符号链接或联接点");
+                }
+                if (File.Exists(full))
+                {
+                    try { freedBytes += new FileInfo(full).Length; } catch { }
+                    File.Delete(full);
+                    deletedCount++;
+                }
+                if (!string.IsNullOrEmpty(parentDir))
+                {
+                    CleanupEmptyParentDirs(parentDir, resolvedRoot);
+                    if (!string.IsNullOrEmpty(taskDir) &&
+                        string.Equals(parentDir.TrimEnd('\\'), taskDir.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase) &&
+                        !HasPartialFilesInDir(taskDir, taskFiles))
+                    {
+                        resetCard = true;
+                    }
+                }
+            }
+            else
+            {
+                if (!string.IsNullOrEmpty(taskDir))
+                {
+                    string resolvedTask = Path.GetFullPath(taskDir);
+                    if (!resolvedTask.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new Exception("目标模型目录越界");
+                    }
+                    if (Directory.Exists(resolvedTask))
+                    {
+                        if (ContainsReparsePointInChain(resolvedTask, resolvedRoot))
+                        {
+                            throw new Exception("目标目录包含不安全的符号链接或联接点");
+                        }
+                        var toDelete = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        if (taskFiles != null)
+                        {
+                            foreach (var rf in taskFiles)
+                            {
+                                if (rf == null || string.IsNullOrWhiteSpace(rf.Name)) continue;
+                                string sn = SanitizeSafeSegment(Path.GetFileName(rf.Name));
+                                string pp = Path.Combine(resolvedTask, sn + ".part");
+                                if (File.Exists(pp)) toDelete.Add(pp);
+                            }
+                        }
+                        try
+                        {
+                            foreach (string pf in Directory.GetFiles(resolvedTask, "*.gguf.part"))
+                            {
+                                toDelete.Add(pf);
+                            }
+                        }
+                        catch { }
+                        foreach (string fp in toDelete)
+                        {
+                            try
+                            {
+                                freedBytes += new FileInfo(fp).Length;
+                                File.Delete(fp);
+                                deletedCount++;
+                            }
+                            catch { }
+                        }
+                        CleanupEmptyParentDirs(resolvedTask, resolvedRoot);
+                    }
+                }
+                resetCard = true;
+            }
+
+            if (resetCard)
+            {
+                List<Dictionary<string, object>> qSnap;
+                Dictionary<string, object> idlePayload;
+                lock (dlLock)
+                {
+                    qSnap = BuildQueueSnapshotLocked();
+                    idlePayload = new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        { "state", "idle" },
+                        { "pct", 0 },
+                        { "message", "" },
+                        { "queue", qSnap }
+                    };
+                    lastTaskRequestedFiles = null;
+                    lastTaskTargetDir = "";
+                    lastTaskRepoId = "";
+                    lastTaskQuantName = "";
+                    lastPct = 0;
+                    lastReceivedBytes = 0;
+                    lastTotalBytes = 0;
+                    lastStatus = idlePayload;
+                }
+                broadcastFn("model_download", idlePayload);
+            }
+
+            engine.PushLog(string.Format("[ModelHub] 已清理 {0} 个未完成断点文件，释放 {1:F2} GB", deletedCount, freedBytes / 1073741824.0), "stdout");
+            return new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                { "ok", true },
+                { "deletedCount", deletedCount },
+                { "freedBytes", freedBytes },
+                { "freedGB", Math.Round(freedBytes / 1073741824.0 * 100.0) / 100.0 }
+            };
         }
 
         private void EmitStatus(
@@ -733,6 +1216,29 @@ namespace LlamaPulseNative
             int etaSec,
             string targetDir)
         {
+            bool canResume;
+            bool hasPartial;
+            List<Dictionary<string, object>> qSnap;
+            lock (dlLock)
+            {
+                if (state == "downloading")
+                {
+                    if (pct > 0 || receivedBytes > 0)
+                    {
+                        lastPct = pct;
+                        lastReceivedBytes = receivedBytes;
+                        lastTotalBytes = totalBytes;
+                    }
+                }
+                canResume = (state == "cancelled" || state == "error") &&
+                            !string.IsNullOrEmpty(repoId) &&
+                            lastTaskRequestedFiles != null &&
+                            lastTaskRequestedFiles.Count > 0;
+                hasPartial = (state == "cancelled" || state == "error") &&
+                             HasPartialFilesInDir(targetDir, lastTaskRequestedFiles);
+                qSnap = BuildQueueSnapshotLocked();
+            }
+
             var payload = new Dictionary<string, object>(StringComparer.Ordinal)
             {
                 { "state", state },
@@ -748,7 +1254,10 @@ namespace LlamaPulseNative
                 { "totalBytes", totalBytes },
                 { "speedMBps", Math.Round(speedMBps * 100.0) / 100.0 },
                 { "etaSec", etaSec },
-                { "targetDir", targetDir }
+                { "targetDir", targetDir },
+                { "canResume", canResume },
+                { "hasPartial", hasPartial },
+                { "queue", qSnap }
             };
             lock (dlLock) lastStatus = payload;
             broadcastFn("model_download", payload);
@@ -764,12 +1273,20 @@ namespace LlamaPulseNative
             }
         }
 
-        public async Task StartDownloadAsync(string source, string repoId, string quantName, List<HubDownloadFileSpec> files, string modelsRoot)
+        public async Task StartDownloadAsync(string source, string repoId, string quantName, List<HubDownloadFileSpec> requestedFiles, string modelsRoot)
         {
             string src = NormalizeSource(source);
             if (!IsValidRepoId(repoId)) throw new Exception("无效的模型仓库 ID");
-            if (files == null || files.Count == 0) throw new Exception("下载文件列表为空");
+            if (requestedFiles == null || requestedFiles.Count == 0) throw new Exception("下载文件列表为空");
+            if (requestedFiles.Count > MaxDownloadFileCount) throw new Exception("单次下载文件数量超出上限");
             if (string.IsNullOrWhiteSpace(modelsRoot)) throw new Exception("尚未配置本地模型目录");
+
+            var clonedReq = new List<HubDownloadFileSpec>();
+            foreach (var rf in requestedFiles)
+            {
+                if (rf == null || string.IsNullOrWhiteSpace(rf.Name)) continue;
+                clonedReq.Add(new HubDownloadFileSpec { Name = Path.GetFileName(rf.Name.Trim()), IsMmproj = rf.IsMmproj });
+            }
 
             CancellationTokenSource cts;
             lock (dlLock)
@@ -778,29 +1295,134 @@ namespace LlamaPulseNative
                 isDownloading = true;
                 activeCts = new CancellationTokenSource();
                 cts = activeCts;
+                lastTaskSource = src;
+                lastTaskRepoId = repoId.Trim();
+                lastTaskQuantName = quantName ?? "";
+                lastTaskRequestedFiles = clonedReq;
+                lastTaskTargetDir = "";
+                lastPct = 0;
+                lastReceivedBytes = 0;
+                lastTotalBytes = 0;
             }
 
-            string[] rp = repoId.Trim().Split('/');
-            string safeOrg = SanitizeSafeSegment(rp[0]);
-            string safeRepo = SanitizeSafeSegment(rp[1]);
-            string resolvedRoot = Path.GetFullPath(modelsRoot.Trim());
-            string targetDir = Path.GetFullPath(Path.Combine(resolvedRoot, safeOrg, safeRepo));
-            string rootPrefix = resolvedRoot.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
-
-            if (!targetDir.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
-            {
-                lock (dlLock) { isDownloading = false; activeCts = null; }
-                cts.Dispose();
-                throw new Exception("目标模型目录越界");
-            }
+            string targetDir = "";
+            int totalFileCount = requestedFiles.Count;
+            bool completedNormally = false;
 
             try
             {
-                Directory.CreateDirectory(targetDir);
-                var client = GetClientForSource(src);
+                string[] rp = repoId.Trim().Split('/');
+                string safeOrg = SanitizeSafeSegment(rp[0]);
+                string safeRepo = SanitizeSafeSegment(rp[1]);
+                if (IsReservedWindowsName(safeOrg) || IsReservedWindowsName(safeRepo))
+                {
+                    throw new Exception("仓库路径包含系统保留名称");
+                }
+                string resolvedRoot = Path.GetFullPath(modelsRoot.Trim());
+                targetDir = Path.GetFullPath(Path.Combine(resolvedRoot, safeOrg, safeRepo));
+                string rootPrefix = resolvedRoot.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+
+                if (!targetDir.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new Exception("目标模型目录越界");
+                }
+                if (ContainsReparsePointInChain(targetDir, resolvedRoot))
+                {
+                    throw new Exception("目标模型目录包含不安全的符号链接或联接点");
+                }
+                lock (dlLock) { lastTaskTargetDir = targetDir; }
+
+                // H1: Re-fetch authoritative repository manifest from upstream; never trust client URL/size/sha256
+                EmitStatus("downloading", "正在向模型源核对文件清单与校验信息...", 0, src, repoId, quantName, 0, totalFileCount, "", 0, 0, 0, -1, targetDir);
+                var rawManifest = await FetchRawRepoFilesAsync(src, repoId.Trim(), cts.Token).ConfigureAwait(false);
+                var manifestByName = new Dictionary<string, HubDownloadFileSpec>(StringComparer.OrdinalIgnoreCase);
+                foreach (var mf in rawManifest)
+                {
+                    if (mf == null || string.IsNullOrEmpty(mf.Name)) continue;
+                    string mfn = Path.GetFileName(mf.Name);
+                    if (!mfn.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!manifestByName.ContainsKey(mfn)) manifestByName[mfn] = mf;
+                }
+
+                var files = new List<HubDownloadFileSpec>();
+                var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var rf in requestedFiles)
+                {
+                    if (rf == null || string.IsNullOrWhiteSpace(rf.Name)) continue;
+                    string reqBase = Path.GetFileName(rf.Name.Trim());
+                    if (!reqBase.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new Exception("仅允许下载 .gguf 模型文件: " + reqBase);
+                    }
+                    if (!seenNames.Add(reqBase)) continue;
+                    HubDownloadFileSpec authSpec;
+                    if (!manifestByName.TryGetValue(reqBase, out authSpec))
+                    {
+                        throw new Exception("文件不在远端仓库官方清单中，已拒绝下载: " + reqBase);
+                    }
+                    files.Add(authSpec);
+                }
+
+                if (files.Count == 0) throw new Exception("未匹配到有效的 .gguf 下载文件");
+                totalFileCount = files.Count;
 
                 long grandTotal = 0;
-                foreach (var f in files) grandTotal += Math.Max(1, f.Size);
+                long requiredDownloadBytes = 0;
+                Directory.CreateDirectory(targetDir);
+                if (ContainsReparsePointInChain(targetDir, resolvedRoot))
+                {
+                    throw new Exception("目标模型目录包含不安全的符号链接或联接点");
+                }
+
+                foreach (var f in files)
+                {
+                    if (f.Size > 0)
+                    {
+                        grandTotal += f.Size;
+                        if (grandTotal > MaxTotalDownloadBytes) throw new Exception("总下载体积超出安全上限 (256 GB)");
+                        string safeN = SanitizeSafeSegment(Path.GetFileName(f.Name));
+                        string fp = Path.Combine(targetDir, safeN);
+                        string pp = fp + ".part";
+                        long have = 0;
+                        if (File.Exists(fp))
+                        {
+                            long fl = new FileInfo(fp).Length;
+                            if (fl == f.Size) have = f.Size;
+                        }
+                        else if (File.Exists(pp))
+                        {
+                            long pl = new FileInfo(pp).Length;
+                            if (pl <= f.Size) have = pl;
+                        }
+                        requiredDownloadBytes += Math.Max(0, f.Size - have);
+                    }
+                    else
+                    {
+                        grandTotal += 1;
+                    }
+                }
+
+                // Pre-check available disk space
+                try
+                {
+                    string driveRoot = Path.GetPathRoot(targetDir);
+                    if (!string.IsNullOrEmpty(driveRoot))
+                    {
+                        long freeBytes = new DriveInfo(driveRoot).AvailableFreeSpace;
+                        long needed = requiredDownloadBytes + DiskSpaceReserveBytes;
+                        if (freeBytes < needed)
+                        {
+                            throw new Exception(string.Format("目标磁盘剩余空间不足（可用 {0:F2} GB，至少需要 {1:F2} GB）",
+                                freeBytes / (1024.0 * 1024.0 * 1024.0), needed / (1024.0 * 1024.0 * 1024.0)));
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    if (ex.Message != null && ex.Message.Contains("剩余空间不足")) throw;
+                }
+
+                var client = GetClientForSource(src);
                 long grandDoneBefore = 0;
 
                 for (int i = 0; i < files.Count; i++)
@@ -808,8 +1430,10 @@ namespace LlamaPulseNative
                     cts.Token.ThrowIfCancellationRequested();
                     var f = files[i];
                     string safeName = SanitizeSafeSegment(Path.GetFileName(f.Name));
+                    if (IsReservedWindowsName(safeName)) throw new Exception("非法文件名: " + safeName);
                     string finalPath = Path.Combine(targetDir, safeName);
                     string partPath = finalPath + ".part";
+                    bool hasExpectedSha = !string.IsNullOrEmpty(f.Sha256) && f.Sha256.Length == 64;
 
                     Uri dlUri;
                     if (!Uri.TryCreate(f.Url, UriKind.Absolute, out dlUri) || !IsAllowedModelHost(src, dlUri))
@@ -817,15 +1441,33 @@ namespace LlamaPulseNative
                         throw new Exception("拒绝从非授权域名下载模型文件: " + safeName);
                     }
 
-                    // Skip already completed file
+                    // H2: Verify existing complete file SHA-256 instead of blindly trusting size
                     if (File.Exists(finalPath))
                     {
                         long existLen = new FileInfo(finalPath).Length;
                         if (f.Size <= 0 || existLen == f.Size)
                         {
-                            grandDoneBefore += Math.Max(f.Size, existLen);
-                            engine.PushLog("[ModelHub] 文件已存在且完整，跳过: " + safeName, "stdout");
-                            continue;
+                            if (hasExpectedSha)
+                            {
+                                EmitStatus("downloading", string.Format("正在校验已存在文件 ({0}/{1}) {2}...", i + 1, files.Count, safeName),
+                                    (int)Math.Min(99, Math.Round(grandDoneBefore / (double)Math.Max(1, grandTotal) * 100.0)),
+                                    src, repoId, quantName, i + 1, files.Count, safeName, grandDoneBefore, grandTotal, 0, -1, targetDir);
+                                string existSha = ComputeFileSha256Hex(finalPath, cts.Token);
+                                if (string.Equals(existSha, f.Sha256, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    grandDoneBefore += Math.Max(f.Size, existLen);
+                                    engine.PushLog("[ModelHub] 文件已存在且 SHA-256 校验通过，跳过: " + safeName, "stdout");
+                                    continue;
+                                }
+                                engine.PushLog("[ModelHub] 已存在文件 SHA-256 不匹配，删除并重新下载: " + safeName, "warn");
+                                File.Delete(finalPath);
+                            }
+                            else
+                            {
+                                grandDoneBefore += Math.Max(f.Size, existLen);
+                                engine.PushLog("[ModelHub] 文件已存在且大小一致，跳过: " + safeName, "stdout");
+                                continue;
+                            }
                         }
                     }
 
@@ -835,11 +1477,27 @@ namespace LlamaPulseNative
                         long partLen = new FileInfo(partPath).Length;
                         if (f.Size > 0 && partLen == f.Size)
                         {
-                            File.Move(partPath, finalPath);
-                            grandDoneBefore += partLen;
-                            continue;
+                            bool partOk = true;
+                            if (hasExpectedSha)
+                            {
+                                EmitStatus("downloading", string.Format("正在校验断点文件 ({0}/{1}) {2}...", i + 1, files.Count, safeName),
+                                    (int)Math.Min(99, Math.Round((grandDoneBefore + partLen) / (double)Math.Max(1, grandTotal) * 100.0)),
+                                    src, repoId, quantName, i + 1, files.Count, safeName, grandDoneBefore + partLen, grandTotal, 0, -1, targetDir);
+                                string partSha = ComputeFileSha256Hex(partPath, cts.Token);
+                                partOk = string.Equals(partSha, f.Sha256, StringComparison.OrdinalIgnoreCase);
+                            }
+                            if (partOk)
+                            {
+                                if (File.Exists(finalPath)) File.Delete(finalPath);
+                                File.Move(partPath, finalPath);
+                                grandDoneBefore += partLen;
+                                engine.PushLog("[ModelHub] 断点文件已完成并通过校验: " + safeName, "stdout");
+                                continue;
+                            }
+                            engine.PushLog("[ModelHub] 断点文件 SHA-256 不匹配，删除并重新下载: " + safeName, "warn");
+                            File.Delete(partPath);
                         }
-                        if (partLen > 0 && (f.Size <= 0 || partLen < f.Size))
+                        else if (partLen > 0 && (f.Size <= 0 || partLen < f.Size))
                         {
                             resumeOffset = partLen;
                         }
@@ -866,16 +1524,39 @@ namespace LlamaPulseNative
                     {
                         resp.EnsureSuccessStatusCode();
                         bool isAppend = resumeOffset > 0 && resp.StatusCode == HttpStatusCode.PartialContent;
-                        if (!isAppend) resumeOffset = 0;
+                        if (isAppend)
+                        {
+                            // H2: Strictly validate Content-Range header before appending to .part
+                            var cr = resp.Content.Headers.ContentRange;
+                            bool rangeValid = cr != null && cr.HasRange && cr.From.HasValue && cr.From.Value == resumeOffset;
+                            if (rangeValid && f.Size > 0 && cr.HasLength && cr.Length.HasValue && cr.Length.Value != f.Size)
+                            {
+                                rangeValid = false;
+                            }
+                            if (!rangeValid)
+                            {
+                                try { File.Delete(partPath); } catch { }
+                                throw new Exception("服务器返回的 Content-Range 起始偏移或总长不匹配，已删除异常断点文件: " + safeName);
+                            }
+                        }
+                        else
+                        {
+                            resumeOffset = 0;
+                        }
 
                         long fileExpected = f.Size;
                         if (fileExpected <= 0 && resp.Content.Headers.ContentLength.HasValue)
                         {
                             fileExpected = resumeOffset + resp.Content.Headers.ContentLength.Value;
                         }
+                        long maxAllowedThisFile = fileExpected > 0 ? fileExpected : MaxSingleUnknownFileBytes;
+                        if (maxAllowedThisFile > MaxSingleUnknownFileBytes && f.Size <= 0)
+                        {
+                            throw new Exception("未知大小文件超过单文件安全上限: " + safeName);
+                        }
                         if (fileExpected > grandTotal) grandTotal = grandDoneBefore + fileExpected;
 
-                        bool verifyStreamSha = !isAppend && !string.IsNullOrEmpty(f.Sha256) && f.Sha256.Length == 64;
+                        bool verifyStreamSha = !isAppend && hasExpectedSha;
                         using (var sha = verifyStreamSha ? SHA256.Create() : null)
                         using (var netStream = await resp.Content.ReadAsStreamAsync().ConfigureAwait(false))
                         using (var fs = new FileStream(partPath, isAppend ? FileMode.Append : FileMode.Create, FileAccess.Write, FileShare.None, 65536, true))
@@ -890,6 +1571,10 @@ namespace LlamaPulseNative
                             {
                                 int n = await netStream.ReadAsync(buf, 0, buf.Length, cts.Token).ConfigureAwait(false);
                                 if (n <= 0) break;
+                                if (fileRec + n > maxAllowedThisFile)
+                                {
+                                    throw new Exception("下载字节数超出预期上限，已中止: " + safeName);
+                                }
                                 if (sha != null) sha.TransformBlock(buf, 0, n, null, 0);
                                 await fs.WriteAsync(buf, 0, n, cts.Token).ConfigureAwait(false);
                                 fileRec += n;
@@ -935,6 +1620,21 @@ namespace LlamaPulseNative
                             }
                         }
 
+                        // H2: Always verify full-file SHA-256 after a resumed download completes
+                        if (isAppend && hasExpectedSha)
+                        {
+                            EmitStatus("downloading", string.Format("续传完成，正在校验完整 SHA-256 ({0}/{1}) {2}...", i + 1, files.Count, safeName),
+                                99, src, repoId, quantName, i + 1, files.Count, safeName,
+                                grandDoneBefore + fileExpected, grandTotal, 0, -1, targetDir);
+                            string fullHex = ComputeFileSha256Hex(partPath, cts.Token);
+                            if (!string.Equals(fullHex, f.Sha256, StringComparison.OrdinalIgnoreCase))
+                            {
+                                try { File.Delete(partPath); } catch { }
+                                throw new Exception("续传文件完整 SHA-256 校验失败，已清理损坏分片: " + safeName);
+                            }
+                            engine.PushLog(string.Format("[ModelHub] 续传完整 SHA-256 校验通过: {0} ({1}...)", safeName, fullHex.Substring(0, 12)), "stdout");
+                        }
+
                         if (File.Exists(finalPath)) File.Delete(finalPath);
                         File.Move(partPath, finalPath);
                         grandDoneBefore += fileExpected > 0 ? fileExpected : f.Size;
@@ -950,16 +1650,23 @@ namespace LlamaPulseNative
                 });
                 engine.PushLog(string.Format("[ModelHub] 模型下载完成: {0} ({1}) -> {2}", repoId, quantName, targetDir), "stdout");
                 EmitStatus("done", string.Format("下载完成！已自动识别 {0} · 可直接在输入框左下角切换使用", quantName), 100, src, repoId, quantName, files.Count, files.Count, "", grandTotal, grandTotal, 0, 0, targetDir);
+                completedNormally = true;
             }
             catch (OperationCanceledException)
             {
+                int savedPct;
+                long savedRec, savedTot;
+                lock (dlLock) { savedPct = lastPct; savedRec = lastReceivedBytes; savedTot = lastTotalBytes; }
                 engine.PushLog("[ModelHub] 已暂停下载（已保留 .part 断点文件，下次可继续下载）", "warn");
-                EmitStatus("cancelled", "已暂停下载 · 已保留断点，随时可续传", 0, src, repoId, quantName, 0, files.Count, "", 0, 0, 0, -1, targetDir);
+                EmitStatus("cancelled", "已暂停下载 · 已保留断点，随时可续传或清理", savedPct, src, repoId, quantName, 0, totalFileCount, "", savedRec, savedTot, 0, -1, targetDir);
             }
             catch (Exception ex)
             {
+                int savedPct;
+                long savedRec, savedTot;
+                lock (dlLock) { savedPct = lastPct; savedRec = lastReceivedBytes; savedTot = lastTotalBytes; }
                 engine.PushLog("[ModelHub] 模型下载失败: " + ex.Message, "error");
-                EmitStatus("error", "下载失败: " + ex.Message, 0, src, repoId, quantName, 0, files.Count, "", 0, 0, 0, -1, targetDir);
+                EmitStatus("error", "下载失败: " + ex.Message, savedPct, src, repoId, quantName, 0, totalFileCount, "", savedRec, savedTot, 0, -1, targetDir);
             }
             finally
             {
@@ -969,6 +1676,26 @@ namespace LlamaPulseNative
                     if (activeCts == cts) activeCts = null;
                 }
                 try { cts.Dispose(); } catch { }
+
+                if (completedNormally)
+                {
+                    string ns, nr, nq, nm;
+                    List<HubDownloadFileSpec> nf;
+                    if (TryDequeueNextTask(out ns, out nr, out nq, out nf, out nm))
+                    {
+                        var _next = Task.Run(async () =>
+                        {
+                            try
+                            {
+                                await StartDownloadAsync(ns, nr, nq, nf, nm).ConfigureAwait(false);
+                            }
+                            catch (Exception qex)
+                            {
+                                engine.PushLog("[ModelHub] 队列续下异常: " + qex.Message, "stderr");
+                            }
+                        });
+                    }
+                }
             }
         }
 

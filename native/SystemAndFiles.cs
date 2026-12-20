@@ -346,15 +346,17 @@ namespace LlamaPulseNative
                     {
                         var fi = entry as FileInfo;
                         if (fi == null || !fi.Name.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase)) continue;
-                        if (Regex.IsMatch(fi.Name, @"^(mmproj|.*imatrix|.*engram)", RegexOptions.IgnoreCase)) continue;
+                        if (Regex.IsMatch(fi.Name, @"^(mmproj|dflash-|dspark-|eagle-|draft-|mtp-|.*imatrix|.*engram)", RegexOptions.IgnoreCase)) continue;
 
                         long totalBytes = 0;
+                        int shardCount = 1;
                         var shardMatch = Regex.Match(fi.Name, @"-(\d{5})-of-(\d{5})\.gguf$", RegexOptions.IgnoreCase);
                         if (shardMatch.Success)
                         {
                             int idx = int.Parse(shardMatch.Groups[1].Value);
                             if (idx != 1) continue;
                             int totalShards = int.Parse(shardMatch.Groups[2].Value);
+                            shardCount = totalShards;
                             string prefix = Regex.Replace(fi.Name, @"-\d{5}-of-\d{5}\.gguf$", "", RegexOptions.IgnoreCase);
                             for (int s = 1; s <= totalShards; s++)
                             {
@@ -385,6 +387,26 @@ namespace LlamaPulseNative
                             catch { }
                         }
 
+                        double mmprojSizeGB = 0;
+                        string mmprojName = "";
+                        if (!string.IsNullOrEmpty(detectedMmproj) && File.Exists(detectedMmproj))
+                        {
+                            mmprojName = Path.GetFileName(detectedMmproj);
+                            try { mmprojSizeGB = Math.Round((new FileInfo(detectedMmproj).Length / 1073741824.0) * 100.0) / 100.0; } catch { }
+                        }
+
+                        string folderRel = "";
+                        try
+                        {
+                            string rootPrefix = Path.GetFullPath(rootDir).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                            string dirFull = Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar);
+                            if (dirFull.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
+                            {
+                                folderRel = dirFull.Substring(rootPrefix.Length).Replace('\\', '/');
+                            }
+                        }
+                        catch { }
+
                         string cleanName = Regex.Replace(fi.Name, @"-00001-of-\d{5}\.gguf$", "", RegexOptions.IgnoreCase);
                         cleanName = Regex.Replace(cleanName, @"\.gguf$", "", RegexOptions.IgnoreCase);
 
@@ -392,8 +414,13 @@ namespace LlamaPulseNative
                         {
                             { "name", cleanName },
                             { "path", fi.FullName },
+                            { "sizeBytes", totalBytes },
                             { "sizeGB", Math.Round((totalBytes / (1024.0 * 1024.0 * 1024.0)) * 100.0) / 100.0 },
-                            { "mmprojPath", detectedMmproj }
+                            { "shardCount", shardCount },
+                            { "folderRel", folderRel },
+                            { "mmprojPath", detectedMmproj },
+                            { "mmprojName", mmprojName },
+                            { "mmprojSizeGB", mmprojSizeGB }
                         });
                     }
                 }
@@ -401,6 +428,202 @@ namespace LlamaPulseNative
 
             walk(rootDir, 0);
             return results;
+        }
+
+        public static List<Dictionary<string, object>> ScanPartialDownloads(string rootDir)
+        {
+            var results = new List<Dictionary<string, object>>();
+            if (string.IsNullOrWhiteSpace(rootDir) || !Directory.Exists(rootDir)) return results;
+            string rootPrefix = Path.GetFullPath(rootDir).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+
+            Action<string, int> walk = null;
+            walk = (dir, depth) =>
+            {
+                if (depth > 5) return;
+                FileSystemInfo[] entries;
+                try { entries = new DirectoryInfo(dir).GetFileSystemInfos(); }
+                catch { return; }
+
+                foreach (var entry in entries)
+                {
+                    if (IsReparsePoint(entry)) continue;
+                    if (entry is DirectoryInfo)
+                    {
+                        walk(entry.FullName, depth + 1);
+                    }
+                    else
+                    {
+                        var fi = entry as FileInfo;
+                        if (fi == null || !fi.Name.EndsWith(".gguf.part", StringComparison.OrdinalIgnoreCase)) continue;
+                        long len = 0;
+                        DateTime lw = DateTime.MinValue;
+                        try { len = fi.Length; lw = fi.LastWriteTime; } catch { }
+                        string rel = fi.FullName;
+                        if (rel.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
+                        {
+                            rel = rel.Substring(rootPrefix.Length).Replace('\\', '/');
+                        }
+                        results.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            { "name", fi.Name },
+                            { "path", fi.FullName },
+                            { "relPath", rel },
+                            { "sizeBytes", len },
+                            { "sizeGB", Math.Round((len / 1073741824.0) * 100.0) / 100.0 },
+                            { "lastWrite", lw != DateTime.MinValue ? lw.ToString("yyyy-MM-dd HH:mm") : "" }
+                        });
+                    }
+                }
+            };
+
+            walk(rootDir, 0);
+            results.Sort((a, b) => string.Compare(JsonHelper.GetStr(b, "lastWrite"), JsonHelper.GetStr(a, "lastWrite"), StringComparison.Ordinal));
+            return results;
+        }
+
+        private static bool HasReparseInChain(string targetDir, string stopAtRoot)
+        {
+            try
+            {
+                string rootFull = Path.GetFullPath(stopAtRoot).TrimEnd(Path.DirectorySeparatorChar);
+                string cur = Path.GetFullPath(targetDir).TrimEnd(Path.DirectorySeparatorChar);
+                while (!string.IsNullOrEmpty(cur))
+                {
+                    if (Directory.Exists(cur) || File.Exists(cur))
+                    {
+                        if ((File.GetAttributes(cur) & FileAttributes.ReparsePoint) != 0) return true;
+                    }
+                    if (string.Equals(cur, rootFull, StringComparison.OrdinalIgnoreCase)) break;
+                    string parent = Path.GetDirectoryName(cur);
+                    if (string.IsNullOrEmpty(parent) || string.Equals(parent, cur, StringComparison.OrdinalIgnoreCase)) break;
+                    cur = parent.TrimEnd(Path.DirectorySeparatorChar);
+                }
+            }
+            catch { return true; }
+            return false;
+        }
+
+        public static void DeleteLocalModel(string modelsRoot, string modelPath, bool deleteOrphanMmproj, out int deletedFiles, out long freedBytes)
+        {
+            deletedFiles = 0;
+            freedBytes = 0;
+            if (string.IsNullOrWhiteSpace(modelsRoot) || !Directory.Exists(modelsRoot))
+            {
+                throw new Exception("模型目录未配置或不存在");
+            }
+            if (string.IsNullOrWhiteSpace(modelPath))
+            {
+                throw new Exception("模型路径为空");
+            }
+
+            string resolvedRoot = Path.GetFullPath(modelsRoot.Trim());
+            string rootPrefix = resolvedRoot.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            string resolvedModel = Path.GetFullPath(modelPath.Trim());
+            if (!resolvedModel.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase) ||
+                !resolvedModel.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new Exception("仅允许删除模型根目录内的 .gguf 模型文件");
+            }
+
+            string dir = Path.GetDirectoryName(resolvedModel);
+            if (string.IsNullOrEmpty(dir) || HasReparseInChain(dir, resolvedRoot))
+            {
+                throw new Exception("模型目录包含不安全的符号链接或联接点");
+            }
+            if (File.Exists(resolvedModel) && (File.GetAttributes(resolvedModel) & FileAttributes.ReparsePoint) != 0)
+            {
+                throw new Exception("拒绝删除符号链接文件");
+            }
+
+            var toDelete = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string baseName = Path.GetFileName(resolvedModel);
+            var shardMatch = Regex.Match(baseName, @"-(\d{5})-of-(\d{5})\.gguf$", RegexOptions.IgnoreCase);
+            if (shardMatch.Success)
+            {
+                int totalShards = int.Parse(shardMatch.Groups[2].Value);
+                string prefix = Regex.Replace(baseName, @"-\d{5}-of-\d{5}\.gguf$", "", RegexOptions.IgnoreCase);
+                for (int s = 1; s <= totalShards; s++)
+                {
+                    string sp = Path.Combine(dir, string.Format("{0}-{1:D5}-of-{2:D5}.gguf", prefix, s, totalShards));
+                    if (File.Exists(sp)) toDelete.Add(sp);
+                    if (File.Exists(sp + ".part")) toDelete.Add(sp + ".part");
+                }
+            }
+            else
+            {
+                if (File.Exists(resolvedModel)) toDelete.Add(resolvedModel);
+                if (File.Exists(resolvedModel + ".part")) toDelete.Add(resolvedModel + ".part");
+            }
+
+            foreach (string fp in toDelete)
+            {
+                long sz = 0;
+                try { sz = new FileInfo(fp).Length; } catch { }
+                File.SetAttributes(fp, FileAttributes.Normal);
+                File.Delete(fp);
+                deletedFiles++;
+                freedBytes += sz;
+            }
+
+            if (deleteOrphanMmproj && Directory.Exists(dir))
+            {
+                bool anyMainLeft = false;
+                try
+                {
+                    foreach (string gf in Directory.GetFiles(dir, "*.gguf"))
+                    {
+                        string gn = Path.GetFileName(gf);
+                        if (Regex.IsMatch(gn, @"^(mmproj|dflash-|dspark-|eagle-|draft-|mtp-|.*imatrix|.*engram)", RegexOptions.IgnoreCase)) continue;
+                        anyMainLeft = true;
+                        break;
+                    }
+                }
+                catch { anyMainLeft = true; }
+
+                if (!anyMainLeft)
+                {
+                    try
+                    {
+                        foreach (string mf in Directory.GetFiles(dir, "mmproj*.gguf"))
+                        {
+                            long sz = 0;
+                            try { sz = new FileInfo(mf).Length; } catch { }
+                            File.SetAttributes(mf, FileAttributes.Normal);
+                            File.Delete(mf);
+                            deletedFiles++;
+                            freedBytes += sz;
+                        }
+                        foreach (string mpf in Directory.GetFiles(dir, "mmproj*.gguf.part"))
+                        {
+                            long sz = 0;
+                            try { sz = new FileInfo(mpf).Length; } catch { }
+                            File.SetAttributes(mpf, FileAttributes.Normal);
+                            File.Delete(mpf);
+                            deletedFiles++;
+                            freedBytes += sz;
+                        }
+                    }
+                    catch { }
+                }
+            }
+
+            // Clean up empty parent directories strictly beneath modelsRoot
+            try
+            {
+                string rootFull = resolvedRoot.TrimEnd(Path.DirectorySeparatorChar);
+                string cur = Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar);
+                while (!string.IsNullOrEmpty(cur) && !string.Equals(cur, rootFull, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!cur.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase)) break;
+                    if (!Directory.Exists(cur)) break;
+                    if (Directory.GetFileSystemEntries(cur).Length > 0) break;
+                    Directory.Delete(cur, false);
+                    string parent = Path.GetDirectoryName(cur);
+                    if (string.IsNullOrEmpty(parent) || string.Equals(parent, cur, StringComparison.OrdinalIgnoreCase)) break;
+                    cur = parent.TrimEnd(Path.DirectorySeparatorChar);
+                }
+            }
+            catch { }
         }
 
         public static string DecodeSmartBuffer(byte[] buf)
@@ -561,8 +784,8 @@ namespace LlamaPulseNative
         private static bool IsSensitiveFileName(string nameLow)
         {
             if (nameLow == ".env" || nameLow.StartsWith(".env.")) return true;
-            if (Regex.IsMatch(nameLow, @"\.(pem|key|p12|pfx|kdbx|crt|jks|keystore)$", RegexOptions.IgnoreCase)) return true;
-            if (Regex.IsMatch(nameLow, @"^(id_rsa|id_ed25519|id_ecdsa|\.npmrc|\.pypirc|\.netrc|\.htpasswd|\.git-credentials|\.dockerconfigjson|kubeconfig|credentials?|secrets?|passwords?|passwd|chats\.json|\.tokens)$", RegexOptions.IgnoreCase)) return true;
+            if (Regex.IsMatch(nameLow, @"\.(pem|key|p12|pfx|kdbx|crt|jks|keystore|secret|secrets)$", RegexOptions.IgnoreCase)) return true;
+            if (Regex.IsMatch(nameLow, @"^(id_rsa|id_dsa|id_ed25519|id_ecdsa|\.npmrc|\.pypirc|\.netrc|\.htpasswd|\.git-credentials|\.dockerconfigjson|kubeconfig|credentials?|credentials\.json|secrets?|secrets\.ya?ml|passwords?|passwd|chats\.json|\.tokens|appsettings\.json|appsettings\..*\.json)$", RegexOptions.IgnoreCase)) return true;
             if (Regex.IsMatch(nameLow, @"token.*\.(json|txt|cfg|ini|ya?ml)$", RegexOptions.IgnoreCase)) return true;
             return false;
         }
@@ -607,6 +830,19 @@ namespace LlamaPulseNative
             if (resolvedRootWithSep.StartsWith(appDataDir, StringComparison.OrdinalIgnoreCase))
             {
                 throw new Exception("为保障隐私安全，禁止将本应用的数据目录作为代码工程扫描");
+            }
+            string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (!string.IsNullOrEmpty(userProfile))
+            {
+                string[] sensitiveRelDirs = new[] { ".ssh", ".aws", ".gnupg", ".kube", ".azure", @".config\gcloud" };
+                for (int si = 0; si < sensitiveRelDirs.Length; si++)
+                {
+                    string blocked = Path.GetFullPath(Path.Combine(userProfile, sensitiveRelDirs[si])).TrimEnd('\\') + "\\";
+                    if (resolvedRootWithSep.StartsWith(blocked, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new Exception("为保障凭据安全，禁止扫描系统敏感配置目录");
+                    }
+                }
             }
 
             string projectName = Path.GetFileName(resolvedRoot.TrimEnd('\\', '/'));
