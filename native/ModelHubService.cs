@@ -137,6 +137,19 @@ namespace LlamaPulseNative
                    host.EndsWith(".amazonaws.com");
         }
 
+        private Task<HttpResponseMessage> SendValidatedAsync(
+            HttpClient client,
+            string source,
+            HttpMethod method,
+            Uri startUri,
+            string jsonBody,
+            long? rangeFrom,
+            HttpCompletionOption opt,
+            CancellationToken ct)
+        {
+            return SendValidatedAsync(client, source, method, startUri, jsonBody, rangeFrom, null, opt, ct);
+        }
+
         private async Task<HttpResponseMessage> SendValidatedAsync(
             HttpClient client,
             string source,
@@ -144,6 +157,7 @@ namespace LlamaPulseNative
             Uri startUri,
             string jsonBody,
             long? rangeFrom,
+            long? rangeTo,
             HttpCompletionOption opt,
             CancellationToken ct)
         {
@@ -165,9 +179,11 @@ namespace LlamaPulseNative
                     {
                         req.Content = new StringContent(curBody, Encoding.UTF8, "application/json");
                     }
-                    if (rangeFrom.HasValue && rangeFrom.Value > 0 && curMethod == HttpMethod.Get)
+                    if (rangeFrom.HasValue && (rangeFrom.Value > 0 || rangeTo.HasValue) && curMethod == HttpMethod.Get)
                     {
-                        req.Headers.Range = new RangeHeaderValue(rangeFrom.Value, null);
+                        req.Headers.Range = rangeTo.HasValue
+                            ? new RangeHeaderValue(rangeFrom.Value, rangeTo.Value)
+                            : new RangeHeaderValue(rangeFrom.Value, null);
                     }
                     resp = await client.SendAsync(req, opt, ct).ConfigureAwait(false);
                 }
@@ -306,120 +322,335 @@ namespace LlamaPulseNative
             return s;
         }
 
-        public async Task<List<Dictionary<string, object>>> SearchReposAsync(string source, string query, CancellationToken ct)
+        private static bool IsSupportedModelExt(string fileName)
         {
-            string src = NormalizeSource(source);
-            string q = (query ?? "").Trim();
-            if (string.IsNullOrEmpty(q)) q = "GGUF";
+            if (string.IsNullOrEmpty(fileName)) return false;
+            return fileName.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase) ||
+                   fileName.EndsWith(".basalt", StringComparison.OrdinalIgnoreCase);
+        }
 
-            var results = new List<Dictionary<string, object>>();
-            var client = GetClientForSource(src);
+        private static readonly Regex BasaltShardRegex = new Regex(@"^(.+)-(\d{5})-of-(\d{5})\.basalt$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
-            using (var cts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+        private static Dictionary<string, object> MakeCuratedBasaltRepo(string basaltSrc, string repoId, string arch, string[] extraTags)
+        {
+            string[] parts = repoId.Split('/');
+            var tags = new List<string> { "basalt", "nvfp4", "blackwell" };
+            if (extraTags != null)
             {
-                cts.CancelAfter(15000);
-                if (src == "modelscope")
+                for (int i = 0; i < extraTags.Length; i++)
                 {
-                    string searchTerm = q.IndexOf("gguf", StringComparison.OrdinalIgnoreCase) >= 0 ? q : (q + " GGUF");
-                    var bodyObj = new Dictionary<string, object>(StringComparer.Ordinal)
-                    {
-                        { "PageSize", 15 },
-                        { "PageNumber", 1 },
-                        { "SortBy", "Default" },
-                        { "Name", searchTerm }
-                    };
-                    string payload = JsonHelper.Serialize(bodyObj);
-                    using (var resp = await SendValidatedAsync(
-                        client,
-                        src,
-                        HttpMethod.Put,
-                        new Uri("https://modelscope.cn/api/v1/dolphin/models"),
-                        payload,
-                        null,
-                        HttpCompletionOption.ResponseHeadersRead,
-                        cts.Token).ConfigureAwait(false))
-                    {
-                        resp.EnsureSuccessStatusCode();
-                        string json = await ReadStringWithLimitAsync(resp.Content, MaxApiResponseBytes, cts.Token).ConfigureAwait(false);
-                        var root = JsonHelper.DeserializeDict(json);
-                        var data = JsonHelper.GetDict(root, "Data");
-                        var modelWrap = JsonHelper.GetDict(data, "Model");
-                        var models = JsonHelper.GetList(modelWrap, "Models");
-                        if (models != null)
-                        {
-                            foreach (var mObj in models)
-                            {
-                                var md = mObj as Dictionary<string, object>;
-                                if (md == null) continue;
-                                string org = JsonHelper.GetStr(md, "Path").Trim();
-                                string name = JsonHelper.GetStr(md, "Name").Trim();
-                                if (string.IsNullOrEmpty(org) || string.IsNullOrEmpty(name)) continue;
-                                string repoId = org + "/" + name;
-                                if (!IsValidRepoId(repoId)) continue;
+                    if (!string.IsNullOrWhiteSpace(extraTags[i])) tags.Add(extraTags[i]);
+                }
+            }
+            return new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                { "source", basaltSrc },
+                { "repoId", repoId },
+                { "org", parts[0] },
+                { "name", parts[1] },
+                { "downloads", 0L },
+                { "likes", 0L },
+                { "license", "" },
+                { "architecture", arch },
+                { "format", "basalt" },
+                { "tags", tags }
+            };
+        }
 
-                                var tags = new List<string>();
-                                var rawTags = JsonHelper.GetList(md, "Tags");
-                                if (rawTags != null)
-                                {
-                                    foreach (var t in rawTags)
-                                    {
-                                        if (t != null && tags.Count < 6) tags.Add(t.ToString());
-                                    }
-                                }
-                                var libs = JsonHelper.GetList(md, "Libraries");
-                                bool hasGguf = name.IndexOf("gguf", StringComparison.OrdinalIgnoreCase) >= 0;
-                                if (!hasGguf && libs != null)
-                                {
-                                    foreach (var l in libs)
-                                    {
-                                        if (l != null && string.Equals(l.ToString(), "gguf", StringComparison.OrdinalIgnoreCase))
-                                        {
-                                            hasGguf = true;
-                                            break;
-                                        }
-                                    }
-                                }
-                                if (!hasGguf && tags.Any(t => string.Equals(t, "gguf", StringComparison.OrdinalIgnoreCase))) hasGguf = true;
-                                if (!hasGguf) continue;
+        private static List<Dictionary<string, object>> GetCuratedBasaltRepos(string source)
+        {
+            string basaltSrc = (NormalizeSource(source) == "huggingface") ? "huggingface" : "hf-mirror";
+            return new List<Dictionary<string, object>>
+            {
+                MakeCuratedBasaltRepo(basaltSrc, "jesdga/Qwen4-35B-A3B-Basalt", "qwen4exp", new[] { "qwen4", "qwen4-35b-a3b" }),
+                MakeCuratedBasaltRepo(basaltSrc, "jesdga/Qwen3.8-27B-Basalt", "qwen3.8", new[] { "qwen3", "qwen3.8" }),
+                MakeCuratedBasaltRepo(basaltSrc, "jesdga/Qwen3.8-Flash-Next-Basalt", "qwen3.8", new[] { "qwen3", "qwen3.8-flash" }),
+                MakeCuratedBasaltRepo(basaltSrc, "jesdga/Qwen3.6-35B-A3B-Basalt", "qwen3.6", new[] { "qwen3", "qwen3.6" }),
+                MakeCuratedBasaltRepo(basaltSrc, "jesdga/Gemma-4-Basalt", "gemma4", new[] { "gemma-4", "gemma-4-26b-a4b", "gemma-4-31b" }),
+                MakeCuratedBasaltRepo(basaltSrc, "jesdga/Muse-Glimmer-1.5-Basalt", "muse-glimmer", new[] { "muse", "muse-glimmer" }),
+                MakeCuratedBasaltRepo(basaltSrc, "jesdga/DeepSeek-V4.1-Flash-1017-Basalt", "deepseek4", new[] { "deepseek", "deepseek-v4" }),
+                MakeCuratedBasaltRepo(basaltSrc, "jesdga/Mistral-5-Nano-Basalt", "mistral", new[] { "mistral" }),
+                MakeCuratedBasaltRepo(basaltSrc, "jesdga/Hy4-flash-Basalt", "hy4", new[] { "hy4" }),
+                MakeCuratedBasaltRepo(basaltSrc, "jesdga/Inkling-2-Mini-Basalt", "inkling", new[] { "inkling" })
+            };
+        }
 
-                                string arch = "";
-                                var modelInfos = JsonHelper.GetDict(md, "ModelInfos");
-                                var ggufInfo = JsonHelper.GetDict(modelInfos, "gguf");
-                                if (ggufInfo != null) arch = JsonHelper.GetStr(ggufInfo, "architecture");
+        private static string CompactSearchText(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return "";
+            var sb = new StringBuilder(text.Length);
+            for (int i = 0; i < text.Length; i++)
+            {
+                char ch = text[i];
+                if (ch == '-' || ch == '_' || char.IsWhiteSpace(ch)) continue;
+                sb.Append(char.ToLowerInvariant(ch));
+            }
+            return sb.ToString();
+        }
 
-                                results.Add(new Dictionary<string, object>(StringComparer.Ordinal)
-                                {
-                                    { "source", src },
-                                    { "repoId", repoId },
-                                    { "org", org },
-                                    { "name", name },
-                                    { "downloads", JsonHelper.GetLong(md, "Downloads", 0) },
-                                    { "likes", JsonHelper.GetLong(md, "Stars", 0) },
-                                    { "license", JsonHelper.GetStr(md, "License") },
-                                    { "architecture", arch },
-                                    { "tags", tags }
-                                });
-                            }
-                        }
-                    }
+        private static bool MatchesBasaltQuery(Dictionary<string, object> repo, string rawQuery)
+        {
+            if (string.IsNullOrWhiteSpace(rawQuery)) return true;
+            string qLower = rawQuery.Trim().ToLowerInvariant();
+            string compactQuery = CompactSearchText(qLower);
+            if (compactQuery == "basalt" || compactQuery == "nvfp4" || compactQuery == "all" || compactQuery == "basaltnvfp4")
+            {
+                return true;
+            }
+
+            var haySb = new StringBuilder();
+            haySb.Append(JsonHelper.GetStr(repo, "repoId")).Append(' ');
+            haySb.Append(JsonHelper.GetStr(repo, "name")).Append(' ');
+            haySb.Append(JsonHelper.GetStr(repo, "architecture")).Append(' ');
+            object tagsObj;
+            if (repo.TryGetValue("tags", out tagsObj))
+            {
+                var strList = tagsObj as IEnumerable<string>;
+                if (strList != null)
+                {
+                    foreach (var t in strList) haySb.Append(t).Append(' ');
                 }
                 else
                 {
-                    string host = src == "hf-mirror" ? "hf-mirror.com" : "huggingface.co";
-                    string eq = Uri.EscapeDataString(q);
-                    string url = "https://" + host + "/api/models?search=" + eq + "&filter=gguf&sort=downloads&direction=-1&limit=15";
-                    using (var resp = await SendValidatedAsync(
-                        client,
-                        src,
-                        HttpMethod.Get,
-                        new Uri(url),
-                        null,
-                        null,
-                        HttpCompletionOption.ResponseHeadersRead,
-                        cts.Token).ConfigureAwait(false))
+                    var objList = tagsObj as IEnumerable<object>;
+                    if (objList != null)
                     {
-                        resp.EnsureSuccessStatusCode();
-                        string json = await ReadStringWithLimitAsync(resp.Content, MaxApiResponseBytes, cts.Token).ConfigureAwait(false);
+                        foreach (var t in objList)
+                        {
+                            if (t != null) haySb.Append(t.ToString()).Append(' ');
+                        }
+                    }
+                }
+            }
+
+            string haystack = haySb.ToString().ToLowerInvariant();
+            string compactHaystack = CompactSearchText(haystack);
+            if (haystack.Contains(qLower) || (!string.IsNullOrEmpty(compactQuery) && compactHaystack.Contains(compactQuery)))
+            {
+                return true;
+            }
+
+            string[] rawTokens = qLower.Split(new[] { ' ', '\t', '-', '_' }, StringSplitOptions.RemoveEmptyEntries);
+            int meaningfulCount = 0;
+            for (int i = 0; i < rawTokens.Length; i++)
+            {
+                string tok = rawTokens[i].Trim();
+                if (string.IsNullOrEmpty(tok) || tok == "basalt" || tok == "nvfp4" || tok == "gguf") continue;
+                meaningfulCount++;
+                string compactTok = CompactSearchText(tok);
+                if (!haystack.Contains(tok) && (string.IsNullOrEmpty(compactTok) || !compactHaystack.Contains(compactTok)))
+                {
+                    return false;
+                }
+            }
+            return meaningfulCount > 0;
+        }
+
+        private async Task<List<Dictionary<string, object>>> SearchGgufBranchAsync(string src, string rawQuery, bool explicitGguf, CancellationToken ct)
+        {
+            var results = new List<Dictionary<string, object>>();
+            var client = GetClientForSource(src);
+
+            if (src == "modelscope")
+            {
+                string searchTerm = string.IsNullOrEmpty(rawQuery)
+                    ? "GGUF"
+                    : (explicitGguf ? rawQuery : (rawQuery + " GGUF"));
+                var bodyObj = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    { "PageSize", 15 },
+                    { "PageNumber", 1 },
+                    { "SortBy", "Default" },
+                    { "Name", searchTerm }
+                };
+                string payload = JsonHelper.Serialize(bodyObj);
+                using (var resp = await SendValidatedAsync(
+                    client,
+                    src,
+                    HttpMethod.Put,
+                    new Uri("https://modelscope.cn/api/v1/dolphin/models"),
+                    payload,
+                    null,
+                    HttpCompletionOption.ResponseHeadersRead,
+                    ct).ConfigureAwait(false))
+                {
+                    if (!resp.IsSuccessStatusCode) throw new Exception(FormatHubHttpError(src, resp.StatusCode));
+                    string json = await ReadStringWithLimitAsync(resp.Content, MaxApiResponseBytes, ct).ConfigureAwait(false);
+                    var root = JsonHelper.DeserializeDict(json);
+                    var data = JsonHelper.GetDict(root, "Data");
+                    var modelWrap = JsonHelper.GetDict(data, "Model");
+                    var models = JsonHelper.GetList(modelWrap, "Models");
+                    if (models != null)
+                    {
+                        foreach (var mObj in models)
+                        {
+                            var md = mObj as Dictionary<string, object>;
+                            if (md == null) continue;
+                            string org = JsonHelper.GetStr(md, "Path").Trim();
+                            string name = JsonHelper.GetStr(md, "Name").Trim();
+                            if (string.IsNullOrEmpty(org) || string.IsNullOrEmpty(name)) continue;
+                            string repoId = org + "/" + name;
+                            if (!IsValidRepoId(repoId)) continue;
+
+                            var tags = new List<string>();
+                            var rawTags = JsonHelper.GetList(md, "Tags");
+                            if (rawTags != null)
+                            {
+                                foreach (var t in rawTags)
+                                {
+                                    if (t != null && tags.Count < 6) tags.Add(t.ToString());
+                                }
+                            }
+                            var libs = JsonHelper.GetList(md, "Libraries");
+                            bool hasGguf = name.IndexOf("gguf", StringComparison.OrdinalIgnoreCase) >= 0;
+                            bool isBasaltRepo = name.IndexOf("basalt", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                                tags.Any(t => t.IndexOf("basalt", StringComparison.OrdinalIgnoreCase) >= 0);
+                            if (!hasGguf && libs != null)
+                            {
+                                foreach (var l in libs)
+                                {
+                                    if (l != null && string.Equals(l.ToString(), "gguf", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        hasGguf = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!hasGguf && tags.Any(t => string.Equals(t, "gguf", StringComparison.OrdinalIgnoreCase))) hasGguf = true;
+                            if (!hasGguf && !isBasaltRepo) continue;
+
+                            string arch = "";
+                            var modelInfos = JsonHelper.GetDict(md, "ModelInfos");
+                            var ggufInfo = JsonHelper.GetDict(modelInfos, "gguf");
+                            if (ggufInfo != null) arch = JsonHelper.GetStr(ggufInfo, "architecture");
+
+                            results.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                            {
+                                { "source", src },
+                                { "repoId", repoId },
+                                { "org", org },
+                                { "name", name },
+                                { "downloads", JsonHelper.GetLong(md, "Downloads", 0) },
+                                { "likes", JsonHelper.GetLong(md, "Stars", 0) },
+                                { "license", JsonHelper.GetStr(md, "License") },
+                                { "architecture", arch },
+                                { "format", isBasaltRepo ? "basalt" : "gguf" },
+                                { "tags", tags }
+                            });
+                        }
+                    }
+                }
+            }
+            else
+            {
+                string host = src == "hf-mirror" ? "hf-mirror.com" : "huggingface.co";
+                string searchTerm = string.IsNullOrEmpty(rawQuery) ? "GGUF" : rawQuery;
+                string eq = Uri.EscapeDataString(searchTerm);
+                string url = "https://" + host + "/api/models?search=" + eq + "&filter=gguf&sort=downloads&direction=-1&limit=15";
+                using (var resp = await SendValidatedAsync(
+                    client,
+                    src,
+                    HttpMethod.Get,
+                    new Uri(url),
+                    null,
+                    null,
+                    HttpCompletionOption.ResponseHeadersRead,
+                    ct).ConfigureAwait(false))
+                {
+                    if (!resp.IsSuccessStatusCode) throw new Exception(FormatHubHttpError(src, resp.StatusCode));
+                    string json = await ReadStringWithLimitAsync(resp.Content, MaxApiResponseBytes, ct).ConfigureAwait(false);
+                    var arr = JsonHelper.Deserialize(json) as object[];
+                    if (arr != null)
+                    {
+                        foreach (var item in arr)
+                        {
+                            var md = item as Dictionary<string, object>;
+                            if (md == null) continue;
+                            string repoId = JsonHelper.GetStr(md, "id").Trim();
+                            if (!IsValidRepoId(repoId)) continue;
+                            string[] parts = repoId.Split('/');
+                            var tags = new List<string>();
+                            var rawTags = JsonHelper.GetList(md, "tags");
+                            if (rawTags != null)
+                            {
+                                foreach (var t in rawTags)
+                                {
+                                    if (t != null && tags.Count < 6) tags.Add(t.ToString());
+                                }
+                            }
+                            bool isBasaltRepo = parts[1].IndexOf("basalt", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                                tags.Any(t => t.IndexOf("basalt", StringComparison.OrdinalIgnoreCase) >= 0);
+                            results.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                            {
+                                { "source", src },
+                                { "repoId", repoId },
+                                { "org", parts[0] },
+                                { "name", parts[1] },
+                                { "downloads", JsonHelper.GetLong(md, "downloads", 0) },
+                                { "likes", JsonHelper.GetLong(md, "likes", 0) },
+                                { "license", "" },
+                                { "architecture", "" },
+                                { "format", isBasaltRepo ? "basalt" : "gguf" },
+                                { "tags", tags }
+                            });
+                        }
+                    }
+                }
+            }
+            return results;
+        }
+
+        private static string FormatHubHttpError(string src, HttpStatusCode statusCode)
+        {
+            int code = (int)statusCode;
+            string label = src == "hf-mirror" ? "HF-Mirror 镜像源" : (src == "huggingface" ? "Hugging Face 官方源" : "ModelScope 魔搭源");
+            if (code == 401 || code == 403)
+                return string.Format("{0} 返回 HTTP {1}：该仓库可能需要登录授权或镜像暂未同步", label, code);
+            if (code == 404)
+                return string.Format("{0} 返回 HTTP 404：未找到该仓库或 main 分支", label);
+            if (code == 429)
+                return string.Format("{0} 请求过于频繁触发限流 (HTTP 429)，请稍候重试或切换下载源", label);
+            if (code == 502 || code == 503 || code == 504)
+                return string.Format("{0} 服务暂时繁忙或超时 (HTTP {1})，请重试或切换下载源", label, code);
+            return string.Format("{0} 返回异常状态 (HTTP {1})", label, code);
+        }
+
+        private sealed class BasaltBranchResult
+        {
+            public List<Dictionary<string, object>> Items = new List<Dictionary<string, object>>();
+            public bool UpstreamOk;
+        }
+
+        private async Task<BasaltBranchResult> SearchBasaltBranchAsync(string src, string rawQuery, bool explicitBasalt, CancellationToken ct)
+        {
+            var branchRes = new BasaltBranchResult();
+            string basaltSrc = (src == "huggingface") ? "huggingface" : "hf-mirror";
+            string host = basaltSrc == "hf-mirror" ? "hf-mirror.com" : "huggingface.co";
+            var client = GetClientForSource(basaltSrc);
+            var results = branchRes.Items;
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            string basaltQuery = string.IsNullOrEmpty(rawQuery)
+                ? "Basalt"
+                : (explicitBasalt ? rawQuery : (rawQuery + " Basalt"));
+            string url = "https://" + host + "/api/models?search=" + Uri.EscapeDataString(basaltQuery) + "&sort=downloads&direction=-1&limit=12";
+
+            try
+            {
+                using (var resp = await SendValidatedAsync(
+                    client,
+                    basaltSrc,
+                    HttpMethod.Get,
+                    new Uri(url),
+                    null,
+                    null,
+                    HttpCompletionOption.ResponseHeadersRead,
+                    ct).ConfigureAwait(false))
+                {
+                    if (resp.IsSuccessStatusCode)
+                    {
+                        branchRes.UpstreamOk = true;
+                        string json = await ReadStringWithLimitAsync(resp.Content, MaxApiResponseBytes, ct).ConfigureAwait(false);
                         var arr = JsonHelper.Deserialize(json) as object[];
                         if (arr != null)
                         {
@@ -439,9 +670,13 @@ namespace LlamaPulseNative
                                         if (t != null && tags.Count < 6) tags.Add(t.ToString());
                                     }
                                 }
+                                bool isBasaltRepo = repoId.IndexOf("basalt", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                                    tags.Any(t => t.IndexOf("basalt", StringComparison.OrdinalIgnoreCase) >= 0);
+                                if (!isBasaltRepo) continue;
+                                if (!seen.Add(repoId)) continue;
                                 results.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                                 {
-                                    { "source", src },
+                                    { "source", basaltSrc },
                                     { "repoId", repoId },
                                     { "org", parts[0] },
                                     { "name", parts[1] },
@@ -449,6 +684,7 @@ namespace LlamaPulseNative
                                     { "likes", JsonHelper.GetLong(md, "likes", 0) },
                                     { "license", "" },
                                     { "architecture", "" },
+                                    { "format", "basalt" },
                                     { "tags", tags }
                                 });
                             }
@@ -456,7 +692,132 @@ namespace LlamaPulseNative
                     }
                 }
             }
-            return results;
+            catch
+            {
+                // Keep curated Basalt fallback available even if upstream HF/HF-Mirror times out
+            }
+
+            foreach (var cur in GetCuratedBasaltRepos(basaltSrc))
+            {
+                if (!MatchesBasaltQuery(cur, rawQuery)) continue;
+                string repoId = JsonHelper.GetStr(cur, "repoId");
+                if (seen.Add(repoId)) results.Add(cur);
+            }
+            return branchRes;
+        }
+
+        public async Task<List<Dictionary<string, object>>> SearchReposAsync(string source, string query, CancellationToken ct, bool supportsBasalt = false)
+        {
+            string src = NormalizeSource(source);
+            string rawQuery = (query ?? "").Trim();
+            bool explicitBasalt = rawQuery.IndexOf("basalt", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                  rawQuery.IndexOf("nvfp4", StringComparison.OrdinalIgnoreCase) >= 0;
+            bool explicitGguf = rawQuery.IndexOf("gguf", StringComparison.OrdinalIgnoreCase) >= 0;
+            bool pureBasaltQuery = explicitBasalt && !explicitGguf &&
+                                   (string.Equals(rawQuery, "basalt", StringComparison.OrdinalIgnoreCase) ||
+                                    string.Equals(rawQuery, "nvfp4", StringComparison.OrdinalIgnoreCase) ||
+                                    string.Equals(rawQuery, "basalt nvfp4", StringComparison.OrdinalIgnoreCase));
+            bool runGguf = !pureBasaltQuery;
+            bool runBasalt = !(explicitGguf && !explicitBasalt);
+
+            List<Dictionary<string, object>> ggufList = new List<Dictionary<string, object>>();
+            List<Dictionary<string, object>> basaltList = new List<Dictionary<string, object>>();
+            bool basaltUpstreamOk = false;
+            Exception ggufError = null;
+
+            using (var cts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            {
+                cts.CancelAfter(15000);
+                Task<List<Dictionary<string, object>>> ggufTask = runGguf
+                    ? SearchGgufBranchAsync(src, rawQuery, explicitGguf, cts.Token)
+                    : Task.FromResult(new List<Dictionary<string, object>>());
+                Task<BasaltBranchResult> basaltTask = runBasalt
+                    ? SearchBasaltBranchAsync(src, rawQuery, explicitBasalt, cts.Token)
+                    : Task.FromResult(new BasaltBranchResult());
+
+                try
+                {
+                    await Task.WhenAll(ggufTask, basaltTask).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Inspect individual task results below
+                }
+
+                if (ggufTask.Status == TaskStatus.RanToCompletion)
+                {
+                    ggufList = ggufTask.Result ?? new List<Dictionary<string, object>>();
+                }
+                else if (ggufTask.IsFaulted && ggufTask.Exception != null)
+                {
+                    ggufError = ggufTask.Exception.InnerException ?? ggufTask.Exception;
+                }
+                else if (ggufTask.IsCanceled)
+                {
+                    ggufError = new TimeoutException("模型搜索超时，请检查网络或切换下载源");
+                }
+
+                if (basaltTask.Status == TaskStatus.RanToCompletion && basaltTask.Result != null)
+                {
+                    basaltList = basaltTask.Result.Items;
+                    basaltUpstreamOk = basaltTask.Result.UpstreamOk;
+                }
+            }
+
+            if (ggufError != null && (basaltList.Count == 0 || (!explicitBasalt && (!supportsBasalt || !basaltUpstreamOk))))
+            {
+                throw ggufError;
+            }
+
+            var seenAll = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var ggufFinal = new List<Dictionary<string, object>>();
+            var basaltFinal = new List<Dictionary<string, object>>();
+
+            for (int i = 0; i < ggufList.Count; i++)
+            {
+                var r = ggufList[i];
+                string repoId = JsonHelper.GetStr(r, "repoId");
+                if (string.IsNullOrEmpty(repoId) || !seenAll.Add(repoId)) continue;
+                if (string.Equals(JsonHelper.GetStr(r, "format"), "basalt", StringComparison.OrdinalIgnoreCase))
+                {
+                    basaltFinal.Add(r);
+                }
+                else
+                {
+                    ggufFinal.Add(r);
+                }
+            }
+
+            for (int i = 0; i < basaltList.Count; i++)
+            {
+                var r = basaltList[i];
+                string repoId = JsonHelper.GetStr(r, "repoId");
+                if (string.IsNullOrEmpty(repoId) || !seenAll.Add(repoId)) continue;
+                basaltFinal.Add(r);
+            }
+
+            var merged = new List<Dictionary<string, object>>(ggufFinal.Count + basaltFinal.Count);
+            if (explicitBasalt)
+            {
+                merged.AddRange(basaltFinal);
+                merged.AddRange(ggufFinal);
+            }
+            else if (supportsBasalt && basaltFinal.Count > 0 && ggufFinal.Count > 0)
+            {
+                int gi = 0;
+                int bi = 0;
+                while (gi < ggufFinal.Count || bi < basaltFinal.Count)
+                {
+                    if (gi < ggufFinal.Count) merged.Add(ggufFinal[gi++]);
+                    if (bi < basaltFinal.Count) merged.Add(basaltFinal[bi++]);
+                }
+            }
+            else
+            {
+                merged.AddRange(ggufFinal);
+                merged.AddRange(basaltFinal);
+            }
+            return merged;
         }
 
         private static void ComputeFitRecommendation(long totalBytes, int gpuVramMiB, double ramTotalGB, out string fitTier, out string fitLabel, out int fitScore)
@@ -498,9 +859,11 @@ namespace LlamaPulseNative
             }
         }
 
-        private static int QuantPreferenceRank(string name)
+        private static int QuantPreferenceRank(string name, bool supportsBasalt = false)
         {
             string u = (name ?? "").ToUpperInvariant();
+            if (u.Contains("NVFP4")) return supportsBasalt ? 115 : 35;
+            if (u.Contains("MXFP4")) return supportsBasalt ? 105 : 88;
             if (u.Contains("UD-IQ4_XS")) return 100;
             if (u.Contains("UD-IQ4_NL")) return 98;
             if (u.Contains("IQ4_XS")) return 96;
@@ -565,7 +928,8 @@ namespace LlamaPulseNative
             List<HubDownloadFileSpec> rawFiles,
             int gpuVramMiB,
             double ramTotalGB,
-            string modelsRoot)
+            string modelsRoot,
+            bool supportsBasalt = false)
         {
             string src = NormalizeSource(source);
             string[] rp = repoId.Split('/');
@@ -578,9 +942,11 @@ namespace LlamaPulseNative
             {
                 if (f == null || string.IsNullOrEmpty(f.Name)) continue;
                 string fn = Path.GetFileName(f.Name);
-                if (!fn.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase)) continue;
+                bool isGguf = fn.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase);
+                bool isBasalt = fn.EndsWith(".basalt", StringComparison.OrdinalIgnoreCase);
+                if (!isGguf && !isBasalt) continue;
 
-                if (Regex.IsMatch(fn, @"^mmproj.*\.gguf$", RegexOptions.IgnoreCase))
+                if (isGguf && Regex.IsMatch(fn, @"^mmproj.*\.gguf$", RegexOptions.IgnoreCase))
                 {
                     bool installed = !string.IsNullOrEmpty(localDir) && File.Exists(Path.Combine(localDir, fn));
                     mmprojList.Add(new Dictionary<string, object>(StringComparer.Ordinal)
@@ -597,10 +963,19 @@ namespace LlamaPulseNative
                     continue;
                 }
 
-                if (IsIgnoredAuxGguf(fn)) continue;
+                if (isGguf && IsIgnoredAuxGguf(fn)) continue;
 
-                var sm = ShardRegex.Match(fn);
-                string groupKey = sm.Success ? sm.Groups[1].Value : Regex.Replace(fn, @"\.gguf$", "", RegexOptions.IgnoreCase);
+                string groupKey;
+                if (isBasalt)
+                {
+                    var bsm = BasaltShardRegex.Match(fn);
+                    groupKey = bsm.Success ? bsm.Groups[1].Value : Regex.Replace(fn, @"\.basalt$", "", RegexOptions.IgnoreCase);
+                }
+                else
+                {
+                    var sm = ShardRegex.Match(fn);
+                    groupKey = sm.Success ? sm.Groups[1].Value : Regex.Replace(fn, @"\.gguf$", "", RegexOptions.IgnoreCase);
+                }
                 if (!shardGroups.ContainsKey(groupKey)) shardGroups[groupKey] = new List<HubDownloadFileSpec>();
                 shardGroups[groupKey].Add(new HubDownloadFileSpec
                 {
@@ -667,14 +1042,34 @@ namespace LlamaPulseNative
                     });
                 }
 
+                bool isBasaltGroup = files.Any(x => x.Name.EndsWith(".basalt", StringComparison.OrdinalIgnoreCase));
+                bool isNvfp4Group = kv.Key.IndexOf("nvfp4", StringComparison.OrdinalIgnoreCase) >= 0;
                 string fitTier, fitLabel;
                 int fitScore;
                 ComputeFitRecommendation(totalBytes, gpuVramMiB, ramTotalGB, out fitTier, out fitLabel, out fitScore);
+                bool basaltCompatible = !isBasaltGroup || supportsBasalt;
+                if (isBasaltGroup)
+                {
+                    if (!supportsBasalt)
+                    {
+                        fitTier = "incompatible";
+                        fitLabel = "需 RTX 50 系 (Blackwell)";
+                        fitScore = 0;
+                    }
+                    else if (fitScore >= 2 && isNvfp4Group)
+                    {
+                        fitLabel = "⚡ Blackwell NVFP4 推荐";
+                        fitScore = Math.Max(fitScore, 5);
+                    }
+                }
 
                 quants.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                 {
                     { "key", kv.Key },
                     { "quant", ExtractDisplayQuant(kv.Key) },
+                    { "format", isBasaltGroup ? "basalt" : "gguf" },
+                    { "isNvfp4", isNvfp4Group },
+                    { "basaltCompatible", basaltCompatible },
                     { "totalBytes", totalBytes },
                     { "sizeGB", Math.Round(totalBytes / (1024.0 * 1024.0 * 1024.0) * 100.0) / 100.0 },
                     { "shardCount", files.Count },
@@ -695,7 +1090,7 @@ namespace LlamaPulseNative
             {
                 int fs = JsonHelper.GetInt(q, "fitScore", 1);
                 if (fs < 3) continue;
-                int rank = fs * 1000 + QuantPreferenceRank(JsonHelper.GetStr(q, "quant"));
+                int rank = fs * 1000 + QuantPreferenceRank(JsonHelper.GetStr(q, "quant"), supportsBasalt);
                 if (rank > bestRank)
                 {
                     bestRank = rank;
@@ -735,96 +1130,108 @@ namespace LlamaPulseNative
             using (var cts = CancellationTokenSource.CreateLinkedTokenSource(ct))
             {
                 cts.CancelAfter(20000);
-                if (src == "modelscope")
+                try
                 {
-                    string apiUrl = "https://modelscope.cn/api/v1/models/" + repoId + "/repo/files?Recursive=true&PageSize=200";
-                    using (var resp = await SendValidatedAsync(client, src, HttpMethod.Get, new Uri(apiUrl), null, null, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false))
+                    if (src == "modelscope")
                     {
-                        resp.EnsureSuccessStatusCode();
-                        string json = await ReadStringWithLimitAsync(resp.Content, MaxApiResponseBytes, cts.Token).ConfigureAwait(false);
-                        var root = JsonHelper.DeserializeDict(json);
-                        var data = JsonHelper.GetDict(root, "Data");
-                        var files = JsonHelper.GetList(data, "Files");
-                        if (files != null)
+                        string apiUrl = "https://modelscope.cn/api/v1/models/" + repoId + "/repo/files?Recursive=true&PageSize=200";
+                        using (var resp = await SendValidatedAsync(client, src, HttpMethod.Get, new Uri(apiUrl), null, null, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false))
                         {
-                            foreach (var fObj in files)
+                            if (!resp.IsSuccessStatusCode) throw new Exception(FormatHubHttpError(src, resp.StatusCode));
+                            string json = await ReadStringWithLimitAsync(resp.Content, MaxApiResponseBytes, cts.Token).ConfigureAwait(false);
+                            var root = JsonHelper.DeserializeDict(json);
+                            var data = JsonHelper.GetDict(root, "Data");
+                            var files = JsonHelper.GetList(data, "Files");
+                            if (files != null)
                             {
-                                var fd = fObj as Dictionary<string, object>;
-                                if (fd == null) continue;
-                                if (!string.Equals(JsonHelper.GetStr(fd, "Type"), "blob", StringComparison.OrdinalIgnoreCase)) continue;
-                                string name = JsonHelper.GetStr(fd, "Name");
-                                string pathInRepo = JsonHelper.GetStr(fd, "Path", name);
-                                if (string.IsNullOrEmpty(pathInRepo)) continue;
-                                long sz = JsonHelper.GetLong(fd, "Size", 0);
-                                string sha = JsonHelper.GetStr(fd, "Sha256", "").Trim().ToLowerInvariant();
-                                string dlUrl = "https://modelscope.cn/models/" + repoId + "/resolve/master/" + EncodeRepoSubPath(pathInRepo);
-                                rawFiles.Add(new HubDownloadFileSpec
+                                foreach (var fObj in files)
                                 {
-                                    Name = name,
-                                    PathInRepo = pathInRepo,
-                                    Url = dlUrl,
-                                    Size = sz,
-                                    Sha256 = sha
-                                });
+                                    var fd = fObj as Dictionary<string, object>;
+                                    if (fd == null) continue;
+                                    if (!string.Equals(JsonHelper.GetStr(fd, "Type"), "blob", StringComparison.OrdinalIgnoreCase)) continue;
+                                    string name = JsonHelper.GetStr(fd, "Name");
+                                    string pathInRepo = JsonHelper.GetStr(fd, "Path", name);
+                                    if (string.IsNullOrEmpty(pathInRepo)) continue;
+                                    long sz = JsonHelper.GetLong(fd, "Size", 0);
+                                    string sha = JsonHelper.GetStr(fd, "Sha256", "").Trim().ToLowerInvariant();
+                                    string dlUrl = "https://modelscope.cn/models/" + repoId + "/resolve/master/" + EncodeRepoSubPath(pathInRepo);
+                                    rawFiles.Add(new HubDownloadFileSpec
+                                    {
+                                        Name = name,
+                                        PathInRepo = pathInRepo,
+                                        Url = dlUrl,
+                                        Size = sz,
+                                        Sha256 = sha
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        string host = src == "hf-mirror" ? "hf-mirror.com" : "huggingface.co";
+                        string apiUrl = "https://" + host + "/api/models/" + repoId + "/tree/main?recursive=true";
+                        using (var resp = await SendValidatedAsync(client, src, HttpMethod.Get, new Uri(apiUrl), null, null, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false))
+                        {
+                            if (!resp.IsSuccessStatusCode) throw new Exception(FormatHubHttpError(src, resp.StatusCode));
+                            string json = await ReadStringWithLimitAsync(resp.Content, MaxApiResponseBytes, cts.Token).ConfigureAwait(false);
+                            var arr = JsonHelper.Deserialize(json) as object[];
+                            if (arr != null)
+                            {
+                                foreach (var fObj in arr)
+                                {
+                                    var fd = fObj as Dictionary<string, object>;
+                                    if (fd == null) continue;
+                                    if (!string.Equals(JsonHelper.GetStr(fd, "type"), "file", StringComparison.OrdinalIgnoreCase)) continue;
+                                    string pathInRepo = JsonHelper.GetStr(fd, "path");
+                                    if (string.IsNullOrEmpty(pathInRepo)) continue;
+                                    string name = Path.GetFileName(pathInRepo);
+                                    long sz = JsonHelper.GetLong(fd, "size", 0);
+                                    string sha = "";
+                                    var lfs = JsonHelper.GetDict(fd, "lfs");
+                                    if (lfs != null)
+                                    {
+                                        long lfsSz = JsonHelper.GetLong(lfs, "size", 0);
+                                        if (lfsSz > 0) sz = lfsSz;
+                                        string oid = JsonHelper.GetStr(lfs, "oid").Trim().ToLowerInvariant();
+                                        if (oid.StartsWith("sha256:")) oid = oid.Substring(7);
+                                        if (oid.Length == 64) sha = oid;
+                                    }
+                                    string dlUrl = "https://" + host + "/" + repoId + "/resolve/main/" + EncodeRepoSubPath(pathInRepo);
+                                    rawFiles.Add(new HubDownloadFileSpec
+                                    {
+                                        Name = name,
+                                        PathInRepo = pathInRepo,
+                                        Url = dlUrl,
+                                        Size = sz,
+                                        Sha256 = sha
+                                    });
+                                }
                             }
                         }
                     }
                 }
-                else
+                catch (OperationCanceledException)
                 {
-                    string host = src == "hf-mirror" ? "hf-mirror.com" : "huggingface.co";
-                    string apiUrl = "https://" + host + "/api/models/" + repoId + "/tree/main?recursive=true";
-                    using (var resp = await SendValidatedAsync(client, src, HttpMethod.Get, new Uri(apiUrl), null, null, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false))
+                    if (!ct.IsCancellationRequested)
                     {
-                        resp.EnsureSuccessStatusCode();
-                        string json = await ReadStringWithLimitAsync(resp.Content, MaxApiResponseBytes, cts.Token).ConfigureAwait(false);
-                        var arr = JsonHelper.Deserialize(json) as object[];
-                        if (arr != null)
-                        {
-                            foreach (var fObj in arr)
-                            {
-                                var fd = fObj as Dictionary<string, object>;
-                                if (fd == null) continue;
-                                if (!string.Equals(JsonHelper.GetStr(fd, "type"), "file", StringComparison.OrdinalIgnoreCase)) continue;
-                                string pathInRepo = JsonHelper.GetStr(fd, "path");
-                                if (string.IsNullOrEmpty(pathInRepo)) continue;
-                                string name = Path.GetFileName(pathInRepo);
-                                long sz = JsonHelper.GetLong(fd, "size", 0);
-                                string sha = "";
-                                var lfs = JsonHelper.GetDict(fd, "lfs");
-                                if (lfs != null)
-                                {
-                                    long lfsSz = JsonHelper.GetLong(lfs, "size", 0);
-                                    if (lfsSz > 0) sz = lfsSz;
-                                    string oid = JsonHelper.GetStr(lfs, "oid").Trim().ToLowerInvariant();
-                                    if (oid.StartsWith("sha256:")) oid = oid.Substring(7);
-                                    if (oid.Length == 64) sha = oid;
-                                }
-                                string dlUrl = "https://" + host + "/" + repoId + "/resolve/main/" + EncodeRepoSubPath(pathInRepo);
-                                rawFiles.Add(new HubDownloadFileSpec
-                                {
-                                    Name = name,
-                                    PathInRepo = pathInRepo,
-                                    Url = dlUrl,
-                                    Size = sz,
-                                    Sha256 = sha
-                                });
-                            }
-                        }
+                        string label = src == "hf-mirror" ? "HF-Mirror 镜像源" : (src == "huggingface" ? "Hugging Face 官方源" : "ModelScope 魔搭源");
+                        throw new Exception("连接 " + label + " 超时 (20s)，请重试或切换下载源");
                     }
+                    throw;
                 }
             }
             return rawFiles;
         }
 
-        public async Task<Dictionary<string, object>> ListRepoFilesAsync(string source, string repoId, int gpuVramMiB, double ramTotalGB, string modelsRoot, CancellationToken ct)
+        public async Task<Dictionary<string, object>> ListRepoFilesAsync(string source, string repoId, int gpuVramMiB, double ramTotalGB, string modelsRoot, CancellationToken ct, bool supportsBasalt = false)
         {
             string src = NormalizeSource(source);
             if (!IsValidRepoId(repoId)) throw new Exception("无效的模型仓库 ID");
             repoId = repoId.Trim();
 
             var rawFiles = await FetchRawRepoFilesAsync(src, repoId, ct).ConfigureAwait(false);
-            return BuildRepoQuantPayload(src, repoId, rawFiles, gpuVramMiB, ramTotalGB, modelsRoot);
+            return BuildRepoQuantPayload(src, repoId, rawFiles, gpuVramMiB, ramTotalGB, modelsRoot, supportsBasalt);
         }
 
         public bool IsDownloading
@@ -859,8 +1266,21 @@ namespace LlamaPulseNative
             }
         }
 
+        private static string NormalizeRepoPath(string p)
+        {
+            if (string.IsNullOrWhiteSpace(p)) return "";
+            return p.Trim().Replace('\\', '/').TrimStart('/');
+        }
+
         public Dictionary<string, object> EnqueueDownload(string source, string repoId, string quantName, List<HubDownloadFileSpec> requestedFiles, string modelsRoot, out bool shouldStartNow)
         {
+            CancellationTokenSource unusedCts;
+            return EnqueueDownload(source, repoId, quantName, requestedFiles, modelsRoot, out shouldStartNow, out unusedCts);
+        }
+
+        public Dictionary<string, object> EnqueueDownload(string source, string repoId, string quantName, List<HubDownloadFileSpec> requestedFiles, string modelsRoot, out bool shouldStartNow, out CancellationTokenSource reservedCts)
+        {
+            reservedCts = null;
             string src = NormalizeSource(source);
             if (!IsValidRepoId(repoId)) throw new Exception("无效的模型仓库 ID");
             if (requestedFiles == null || requestedFiles.Count == 0) throw new Exception("下载文件列表为空");
@@ -871,7 +1291,12 @@ namespace LlamaPulseNative
             foreach (var rf in requestedFiles)
             {
                 if (rf == null || string.IsNullOrWhiteSpace(rf.Name)) continue;
-                cloned.Add(new HubDownloadFileSpec { Name = Path.GetFileName(rf.Name.Trim()), IsMmproj = rf.IsMmproj });
+                cloned.Add(new HubDownloadFileSpec
+                {
+                    Name = Path.GetFileName(rf.Name.Trim()),
+                    PathInRepo = NormalizeRepoPath(rf.PathInRepo),
+                    IsMmproj = rf.IsMmproj
+                });
             }
             if (cloned.Count == 0) throw new Exception("下载文件列表为空");
 
@@ -885,6 +1310,17 @@ namespace LlamaPulseNative
             {
                 if (!isDownloading)
                 {
+                    isDownloading = true;
+                    reservedCts = new CancellationTokenSource();
+                    activeCts = reservedCts;
+                    lastTaskSource = src;
+                    lastTaskRepoId = cleanRepo;
+                    lastTaskQuantName = cleanQuant;
+                    lastTaskRequestedFiles = cloned;
+                    lastTaskTargetDir = "";
+                    lastPct = 0;
+                    lastReceivedBytes = 0;
+                    lastTotalBytes = 0;
                     shouldStartNow = true;
                     return new Dictionary<string, object>(StringComparer.Ordinal)
                     {
@@ -978,7 +1414,7 @@ namespace LlamaPulseNative
             };
         }
 
-        public bool TryDequeueNextTask(out string source, out string repoId, out string quantName, out List<HubDownloadFileSpec> files, out string modelsRoot)
+        public bool TryDequeueNextTask(out string source, out string repoId, out string quantName, out List<HubDownloadFileSpec> files, out string modelsRoot, out CancellationTokenSource reservedCts)
         {
             lock (dlLock)
             {
@@ -989,6 +1425,7 @@ namespace LlamaPulseNative
                     quantName = "";
                     files = null;
                     modelsRoot = "";
+                    reservedCts = null;
                     return false;
                 }
                 var next = downloadQueue[0];
@@ -998,8 +1435,432 @@ namespace LlamaPulseNative
                 quantName = next.QuantName;
                 files = next.Files;
                 modelsRoot = next.ModelsRoot;
+                isDownloading = true;
+                reservedCts = new CancellationTokenSource();
+                activeCts = reservedCts;
+                lastTaskSource = source;
+                lastTaskRepoId = repoId;
+                lastTaskQuantName = quantName;
+                lastTaskRequestedFiles = files;
+                lastTaskTargetDir = "";
+                lastPct = 0;
+                lastReceivedBytes = 0;
+                lastTotalBytes = 0;
                 return true;
             }
+        }
+
+        public bool TryReserveResumeDownload(out string source, out string repoId, out string quantName, out List<HubDownloadFileSpec> files, out CancellationTokenSource reservedCts)
+        {
+            lock (dlLock)
+            {
+                source = lastTaskSource;
+                repoId = lastTaskRepoId;
+                quantName = lastTaskQuantName;
+                files = new List<HubDownloadFileSpec>();
+                reservedCts = null;
+                if (isDownloading || string.IsNullOrEmpty(lastTaskRepoId) || lastTaskRequestedFiles == null || lastTaskRequestedFiles.Count == 0)
+                {
+                    return false;
+                }
+                foreach (var rf in lastTaskRequestedFiles)
+                {
+                    files.Add(new HubDownloadFileSpec
+                    {
+                        Name = rf.Name,
+                        PathInRepo = NormalizeRepoPath(rf.PathInRepo),
+                        IsMmproj = rf.IsMmproj
+                    });
+                }
+                isDownloading = true;
+                reservedCts = new CancellationTokenSource();
+                activeCts = reservedCts;
+                lastTaskTargetDir = "";
+                lastPct = 0;
+                lastReceivedBytes = 0;
+                lastTotalBytes = 0;
+                return true;
+            }
+        }
+
+        private const long ParallelDownloadThresholdBytes = 32L * 1024 * 1024;
+        private const int ParallelConnectionCount = 8;
+        private const long ParallelChunkBytes = 16L * 1024 * 1024;
+
+        private static bool IsSupportedPartFile(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return false;
+            return path.EndsWith(".gguf.part", StringComparison.OrdinalIgnoreCase) ||
+                   path.EndsWith(".basalt.part", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static long ComputeDoneBytesFromChunksFile(string chunksPath, long expectedFileSize)
+        {
+            try
+            {
+                if (!File.Exists(chunksPath)) return 0;
+                var d = JsonHelper.DeserializeDict(File.ReadAllText(chunksPath, Encoding.UTF8));
+                if (d == null) return 0;
+                long savedSize = JsonHelper.GetLong(d, "size", 0);
+                long chunkSz = JsonHelper.GetLong(d, "chunkSize", ParallelChunkBytes);
+                if (savedSize != expectedFileSize || chunkSz <= 0) return 0;
+                var doneList = JsonHelper.GetList(d, "done");
+                if (doneList == null) return 0;
+                int chunkCount = (int)((expectedFileSize + chunkSz - 1) / chunkSz);
+                var seen = new HashSet<int>();
+                long total = 0;
+                for (int i = 0; i < doneList.Count; i++)
+                {
+                    int idx;
+                    if (!int.TryParse(Convert.ToString(doneList[i]), out idx)) continue;
+                    if (idx < 0 || idx >= chunkCount || !seen.Add(idx)) continue;
+                    long start = idx * chunkSz;
+                    long end = Math.Min(expectedFileSize - 1, start + chunkSz - 1);
+                    total += (end - start + 1);
+                }
+                return Math.Min(expectedFileSize, total);
+            }
+            catch { return 0; }
+        }
+
+        private static void SaveChunksState(string chunksPath, long fileSize, long chunkSize, string sha256, HashSet<int> done)
+        {
+            try
+            {
+                var doneArr = new List<int>(done);
+                doneArr.Sort();
+                var obj = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    { "size", fileSize },
+                    { "chunkSize", chunkSize },
+                    { "sha256", sha256 ?? "" },
+                    { "done", doneArr }
+                };
+                string tmp = chunksPath + ".tmp";
+                File.WriteAllText(tmp, JsonHelper.Serialize(obj), new UTF8Encoding(false));
+                if (File.Exists(chunksPath))
+                {
+                    try { File.Replace(tmp, chunksPath, null, true); }
+                    catch
+                    {
+                        File.Delete(chunksPath);
+                        File.Move(tmp, chunksPath);
+                    }
+                }
+                else
+                {
+                    File.Move(tmp, chunksPath);
+                }
+            }
+            catch { }
+        }
+
+        private async Task<bool> TryDownloadFileParallelAsync(
+            HttpClient client,
+            string src,
+            string repoId,
+            string quantName,
+            int fileIdx,
+            int fileCount,
+            HubDownloadFileSpec f,
+            string safeName,
+            Uri dlUri,
+            string partPath,
+            string finalPath,
+            bool hasExpectedSha,
+            long grandDoneBefore,
+            long grandTotal,
+            string targetDir,
+            CancellationToken ct)
+        {
+            if (f.Size < ParallelDownloadThresholdBytes) return false;
+            string chunksPath = partPath + ".chunks";
+            // Preserve seamless resume for legacy sequential .part files without .chunks metadata
+            if (File.Exists(partPath) && !File.Exists(chunksPath))
+            {
+                try { if (new FileInfo(partPath).Length > 0) return false; } catch { return false; }
+            }
+
+            // Probe Range support with a 1-byte GET
+            bool supportsRange = false;
+            try
+            {
+                using (var probe = await SendValidatedAsync(client, src, HttpMethod.Get, dlUri, null, 0, 0, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false))
+                {
+                    if (probe.StatusCode == HttpStatusCode.PartialContent &&
+                        probe.Content.Headers.ContentRange != null &&
+                        probe.Content.Headers.ContentRange.HasLength &&
+                        probe.Content.Headers.ContentRange.Length.HasValue &&
+                        probe.Content.Headers.ContentRange.Length.Value == f.Size)
+                    {
+                        supportsRange = true;
+                    }
+                }
+            }
+            catch (OperationCanceledException) { throw; }
+            catch { return false; }
+
+            if (!supportsRange) return false;
+
+            int chunkCount = (int)((f.Size + ParallelChunkBytes - 1) / ParallelChunkBytes);
+            var done = new HashSet<int>();
+            bool reusedExisting = false;
+
+            if (File.Exists(chunksPath) && File.Exists(partPath))
+            {
+                try
+                {
+                    long curPartLen = new FileInfo(partPath).Length;
+                    var meta = JsonHelper.DeserializeDict(File.ReadAllText(chunksPath, Encoding.UTF8));
+                    string savedSha = meta != null ? JsonHelper.GetStr(meta, "sha256", "").Trim() : "";
+                    bool shaMatch = string.IsNullOrEmpty(savedSha) || string.IsNullOrEmpty(f.Sha256) ||
+                                    string.Equals(savedSha, f.Sha256, StringComparison.OrdinalIgnoreCase);
+                    if (curPartLen == f.Size && meta != null && shaMatch &&
+                        JsonHelper.GetLong(meta, "size", 0) == f.Size &&
+                        JsonHelper.GetLong(meta, "chunkSize", 0) == ParallelChunkBytes)
+                    {
+                        var dl = JsonHelper.GetList(meta, "done");
+                        if (dl != null)
+                        {
+                            for (int k = 0; k < dl.Count; k++)
+                            {
+                                int cIdx;
+                                if (int.TryParse(Convert.ToString(dl[k]), out cIdx) && cIdx >= 0 && cIdx < chunkCount)
+                                {
+                                    done.Add(cIdx);
+                                }
+                            }
+                        }
+                        reusedExisting = true;
+                    }
+                }
+                catch { }
+            }
+
+            if (!reusedExisting)
+            {
+                using (var fsInit = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite))
+                {
+                    fsInit.SetLength(f.Size);
+                }
+                done.Clear();
+                SaveChunksState(chunksPath, f.Size, ParallelChunkBytes, f.Sha256, done);
+            }
+
+            var pending = new Queue<int>();
+            long alreadyDoneBytes = 0;
+            for (int c = 0; c < chunkCount; c++)
+            {
+                if (done.Contains(c))
+                {
+                    long s = c * ParallelChunkBytes;
+                    long e = Math.Min(f.Size - 1, s + ParallelChunkBytes - 1);
+                    alreadyDoneBytes += (e - s + 1);
+                }
+                else
+                {
+                    pending.Enqueue(c);
+                }
+            }
+
+            int workerCount = Math.Min(ParallelConnectionCount, Math.Max(1, pending.Count));
+            long receivedFileBytes = alreadyDoneBytes;
+            long sessionBytes = 0;
+            object chunkLock = new object();
+            object uiLock = new object();
+            var sw = Stopwatch.StartNew();
+            long lastUiMs = 0;
+            long lastSaveMs = 0;
+
+            engine.PushLog(
+                string.Format("[ModelHub] 启用 {0} 线程 HTTP Range 分片并发下载 ({1}/{2}): {3} · {4} 个分片{5}",
+                    workerCount, fileIdx + 1, fileCount, safeName, chunkCount,
+                    alreadyDoneBytes > 0 ? string.Format(" (已断点完成 {0:F1} MB)", alreadyDoneBytes / (1024.0 * 1024.0)) : ""),
+                "stdout");
+
+            EmitStatus("downloading",
+                string.Format("({0}/{1}) {2} · 正在启动 {3} 线程分片下载...", fileIdx + 1, fileCount, safeName, workerCount),
+                (int)Math.Min(98, Math.Round((grandDoneBefore + alreadyDoneBytes) / (double)Math.Max(1, grandTotal) * 100.0)),
+                src, repoId, quantName, fileIdx + 1, fileCount, safeName,
+                grandDoneBefore + alreadyDoneBytes, grandTotal, 0, -1, targetDir);
+
+            Exception firstWorkerError = null;
+            using (var workerCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            {
+                Func<Task> runWorker = async () =>
+                {
+                    byte[] buf = new byte[131072];
+                    while (!workerCts.Token.IsCancellationRequested)
+                    {
+                        int chunkIdx;
+                        lock (chunkLock)
+                        {
+                            if (pending.Count == 0) return;
+                            chunkIdx = pending.Dequeue();
+                        }
+                        long start = chunkIdx * ParallelChunkBytes;
+                        long end = Math.Min(f.Size - 1, start + ParallelChunkBytes - 1);
+                        long expectedLen = end - start + 1;
+
+                        Exception lastErr = null;
+                        bool chunkOk = false;
+                        for (int attempt = 0; attempt < 3; attempt++)
+                        {
+                            workerCts.Token.ThrowIfCancellationRequested();
+                            long attemptWritten = 0;
+                            bool needRetryDelay = false;
+                            try
+                            {
+                                using (var resp = await SendValidatedAsync(client, src, HttpMethod.Get, dlUri, null, start, end, HttpCompletionOption.ResponseHeadersRead, workerCts.Token).ConfigureAwait(false))
+                                {
+                                    if (resp.StatusCode != HttpStatusCode.PartialContent)
+                                    {
+                                        throw new IOException("远端未返回 206 Partial Content");
+                                    }
+                                    var cr = resp.Content.Headers.ContentRange;
+                                    if (cr == null || !cr.HasRange || !cr.From.HasValue || cr.From.Value != start ||
+                                        (cr.HasLength && cr.Length.HasValue && cr.Length.Value != f.Size))
+                                    {
+                                        throw new IOException("分片 Content-Range 起始偏移或总长不匹配");
+                                    }
+                                    using (var netStream = await resp.Content.ReadAsStreamAsync().ConfigureAwait(false))
+                                    using (var fs = new FileStream(partPath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite, 262144, true))
+                                    {
+                                        fs.Seek(start, SeekOrigin.Begin);
+                                        while (true)
+                                        {
+                                            int n = await netStream.ReadAsync(buf, 0, buf.Length, workerCts.Token).ConfigureAwait(false);
+                                            if (n <= 0) break;
+                                            if (attemptWritten + n > expectedLen)
+                                            {
+                                                throw new IOException("分片返回字节数超出范围");
+                                            }
+                                            await fs.WriteAsync(buf, 0, n, workerCts.Token).ConfigureAwait(false);
+                                            attemptWritten += n;
+                                            long curRec = Interlocked.Add(ref receivedFileBytes, n);
+                                            long curSess = Interlocked.Add(ref sessionBytes, n);
+
+                                            long elapsedMs = sw.ElapsedMilliseconds;
+                                            bool shouldEmit = false;
+                                            lock (uiLock)
+                                            {
+                                                if (elapsedMs - lastUiMs >= 250 || curRec >= f.Size)
+                                                {
+                                                    lastUiMs = elapsedMs;
+                                                    shouldEmit = true;
+                                                }
+                                            }
+                                            if (shouldEmit)
+                                            {
+                                                double sec = Math.Max(0.1, elapsedMs / 1000.0);
+                                                double mbps = (curSess / (1024.0 * 1024.0)) / sec;
+                                                long totalRec = grandDoneBefore + curRec;
+                                                int pct = (int)Math.Min(98, Math.Max(0, Math.Round((double)totalRec / Math.Max(1, grandTotal) * 100.0)));
+                                                long remainBytes = Math.Max(0, grandTotal - totalRec);
+                                                int etaSec = mbps > 0.05 ? (int)Math.Round((remainBytes / (1024.0 * 1024.0)) / mbps) : -1;
+                                                EmitStatus("downloading",
+                                                    string.Format("({0}/{1}) {2} · {3:F1} / {4:F1} MB ({5:F2} MB/s · {6}线程)",
+                                                        fileIdx + 1, fileCount, safeName,
+                                                        curRec / (1024.0 * 1024.0),
+                                                        f.Size / (1024.0 * 1024.0),
+                                                        mbps, workerCount),
+                                                    pct, src, repoId, quantName, fileIdx + 1, fileCount, safeName,
+                                                    totalRec, grandTotal, mbps, etaSec, targetDir);
+                                            }
+                                        }
+                                    }
+                                    if (attemptWritten != expectedLen)
+                                    {
+                                        throw new IOException(string.Format("分片未完整收满 ({0}/{1})", attemptWritten, expectedLen));
+                                    }
+                                    chunkOk = true;
+                                    break;
+                                }
+                            }
+                            catch (OperationCanceledException)
+                            {
+                                if (attemptWritten > 0) Interlocked.Add(ref receivedFileBytes, -attemptWritten);
+                                throw;
+                            }
+                            catch (Exception ex)
+                            {
+                                if (attemptWritten > 0) Interlocked.Add(ref receivedFileBytes, -attemptWritten);
+                                lastErr = ex;
+                                if (attempt < 2) needRetryDelay = true;
+                            }
+                            if (needRetryDelay)
+                            {
+                                await Task.Delay(attempt == 0 ? 400 : 900, workerCts.Token).ConfigureAwait(false);
+                            }
+                        }
+
+                        if (!chunkOk)
+                        {
+                            Exception workerErr = new Exception(string.Format("分片 #{0} 连续重试 3 次失败: {1}", chunkIdx, lastErr != null ? lastErr.Message : "未知错误"));
+                            Interlocked.CompareExchange(ref firstWorkerError, workerErr, null);
+                            workerCts.Cancel();
+                            throw workerErr;
+                        }
+
+                        lock (chunkLock)
+                        {
+                            done.Add(chunkIdx);
+                            long nowMs = sw.ElapsedMilliseconds;
+                            if (nowMs - lastSaveMs >= 1500 || done.Count == chunkCount)
+                            {
+                                lastSaveMs = nowMs;
+                                SaveChunksState(chunksPath, f.Size, ParallelChunkBytes, f.Sha256, done);
+                            }
+                        }
+                    }
+                };
+
+                var tasks = new List<Task>(workerCount);
+                for (int w = 0; w < workerCount; w++) tasks.Add(Task.Run(runWorker));
+
+                try
+                {
+                    await Task.WhenAll(tasks).ConfigureAwait(false);
+                }
+                catch
+                {
+                    lock (chunkLock) SaveChunksState(chunksPath, f.Size, ParallelChunkBytes, f.Sha256, done);
+                    if (!ct.IsCancellationRequested && firstWorkerError != null)
+                    {
+                        throw firstWorkerError;
+                    }
+                    throw;
+                }
+            }
+
+            if (done.Count != chunkCount)
+            {
+                throw new Exception("分片下载未全部完成: " + safeName);
+            }
+
+            if (hasExpectedSha)
+            {
+                EmitStatus("downloading", string.Format("下载完成，正在校验完整 SHA-256 ({0}/{1}) {2}...", fileIdx + 1, fileCount, safeName),
+                    99, src, repoId, quantName, fileIdx + 1, fileCount, safeName,
+                    grandDoneBefore + f.Size, grandTotal, 0, -1, targetDir);
+                string fullHex = ComputeFileSha256Hex(partPath, ct);
+                if (!string.Equals(fullHex, f.Sha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    try { File.Delete(partPath); } catch { }
+                    try { File.Delete(chunksPath); } catch { }
+                    throw new Exception("并发分片完整 SHA-256 校验失败，已清理损坏文件: " + safeName);
+                }
+                engine.PushLog(string.Format("[ModelHub] 并发分片 SHA-256 校验通过: {0} ({1}...)", safeName, fullHex.Substring(0, 12)), "stdout");
+            }
+            else
+            {
+                engine.PushLog("[ModelHub] 注意：远端源未提供 SHA-256，仅按文件体积校验: " + safeName, "warn");
+            }
+
+            try { if (File.Exists(chunksPath)) File.Delete(chunksPath); } catch { }
+            if (File.Exists(finalPath)) File.Delete(finalPath);
+            File.Move(partPath, finalPath);
+            return true;
         }
 
         private bool HasPartialFilesInDir(string dir, List<HubDownloadFileSpec> reqFiles)
@@ -1016,8 +1877,10 @@ namespace LlamaPulseNative
                         if (File.Exists(Path.Combine(dir, sn + ".part"))) return true;
                     }
                 }
-                string[] parts = Directory.GetFiles(dir, "*.gguf.part");
-                return parts != null && parts.Length > 0;
+                string[] gParts = Directory.GetFiles(dir, "*.gguf.part");
+                if (gParts != null && gParts.Length > 0) return true;
+                string[] bParts = Directory.GetFiles(dir, "*.basalt.part");
+                return bParts != null && bParts.Length > 0;
             }
             catch { return false; }
         }
@@ -1036,7 +1899,12 @@ namespace LlamaPulseNative
                 }
                 foreach (var rf in lastTaskRequestedFiles)
                 {
-                    files.Add(new HubDownloadFileSpec { Name = rf.Name, IsMmproj = rf.IsMmproj });
+                    files.Add(new HubDownloadFileSpec
+                    {
+                        Name = rf.Name,
+                        PathInRepo = NormalizeRepoPath(rf.PathInRepo),
+                        IsMmproj = rf.IsMmproj
+                    });
                 }
                 return true;
             }
@@ -1088,9 +1956,9 @@ namespace LlamaPulseNative
             {
                 string full = Path.GetFullPath(specificPartPath.Trim());
                 if (!full.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase) ||
-                    !full.EndsWith(".gguf.part", StringComparison.OrdinalIgnoreCase))
+                    !IsSupportedPartFile(full))
                 {
-                    throw new Exception("仅允许删除模型目录内的 .gguf.part 断点文件");
+                    throw new Exception("仅允许删除模型目录内的 .gguf.part / .basalt.part 断点文件");
                 }
                 string parentDir = Path.GetDirectoryName(full);
                 if (ContainsReparsePointInChain(parentDir, resolvedRoot))
@@ -1102,6 +1970,11 @@ namespace LlamaPulseNative
                     try { freedBytes += new FileInfo(full).Length; } catch { }
                     File.Delete(full);
                     deletedCount++;
+                }
+                string chunkSidecar = full + ".chunks";
+                if (File.Exists(chunkSidecar))
+                {
+                    try { File.Delete(chunkSidecar); } catch { }
                 }
                 if (!string.IsNullOrEmpty(parentDir))
                 {
@@ -1145,6 +2018,18 @@ namespace LlamaPulseNative
                             foreach (string pf in Directory.GetFiles(resolvedTask, "*.gguf.part"))
                             {
                                 toDelete.Add(pf);
+                            }
+                            foreach (string pf in Directory.GetFiles(resolvedTask, "*.basalt.part"))
+                            {
+                                toDelete.Add(pf);
+                            }
+                            foreach (string cf in Directory.GetFiles(resolvedTask, "*.part.chunks"))
+                            {
+                                toDelete.Add(cf);
+                            }
+                            foreach (string ctf in Directory.GetFiles(resolvedTask, "*.part.chunks.tmp"))
+                            {
+                                toDelete.Add(ctf);
                             }
                         }
                         catch { }
@@ -1273,21 +2158,8 @@ namespace LlamaPulseNative
             }
         }
 
-        public async Task StartDownloadAsync(string source, string repoId, string quantName, List<HubDownloadFileSpec> requestedFiles, string modelsRoot)
+        public Task StartDownloadAsync(string source, string repoId, string quantName, List<HubDownloadFileSpec> requestedFiles, string modelsRoot)
         {
-            string src = NormalizeSource(source);
-            if (!IsValidRepoId(repoId)) throw new Exception("无效的模型仓库 ID");
-            if (requestedFiles == null || requestedFiles.Count == 0) throw new Exception("下载文件列表为空");
-            if (requestedFiles.Count > MaxDownloadFileCount) throw new Exception("单次下载文件数量超出上限");
-            if (string.IsNullOrWhiteSpace(modelsRoot)) throw new Exception("尚未配置本地模型目录");
-
-            var clonedReq = new List<HubDownloadFileSpec>();
-            foreach (var rf in requestedFiles)
-            {
-                if (rf == null || string.IsNullOrWhiteSpace(rf.Name)) continue;
-                clonedReq.Add(new HubDownloadFileSpec { Name = Path.GetFileName(rf.Name.Trim()), IsMmproj = rf.IsMmproj });
-            }
-
             CancellationTokenSource cts;
             lock (dlLock)
             {
@@ -1295,6 +2167,38 @@ namespace LlamaPulseNative
                 isDownloading = true;
                 activeCts = new CancellationTokenSource();
                 cts = activeCts;
+            }
+            return RunReservedDownloadAsync(source, repoId, quantName, requestedFiles, modelsRoot, cts);
+        }
+
+        public async Task RunReservedDownloadAsync(string source, string repoId, string quantName, List<HubDownloadFileSpec> requestedFiles, string modelsRoot, CancellationTokenSource cts)
+        {
+            string src = NormalizeSource(source);
+            if (!IsValidRepoId(repoId) || requestedFiles == null || requestedFiles.Count == 0 || requestedFiles.Count > MaxDownloadFileCount || string.IsNullOrWhiteSpace(modelsRoot))
+            {
+                lock (dlLock)
+                {
+                    isDownloading = false;
+                    if (activeCts == cts) activeCts = null;
+                }
+                try { cts.Dispose(); } catch { }
+                throw new Exception("下载参数无效");
+            }
+
+            var clonedReq = new List<HubDownloadFileSpec>();
+            foreach (var rf in requestedFiles)
+            {
+                if (rf == null || string.IsNullOrWhiteSpace(rf.Name)) continue;
+                clonedReq.Add(new HubDownloadFileSpec
+                {
+                    Name = Path.GetFileName(rf.Name.Trim()),
+                    PathInRepo = NormalizeRepoPath(rf.PathInRepo),
+                    IsMmproj = rf.IsMmproj
+                });
+            }
+
+            lock (dlLock)
+            {
                 lastTaskSource = src;
                 lastTaskRepoId = repoId.Trim();
                 lastTaskQuantName = quantName ?? "";
@@ -1333,37 +2237,61 @@ namespace LlamaPulseNative
                 lock (dlLock) { lastTaskTargetDir = targetDir; }
 
                 // H1: Re-fetch authoritative repository manifest from upstream; never trust client URL/size/sha256
+                // 中-1: Match by normalized PathInRepo first so duplicate basenames across subdirectories never collide
                 EmitStatus("downloading", "正在向模型源核对文件清单与校验信息...", 0, src, repoId, quantName, 0, totalFileCount, "", 0, 0, 0, -1, targetDir);
                 var rawManifest = await FetchRawRepoFilesAsync(src, repoId.Trim(), cts.Token).ConfigureAwait(false);
+                var manifestByPath = new Dictionary<string, HubDownloadFileSpec>(StringComparer.OrdinalIgnoreCase);
                 var manifestByName = new Dictionary<string, HubDownloadFileSpec>(StringComparer.OrdinalIgnoreCase);
                 foreach (var mf in rawManifest)
                 {
                     if (mf == null || string.IsNullOrEmpty(mf.Name)) continue;
                     string mfn = Path.GetFileName(mf.Name);
-                    if (!mfn.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!IsSupportedModelExt(mfn)) continue;
+                    string mfp = NormalizeRepoPath(mf.PathInRepo);
+                    if (!string.IsNullOrEmpty(mfp) && !manifestByPath.ContainsKey(mfp)) manifestByPath[mfp] = mf;
                     if (!manifestByName.ContainsKey(mfn)) manifestByName[mfn] = mf;
                 }
 
                 var files = new List<HubDownloadFileSpec>();
-                var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var seenBasenames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var rf in requestedFiles)
                 {
                     if (rf == null || string.IsNullOrWhiteSpace(rf.Name)) continue;
                     string reqBase = Path.GetFileName(rf.Name.Trim());
-                    if (!reqBase.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase))
+                    string reqPath = NormalizeRepoPath(rf.PathInRepo);
+                    if (!IsSupportedModelExt(reqBase))
                     {
-                        throw new Exception("仅允许下载 .gguf 模型文件: " + reqBase);
+                        throw new Exception("仅允许下载 .gguf / .basalt 模型文件: " + reqBase);
                     }
-                    if (!seenNames.Add(reqBase)) continue;
-                    HubDownloadFileSpec authSpec;
-                    if (!manifestByName.TryGetValue(reqBase, out authSpec))
+                    HubDownloadFileSpec authSpec = null;
+                    if (!string.IsNullOrEmpty(reqPath))
                     {
-                        throw new Exception("文件不在远端仓库官方清单中，已拒绝下载: " + reqBase);
+                        manifestByPath.TryGetValue(reqPath, out authSpec);
                     }
+                    if (authSpec == null)
+                    {
+                        manifestByName.TryGetValue(reqBase, out authSpec);
+                    }
+                    if (authSpec == null)
+                    {
+                        throw new Exception("文件不在远端仓库官方清单中，已拒绝下载: " + (!string.IsNullOrEmpty(reqPath) ? reqPath : reqBase));
+                    }
+                    string authKey = NormalizeRepoPath(authSpec.PathInRepo);
+                    if (string.IsNullOrEmpty(authKey)) authKey = Path.GetFileName(authSpec.Name);
+                    if (!seenKeys.Add(authKey)) continue;
+
+                    string localBase = Path.GetFileName(authSpec.Name);
+                    string prevPathForBase;
+                    if (seenBasenames.TryGetValue(localBase, out prevPathForBase))
+                    {
+                        throw new Exception("检测到不同子目录下存在同名模型文件，已中止以避免覆盖: " + localBase);
+                    }
+                    seenBasenames[localBase] = authKey;
                     files.Add(authSpec);
                 }
 
-                if (files.Count == 0) throw new Exception("未匹配到有效的 .gguf 下载文件");
+                if (files.Count == 0) throw new Exception("未匹配到有效的 .gguf / .basalt 下载文件");
                 totalFileCount = files.Count;
 
                 long grandTotal = 0;
@@ -1391,8 +2319,16 @@ namespace LlamaPulseNative
                         }
                         else if (File.Exists(pp))
                         {
-                            long pl = new FileInfo(pp).Length;
-                            if (pl <= f.Size) have = pl;
+                            string cp = pp + ".chunks";
+                            if (File.Exists(cp))
+                            {
+                                have = ComputeDoneBytesFromChunksFile(cp, f.Size);
+                            }
+                            else
+                            {
+                                long pl = new FileInfo(pp).Length;
+                                if (pl <= f.Size) have = pl;
+                            }
                         }
                         requiredDownloadBytes += Math.Max(0, f.Size - have);
                     }
@@ -1424,6 +2360,7 @@ namespace LlamaPulseNative
 
                 var client = GetClientForSource(src);
                 long grandDoneBefore = 0;
+                bool anyWithoutSha = false;
 
                 for (int i = 0; i < files.Count; i++)
                 {
@@ -1434,6 +2371,7 @@ namespace LlamaPulseNative
                     string finalPath = Path.Combine(targetDir, safeName);
                     string partPath = finalPath + ".part";
                     bool hasExpectedSha = !string.IsNullOrEmpty(f.Sha256) && f.Sha256.Length == 64;
+                    if (!hasExpectedSha) anyWithoutSha = true;
 
                     Uri dlUri;
                     if (!Uri.TryCreate(f.Url, UriKind.Absolute, out dlUri) || !IsAllowedModelHost(src, dlUri))
@@ -1465,14 +2403,15 @@ namespace LlamaPulseNative
                             else
                             {
                                 grandDoneBefore += Math.Max(f.Size, existLen);
-                                engine.PushLog("[ModelHub] 文件已存在且大小一致，跳过: " + safeName, "stdout");
+                                engine.PushLog("[ModelHub] 注意：远端源未提供 SHA-256，已按文件体积跳过已存在文件: " + safeName, "warn");
                                 continue;
                             }
                         }
                     }
 
                     long resumeOffset = 0;
-                    if (File.Exists(partPath))
+                    bool hasParallelChunks = File.Exists(partPath + ".chunks");
+                    if (!hasParallelChunks && File.Exists(partPath))
                     {
                         long partLen = new FileInfo(partPath).Length;
                         if (f.Size > 0 && partLen == f.Size)
@@ -1491,7 +2430,14 @@ namespace LlamaPulseNative
                                 if (File.Exists(finalPath)) File.Delete(finalPath);
                                 File.Move(partPath, finalPath);
                                 grandDoneBefore += partLen;
-                                engine.PushLog("[ModelHub] 断点文件已完成并通过校验: " + safeName, "stdout");
+                                if (hasExpectedSha)
+                                {
+                                    engine.PushLog("[ModelHub] 断点文件已完成并通过校验: " + safeName, "stdout");
+                                }
+                                else
+                                {
+                                    engine.PushLog("[ModelHub] 注意：远端源未提供 SHA-256，仅按文件体积校验: " + safeName, "warn");
+                                }
                                 continue;
                             }
                             engine.PushLog("[ModelHub] 断点文件 SHA-256 不匹配，删除并重新下载: " + safeName, "warn");
@@ -1519,6 +2465,22 @@ namespace LlamaPulseNative
                         (int)Math.Min(98, Math.Round((grandDoneBefore + resumeOffset) / (double)Math.Max(1, grandTotal) * 100.0)),
                         src, repoId, quantName, i + 1, files.Count, safeName,
                         grandDoneBefore + resumeOffset, grandTotal, 0, -1, targetDir);
+
+                    // Fast path: 8-thread HTTP Range parallel chunk download for files >= 32 MB
+                    if (resumeOffset == 0 && f.Size >= ParallelDownloadThresholdBytes)
+                    {
+                        bool usedParallel = await TryDownloadFileParallelAsync(
+                            client, src, repoId, quantName, i, files.Count, f, safeName, dlUri,
+                            partPath, finalPath, hasExpectedSha, grandDoneBefore, grandTotal, targetDir, cts.Token).ConfigureAwait(false);
+                        if (usedParallel)
+                        {
+                            grandDoneBefore += f.Size;
+                            continue;
+                        }
+                        // Clean up stale .chunks sidecar files before sequential fallback (FileMode.Create)
+                        try { if (File.Exists(partPath + ".chunks")) File.Delete(partPath + ".chunks"); } catch { }
+                        try { if (File.Exists(partPath + ".chunks.tmp")) File.Delete(partPath + ".chunks.tmp"); } catch { }
+                    }
 
                     using (var resp = await SendValidatedAsync(client, src, HttpMethod.Get, dlUri, null, resumeOffset > 0 ? (long?)resumeOffset : null, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false))
                     {
@@ -1635,6 +2597,11 @@ namespace LlamaPulseNative
                             engine.PushLog(string.Format("[ModelHub] 续传完整 SHA-256 校验通过: {0} ({1}...)", safeName, fullHex.Substring(0, 12)), "stdout");
                         }
 
+                        if (!hasExpectedSha)
+                        {
+                            engine.PushLog("[ModelHub] 注意：远端源未提供 SHA-256，仅按文件体积校验: " + safeName, "warn");
+                        }
+
                         if (File.Exists(finalPath)) File.Delete(finalPath);
                         File.Move(partPath, finalPath);
                         grandDoneBefore += fileExpected > 0 ? fileExpected : f.Size;
@@ -1649,7 +2616,9 @@ namespace LlamaPulseNative
                     { "quantName", quantName }
                 });
                 engine.PushLog(string.Format("[ModelHub] 模型下载完成: {0} ({1}) -> {2}", repoId, quantName, targetDir), "stdout");
-                EmitStatus("done", string.Format("下载完成！已自动识别 {0} · 可直接在输入框左下角切换使用", quantName), 100, src, repoId, quantName, files.Count, files.Count, "", grandTotal, grandTotal, 0, 0, targetDir);
+                string doneMsg = string.Format("下载完成！已自动识别 {0} · 可直接在输入框左下角切换使用", quantName);
+                if (anyWithoutSha) doneMsg += "（注：源未提供 SHA-256，仅体积校验）";
+                EmitStatus("done", doneMsg, 100, src, repoId, quantName, files.Count, files.Count, "", grandTotal, grandTotal, 0, 0, targetDir);
                 completedNormally = true;
             }
             catch (OperationCanceledException)
@@ -1681,13 +2650,14 @@ namespace LlamaPulseNative
                 {
                     string ns, nr, nq, nm;
                     List<HubDownloadFileSpec> nf;
-                    if (TryDequeueNextTask(out ns, out nr, out nq, out nf, out nm))
+                    CancellationTokenSource nextCts;
+                    if (TryDequeueNextTask(out ns, out nr, out nq, out nf, out nm, out nextCts))
                     {
                         var _next = Task.Run(async () =>
                         {
                             try
                             {
-                                await StartDownloadAsync(ns, nr, nq, nf, nm).ConfigureAwait(false);
+                                await RunReservedDownloadAsync(ns, nr, nq, nf, nm, nextCts).ConfigureAwait(false);
                             }
                             catch (Exception qex)
                             {

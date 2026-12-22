@@ -38,8 +38,15 @@
     }
     return `<!DOCTYPE html><html><head><meta charset="utf-8">${IFRAME_SANDBOX_CSP}</head><body>${cleaned}</body></html>`;
   }
-  const speedHistory = [];
-  const gpuHistory = [];
+  const speedHistory = []; // ring buffer up to 60 turns: { ts, g, p, ttftMs, model }
+  const gpuHistory = [];   // ring buffer up to 150 samples (~5 min): { ts, v, vGB, vTotGB, p, pW, pLim, t, tPct, util }
+  let activeModelMeta = null;
+  let activeTurnHwTracker = null;
+  let speedHoverIdx = -1;
+  let gpuHoverIdx = -1;
+  let selectedPresetEditId = 'default';
+  let draftPromptPresets = null;
+  let reportCardState = { mode: 'single', scope: 'turn', style: 'auto', turnTelemetry: null, chat: null, msgModel: '', compareData: null };
 
   const $ = (id) => document.getElementById(id);
   const L = (zh, en) => (window.LP_I18N && window.LP_I18N.isEn()) ? en : zh;
@@ -90,7 +97,7 @@
   function basenameNoExt(p) {
     if (!p) return '';
     const name = String(p).split(/[\\/]/).pop();
-    return name.replace(/-00001-of-\d{5}\.gguf$/i, '').replace(/\.gguf$/i, '');
+    return name.replace(/-00001-of-\d{5}\.gguf$/i, '').replace(/\.(gguf|basalt)$/i, '');
   }
 
   // Extract clean primary name & quant tag (e.g. "Qwen4-35B-A3B-UD-IQ4_XS" -> { shortName: "Qwen4-35B-A3B", quant: "UD-IQ4_XS" })
@@ -148,12 +155,19 @@
     }
 
     text = escapeHtml(text);
-    text = text.replace(/`([^`\n]+)`/g, '<code class="inline-code">$1</code>');
+    // Stash inline code / links / citations behind unique tokens so later ** / * emphasis regexes cannot corrupt them.
+    const inlineStash = [];
+    const stashSeed = Math.random().toString(36).slice(2, 8);
+    const stashInline = (html) => {
+      inlineStash.push(html);
+      return `@@LPI${stashSeed}_${inlineStash.length - 1}@@`;
+    };
+    text = text.replace(/`([^`\n]+)`/g, (_, code) => stashInline(`<code class="inline-code">${code}</code>`));
     // Standard Markdown links [label](https://...)
     text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (full, label, url) => {
-      const safe = safeHttpUrl(url);
+      const safe = safeHttpUrl(url.replace(/&amp;/g, '&'));
       if (!safe) return full;
-      return `<a class="md-link" href="${escapeHtml(safe)}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+      return stashInline(`<a class="md-link" href="${escapeHtml(safe)}" target="_blank" rel="noopener noreferrer">${label}</a>`);
     });
     // Clickable inline search citations: [来源 1], [来源1, 2], 【来源 3】, [1], [1][2]
     if (Array.isArray(searchResults) && searchResults.length > 0) {
@@ -181,11 +195,19 @@
       text = text.replace(/(?:\[|【)\s*(?:来源\s*)?(\d+(?:\s*[,，、/]\s*(?:来源\s*)?\d+)*)\s*(?:\]|】)/g, (full, numsStr) => {
         const nums = numsStr.match(/\d+/g) || [];
         const pills = nums.map((n) => makeCitePill(Number(n))).filter(Boolean);
-        return pills.length > 0 ? pills.join('') : full;
+        return pills.length > 0 ? stashInline(pills.join('')) : full;
       });
     }
     text = text.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
     text = text.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
+    if (inlineStash.length > 0) {
+      const stashRe = new RegExp(`@@LPI${stashSeed}_(\\d+)@@`, 'g');
+      for (let pass = 0; pass < 3 && stashRe.test(text); pass++) {
+        stashRe.lastIndex = 0;
+        text = text.replace(stashRe, (_, n) => inlineStash[Number(n)] || '');
+        stashRe.lastIndex = 0;
+      }
+    }
 
     const lines = text.split(/\r?\n/);
     const out = [];
@@ -247,6 +269,7 @@
     html = html.replace(/@@CODEBLOCK_(\d+)@@/g, (_, idxStr) => {
       const idx = Number(idxStr);
       const blk = codeBlocks[idx];
+      if (!blk) return _;
       const lineCount = blk.code ? blk.code.split('\n').length : 0;
       const langLow = (blk.lang || '').toLowerCase();
       const svgMatch = blk.code.match(/<svg[\s\S]*?<\/svg>/i);
@@ -263,16 +286,30 @@
             svgStr = svgStr.replace(/<svg/i, '<svg xmlns="http://www.w3.org/2000/svg"');
           }
           const svgB64 = b64Encode(svgStr);
+          const hasSvgScript = /<script\b|\bon[a-z]+\s*=|javascript:/i.test(svgStr);
           const wrapper = `<!DOCTYPE html><html><head><meta charset="utf-8">${IFRAME_SANDBOX_CSP}<style>html,body{margin:0;padding:0;width:100%;height:100%;display:flex;align-items:center;justify-content:center;background:transparent;overflow:hidden;}svg{max-width:100%;max-height:100%;width:auto;height:auto;border-radius:6px;}</style></head><body>${svgStr}</body></html>`;
-          previewHtml = `<div class="visual-preview-card">
+          if (hasSvgScript) {
+            previewHtml = `<div class="visual-preview-card">
             <div class="visual-preview-bar">
-              <span>🎨 SVG 矢量图 / 动画实时预览</span>
-              <button class="btn-copy-code btn-dl-svg" data-svg="${svgB64}">⬇ 下载 SVG</button>
+              <span>${L('🎨 SVG 交互预览（含脚本）', '🎨 SVG Preview (contains script)')}</span>
+              <div style="display:flex;gap:6px;align-items:center;">
+                <button class="btn-copy-code btn-run-svg" data-srcdoc="${b64Encode(wrapper)}">${L('▶ 运行 SVG 脚本预览', '▶ Run SVG Script Preview')}</button>
+                <button class="btn-copy-code btn-dl-svg" data-svg="${svgB64}">${L('⬇ 下载 SVG', '⬇ Download SVG')}</button>
+              </div>
+            </div>
+            <div class="visual-preview-stage svg-stage-holder hidden"></div>
+          </div>`;
+          } else {
+            previewHtml = `<div class="visual-preview-card">
+            <div class="visual-preview-bar">
+              <span>${L('🎨 SVG 矢量图 / 动画实时预览', '🎨 Live SVG / Animation Preview')}</span>
+              <button class="btn-copy-code btn-dl-svg" data-svg="${svgB64}">${L('⬇ 下载 SVG', '⬇ Download SVG')}</button>
             </div>
             <div class="visual-preview-stage">
-              <iframe class="svg-render-frame" sandbox="allow-scripts" data-srcdoc="${b64Encode(wrapper)}"></iframe>
+              <iframe class="svg-render-frame" sandbox="" data-srcdoc="${b64Encode(wrapper)}"></iframe>
             </div>
           </div>`;
+          }
         } else {
           previewHtml = `<div class="visual-preview-card">
             <div class="visual-preview-bar">
@@ -454,6 +491,26 @@
       return;
     }
 
+    const runSvg = e.target.closest('.btn-run-svg');
+    if (runSvg) {
+      const holder = runSvg.closest('.visual-preview-card').querySelector('.svg-stage-holder');
+      if (holder.classList.contains('hidden')) {
+        const iframe = document.createElement('iframe');
+        iframe.className = 'svg-render-frame';
+        iframe.setAttribute('sandbox', 'allow-scripts');
+        iframe.srcdoc = b64Decode(runSvg.dataset.srcdoc);
+        holder.innerHTML = '';
+        holder.appendChild(iframe);
+        holder.classList.remove('hidden');
+        runSvg.textContent = L('■ 停止预览', '■ Stop Preview');
+      } else {
+        holder.innerHTML = '';
+        holder.classList.add('hidden');
+        runSvg.textContent = L('▶ 运行 SVG 脚本预览', '▶ Run SVG Script Preview');
+      }
+      return;
+    }
+
     const runHtml = e.target.closest('.btn-run-html');
     if (runHtml) {
       const holder = runHtml.closest('.visual-preview-card').querySelector('.html-stage-holder');
@@ -482,47 +539,208 @@
 
   $('lightbox').addEventListener('click', () => $('lightbox').classList.add('hidden'));
 
-  // ================= Sparklines =================
-  function drawSparkline(canvasId, series1, color1, series2, color2, maxOverride = null) {
+  // ================= Sparklines (Multi-Curve + Hover Crosshair) =================
+  function formatClockHHMMSS(ts) {
+    try {
+      const d = new Date(ts);
+      return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
+    } catch { return '--:--:--'; }
+  }
+
+  function drawSparkline(canvasId, series1, color1, series2, color2, maxOverride = null, series3 = null, color3 = null, hoverIdx = -1) {
     const canvas = $(canvasId);
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
     const w = canvas.width;
     const h = canvas.height;
     ctx.clearRect(0, 0, w, h);
-    ctx.strokeStyle = 'rgba(148,163,184,0.1)';
+    ctx.strokeStyle = 'rgba(148,163,184,0.12)';
     ctx.lineWidth = 1;
     for (let g = 1; g <= 3; g++) {
       const y = (h / 4) * g;
       ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
     }
-    const all = [...series1, ...(series2 || [])].filter((v) => typeof v === 'number');
+    const all = [...(series1 || []), ...(series2 || []), ...(series3 || [])].filter((v) => typeof v === 'number' && Number.isFinite(v));
     if (!all.length) return;
     const maxV = maxOverride || Math.max(20, ...all) * 1.15;
+    const padX = 6;
+    const usableW = w - padX * 2;
+    const len = Math.max(series1 ? series1.length : 0, series2 ? series2.length : 0, series3 ? series3.length : 0);
+    const stepX = len > 1 ? usableW / (len - 1) : 0;
+
     const plot = (arr, stroke, fill) => {
       if (!arr || !arr.length) return;
-      const pts = arr.slice(-28);
-      const stepX = pts.length > 1 ? (w - 12) / (pts.length - 1) : 0;
       ctx.beginPath();
-      pts.forEach((v, i) => {
-        const x = 6 + i * stepX;
+      arr.forEach((v, i) => {
+        const x = padX + i * stepX;
         const y = h - 7 - Math.min(1, Math.max(0, v / maxV)) * (h - 14);
         i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
       });
       ctx.strokeStyle = stroke;
-      ctx.lineWidth = 1.8;
+      ctx.lineWidth = 1.65;
       ctx.stroke();
-      if (fill && pts.length > 1) {
-        ctx.lineTo(6 + (pts.length - 1) * stepX, h - 3);
-        ctx.lineTo(6, h - 3);
+      if (fill && arr.length > 1) {
+        ctx.lineTo(padX + (arr.length - 1) * stepX, h - 3);
+        ctx.lineTo(padX, h - 3);
         ctx.closePath();
         ctx.fillStyle = fill;
         ctx.fill();
       }
     };
-    if (series2) plot(series2, color2, null);
+    if (series3 && color3) plot(series3, color3, null);
+    if (series2 && color2) plot(series2, color2, null);
     plot(series1, color1, color1.replace('rgb(', 'rgba(').replace(')', ', 0.12)'));
+
+    if (hoverIdx >= 0 && hoverIdx < len) {
+      const hx = padX + hoverIdx * stepX;
+      ctx.save();
+      ctx.strokeStyle = 'rgba(148,163,184,0.55)';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(hx, 3);
+      ctx.lineTo(hx, h - 3);
+      ctx.stroke();
+      ctx.restore();
+
+      const drawDot = (arr, col) => {
+        if (!arr || hoverIdx >= arr.length || typeof arr[hoverIdx] !== 'number') return;
+        const hy = h - 7 - Math.min(1, Math.max(0, arr[hoverIdx] / maxV)) * (h - 14);
+        ctx.beginPath();
+        ctx.arc(hx, hy, 3.2, 0, Math.PI * 2);
+        ctx.fillStyle = col;
+        ctx.fill();
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      };
+      if (series3 && color3) drawDot(series3, color3);
+      if (series2 && color2) drawDot(series2, color2);
+      drawDot(series1, color1);
+    }
   }
+
+  function redrawSpeedChart() {
+    drawSparkline(
+      'speedChart',
+      speedHistory.map((x) => x.g), 'rgb(52, 211, 153)',
+      speedHistory.map((x) => x.p), 'rgb(129, 140, 248)',
+      null, null, null, speedHoverIdx
+    );
+    const ro = $('speedHoverReadout');
+    if (!ro) return;
+    if (speedHoverIdx >= 0 && speedHoverIdx < speedHistory.length) {
+      const pt = speedHistory[speedHoverIdx];
+      ro.classList.add('is-active');
+      ro.textContent = `${formatClockHHMMSS(pt.ts)} · ${L('生成', 'Gen')} ${pt.g} tok/s · ${L('预填充', 'Prefill')} ${pt.p} tok/s${pt.ttftMs ? ` · TTFT ${pt.ttftMs >= 1000 ? (pt.ttftMs / 1000).toFixed(2) + 's' : pt.ttftMs + 'ms'}` : ''}`;
+    } else {
+      ro.classList.remove('is-active');
+      ro.textContent = speedHistory.length
+        ? L(`已记录 ${speedHistory.length} 轮 · 悬停曲线查看明细`, `${speedHistory.length} turns recorded · Hover chart for details`)
+        : L('最近 60 轮 · 悬停曲线查看明细', 'Last 60 turns · Hover for details');
+    }
+  }
+
+  function redrawGpuChart() {
+    drawSparkline(
+      'gpuChart',
+      gpuHistory.map((x) => x.v), 'rgb(129, 140, 248)',
+      gpuHistory.map((x) => x.p), 'rgb(251, 191, 36)',
+      100,
+      gpuHistory.map((x) => x.tPct), 'rgb(244, 114, 182)',
+      gpuHoverIdx
+    );
+    const ro = $('gpuHoverReadout');
+    if (!ro) return;
+    if (gpuHoverIdx >= 0 && gpuHoverIdx < gpuHistory.length) {
+      const pt = gpuHistory[gpuHoverIdx];
+      ro.classList.add('is-active');
+      ro.textContent = `${formatClockHHMMSS(pt.ts)} · VRAM ${pt.vGB}/${pt.vTotGB}G (${pt.v}%) · ${pt.pW}W · ${pt.t}°C`;
+    } else {
+      ro.classList.remove('is-active');
+      ro.textContent = gpuHistory.length
+        ? L(`已缓存 ${gpuHistory.length} 点（最近 5 分钟）· 悬停查看读数`, `${gpuHistory.length} samples (5 min buffer) · Hover for values`)
+        : L('最近 5 分钟环形缓存 · 悬停查看读数', '5 min ring buffer · Hover for values');
+    }
+  }
+
+  function startTurnHwTracker() {
+    const hw = latestHardware;
+    const now = Date.now();
+    activeTurnHwTracker = {
+      startMs: now,
+      lastSampleMs: now,
+      energyWh: 0,
+      powerSum: hw && Number.isFinite(Number(hw.powerDrawW)) ? Number(hw.powerDrawW) : 0,
+      sampleCount: hw ? 1 : 0,
+      peakVramGB: hw && hw.vramUsedMiB ? Number((hw.vramUsedMiB / 1024).toFixed(2)) : 0,
+      peakTempC: hw && Number.isFinite(Number(hw.gpuTemp)) ? Number(hw.gpuTemp) : 0,
+      peakPowerW: hw && Number.isFinite(Number(hw.powerDrawW)) ? Number(hw.powerDrawW) : 0,
+      lastPowerW: hw && Number.isFinite(Number(hw.powerDrawW)) ? Number(hw.powerDrawW) : 0
+    };
+  }
+
+  function sampleTurnHw(hw) {
+    if (!activeTurnHwTracker || !hw) return;
+    const now = Date.now();
+    const dtMs = Math.max(0, Math.min(15000, now - activeTurnHwTracker.lastSampleMs));
+    const curW = Number(hw.powerDrawW) || 0;
+    const avgSegW = (activeTurnHwTracker.lastPowerW + curW) * 0.5;
+    activeTurnHwTracker.energyWh += (avgSegW * dtMs) / 3600000;
+    activeTurnHwTracker.lastSampleMs = now;
+    activeTurnHwTracker.lastPowerW = curW;
+    activeTurnHwTracker.powerSum += curW;
+    activeTurnHwTracker.sampleCount += 1;
+    const vGB = hw.vramUsedMiB ? Number((hw.vramUsedMiB / 1024).toFixed(2)) : 0;
+    if (vGB > activeTurnHwTracker.peakVramGB) activeTurnHwTracker.peakVramGB = vGB;
+    const tC = Number(hw.gpuTemp) || 0;
+    if (tC > activeTurnHwTracker.peakTempC) activeTurnHwTracker.peakTempC = tC;
+    if (curW > activeTurnHwTracker.peakPowerW) activeTurnHwTracker.peakPowerW = curW;
+  }
+
+  function finishTurnHwTracker() {
+    if (!activeTurnHwTracker) return null;
+    if (latestHardware) sampleTurnHw(latestHardware);
+    const tr = activeTurnHwTracker;
+    activeTurnHwTracker = null;
+    const rate = Number(appConfig?.electricityRate) || 0.6;
+    const energyWh = Number(tr.energyWh.toFixed(4));
+    const costCny = Number(((energyWh / 1000) * rate).toFixed(5));
+    const avgPowerW = tr.sampleCount > 0 ? Math.round(tr.powerSum / tr.sampleCount) : Math.round(tr.lastPowerW);
+    return {
+      energyWh,
+      costCny,
+      avgPowerW,
+      peakPowerW: Math.round(tr.peakPowerW),
+      peakTempC: Math.round(tr.peakTempC),
+      peakVramGB: Number(tr.peakVramGB.toFixed(2))
+    };
+  }
+
+  $('speedChart')?.addEventListener('mousemove', (e) => {
+    if (!speedHistory.length) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
+    const ratio = rect.width > 12 ? (x - 6) / (rect.width - 12) : 0;
+    speedHoverIdx = speedHistory.length <= 1 ? 0 : Math.max(0, Math.min(speedHistory.length - 1, Math.round(ratio * (speedHistory.length - 1))));
+    redrawSpeedChart();
+  });
+  $('speedChart')?.addEventListener('mouseleave', () => {
+    speedHoverIdx = -1;
+    redrawSpeedChart();
+  });
+  $('gpuChart')?.addEventListener('mousemove', (e) => {
+    if (!gpuHistory.length) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
+    const ratio = rect.width > 12 ? (x - 6) / (rect.width - 12) : 0;
+    gpuHoverIdx = gpuHistory.length <= 1 ? 0 : Math.max(0, Math.min(gpuHistory.length - 1, Math.round(ratio * (gpuHistory.length - 1))));
+    redrawGpuChart();
+  });
+  $('gpuChart')?.addEventListener('mouseleave', () => {
+    gpuHoverIdx = -1;
+    redrawGpuChart();
+  });
 
   // ================= Engine & Hardware UI =================
   function selectedModelIsLoaded() {
@@ -537,6 +755,7 @@
   function updateModelDot() {
     const dot = $('composerModelDot');
     if (engineStatus.state === 'loading') dot.dataset.loaded = 'loading';
+    else if (isRemoteEngineMode()) dot.dataset.loaded = appConfig?.remoteBaseUrl ? 'true' : 'false';
     else dot.dataset.loaded = selectedModelIsLoaded() ? 'true' : 'false';
   }
 
@@ -547,10 +766,19 @@
     pill.dataset.state = eng.state;
     const loadedName = parseModelName(eng.loadedModelPath || eng.modelAlias).shortName;
 
+    const isRemoteMode = eng.engineMode === 'remote';
     let text = L('待命 · 未加载模型', 'Idle · No model loaded');
-    if (eng.llamaInstalled === false && eng.state === 'stopped') {
-      text = L('未检测到引擎 · 点击配置', 'Engine missing · Configure');
-    } else if (eng.state === 'running') text = L(`运行中 · ${loadedName || eng.modelAlias}`, `Running · ${loadedName || eng.modelAlias}`);
+    const activeEng = eng.activeEngine || 'llama';
+    const isMissingCur = !isRemoteMode && (eng.engineInstalled === false || (activeEng === 'llama' && eng.llamaInstalled === false));
+    if (isRemoteMode) {
+      text = eng.remoteBaseUrl
+        ? L(`🌐 远程节点 · ${eng.remoteModel || '未选模型'}`, `🌐 Remote · ${eng.remoteModel || 'No model'}`)
+        : L('🌐 远程模式 · 未填写地址', '🌐 Remote · URL missing');
+    } else if (isMissingCur && eng.state === 'stopped') {
+      text = activeEng === 'basalt'
+        ? L('未检测到 Basalt 引擎 · 点击配置', 'Basalt missing · Configure')
+        : L('未检测到引擎 · 点击配置', 'Engine missing · Configure');
+    } else if (eng.state === 'running') text = L(`运行中 · ${loadedName || eng.modelAlias}${activeEng === 'basalt' ? ' (Basalt)' : ''}`, `Running · ${loadedName || eng.modelAlias}${activeEng === 'basalt' ? ' (Basalt)' : ''}`);
     else if (eng.state === 'loading') text = L(`正在加载 ${eng.modelAlias} · ${eng.loadElapsedSec || 0}s`, `Loading ${eng.modelAlias} · ${eng.loadElapsedSec || 0}s`);
     else if (eng.state === 'sleeping') text = L('已休眠 · 0 显存占用', 'Sleeping · 0 VRAM');
     else if (eng.state === 'error') text = L(`引擎异常: ${eng.error || '未知错误'}`, `Engine error: ${eng.error || 'Unknown error'}`);
@@ -558,31 +786,45 @@
 
     const missingCard = $('engineMissingBanner');
     if (missingCard) {
-      const showMissing = eng.llamaInstalled === false;
+      const showMissing = isMissingCur;
       missingCard.classList.toggle('hidden', !showMissing);
       if (showMissing && $('heroMissingDirDesc')) {
-        const curDir = eng.llamaDir || appConfig?.llamaDir || L('默认目录', 'default directory');
-        $('heroMissingDirDesc').textContent = L(
-          `未在「${curDir}」找到 llama-server.exe。你可以点击下方按钮一键在线下载官方 Windows 构建版，或在设置中选择已有目录。`,
-          `llama-server.exe was not found in "${curDir}". Click below to download the official Windows build or select an existing folder in Settings.`
-        );
+        if (activeEng === 'basalt') {
+          const curDir = eng.basaltDir || appConfig?.basaltDir || L('默认目录', 'default directory');
+          $('heroMissingDirDesc').textContent = L(
+            `当前选中了 .basalt 原生 NVFP4 模型，但未在「${curDir}」检测到完整 Basalt 环境 (basalt.exe + .venv)。点击下方按钮一键安装或前往设置配置。`,
+            `A .basalt NVFP4 model is selected, but Basalt (basalt.exe + .venv) was not found in "${curDir}". Click below to install.`
+          );
+        } else {
+          const curDir = eng.llamaDir || appConfig?.llamaDir || L('默认目录', 'default directory');
+          $('heroMissingDirDesc').textContent = L(
+            `未在「${curDir}」找到 llama-server.exe。你可以点击下方按钮一键在线下载官方 Windows 构建版，或在设置中选择已有目录。`,
+            `llama-server.exe was not found in "${curDir}". Click below to download the official Windows build or select an existing folder in Settings.`
+          );
+        }
       }
       if (showMissing && $('btnQuickDownloadEngine') && !$('btnQuickDownloadEngine').disabled) {
         const rec = getRecommendedEngineBackend();
         const qLbl = $('btnQuickDownloadEngine').querySelector('.btn-lbl') || $('btnQuickDownloadEngine');
-        qLbl.textContent = rec === 'cuda13'
-          ? L('一键下载 llama-server.exe (CUDA 13)', 'Download llama-server.exe (CUDA 13)')
-          : L('一键下载 llama-server.exe (Vulkan)', 'Download llama-server.exe (Vulkan)');
+        if (activeEng === 'basalt' || rec === 'basalt') {
+          qLbl.textContent = L('⚡ 一键安装 Basalt (Blackwell NVFP4)', '⚡ Install Basalt (Blackwell NVFP4)');
+        } else if (rec === 'cuda13') {
+          qLbl.textContent = L('一键下载 llama-server.exe (CUDA 13)', 'Download llama-server.exe (CUDA 13)');
+        } else {
+          qLbl.textContent = L('一键下载 llama-server.exe (Vulkan)', 'Download llama-server.exe (Vulkan)');
+        }
       }
     }
 
-    $('btnSleepEngine').classList.toggle('hidden', !(eng.state === 'running' || eng.state === 'loading'));
-    const canClickLoad = eng.llamaInstalled === false
+    $('btnSleepEngine').classList.toggle('hidden', isRemoteMode || !(eng.state === 'running' || eng.state === 'loading'));
+    const canClickLoad = isRemoteMode || (isMissingCur
       ? eng.state !== 'loading'
-      : (Boolean(appConfig?.modelPath || eng.modelPath) && eng.state !== 'loading' && (eng.state !== 'running' || !selectedModelIsLoaded()));
+      : (Boolean(appConfig?.modelPath || eng.modelPath) && eng.state !== 'loading' && (eng.state !== 'running' || !selectedModelIsLoaded())));
     pill.classList.toggle('is-clickable', canClickLoad);
-    if (eng.llamaInstalled === false) {
-      pill.title = L('未检测到 llama-server.exe，点击打开设置配置或下载引擎', 'llama-server.exe not found — click to open Settings');
+    if (isRemoteMode) {
+      pill.title = L(`当前已连接远程节点：${eng.remoteBaseUrl || '未配置'}（点击打开设置）`, `Remote node: ${eng.remoteBaseUrl || 'not configured'} (click to open Settings)`);
+    } else if (isMissingCur) {
+      pill.title = L('未检测到推理引擎，点击打开设置配置或下载引擎', 'Inference engine not found — click to open Settings');
     } else if (eng.state === 'running' && !selectedModelIsLoaded()) {
       pill.title = L('点击立即切换加载当前所选模型', 'Click to switch and load the selected model');
     } else if (canClickLoad) {
@@ -592,8 +834,20 @@
     } else {
       pill.title = L('模型已加载就绪', 'Model loaded and ready');
     }
-    $('btnCopyApi').textContent = `API: 127.0.0.1:${eng.llamaPort || 8088}/v1`;
-    $('infoLoadedModel').textContent = eng.state === 'running' ? (loadedName || eng.modelAlias) : L('无 (0 显存)', 'None (0 VRAM)');
+    if (isRemoteMode && eng.remoteBaseUrl) {
+      try {
+        const rh = new URL(eng.remoteBaseUrl).host;
+        $('btnCopyApi').textContent = `Remote: ${rh}`;
+      } catch {
+        $('btnCopyApi').textContent = `Remote: ${eng.remoteBaseUrl}`;
+      }
+    } else {
+      const apiHost = (eng.exposeLocalApi && eng.exposeLanApi && eng.lanIp) ? eng.lanIp : '127.0.0.1';
+      $('btnCopyApi').textContent = `API: ${apiHost}:${eng.llamaPort || 8088}/v1`;
+    }
+    $('infoLoadedModel').textContent = isRemoteMode
+      ? `🌐 ${eng.remoteModel || L('远程模型', 'Remote Model')}`
+      : (eng.state === 'running' ? (loadedName || eng.modelAlias) : L('无 (0 显存)', 'None (0 VRAM)'));
     if ($('sidebarDirHint')) $('sidebarDirHint').textContent = eng.modelsRoot || appConfig?.modelsRoot || '';
 
     if (Number(eng.idleSleepMinutes) > 0 && eng.state === 'running') {
@@ -609,7 +863,11 @@
 
     if (!isStreaming) {
       const hero = $('heroSubHint');
-      if (eng.state === 'running') {
+      if (isRemoteMode) {
+        hero.textContent = eng.remoteBaseUrl
+          ? L(`已连接远程节点 ${eng.remoteModel || ''}，可直接开始对话`, `Remote node ${eng.remoteModel || ''} configured — start chatting`)
+          : L('远程模式：请先在设置中填写远程服务地址', 'Remote mode: set the remote Base URL in Settings first');
+      } else if (eng.state === 'running') {
         hero.textContent = selectedModelIsLoaded()
           ? L(`${loadedName} 已就绪，可直接开始对话`, `${loadedName} is ready — start chatting`)
           : L(`已选择新模型，发送消息时将自动切换加载`, `New model selected — it will load when you send a message`);
@@ -623,6 +881,25 @@
   }
 
   let latestHardware = null;
+
+  function isRemoteEngineMode() {
+    return String(appConfig?.engineMode || 'local').toLowerCase() === 'remote';
+  }
+
+  function hasUsableModel() {
+    if (isRemoteEngineMode()) return Boolean(appConfig?.remoteBaseUrl);
+    return Boolean(appConfig?.modelPath && availableModels.length);
+  }
+
+  function getEffectiveCtxSize() {
+    const v = isRemoteEngineMode() ? appConfig?.remoteCtxSize : appConfig?.ctxSize;
+    return Number(v) || 65536;
+  }
+
+  function getActiveModelName() {
+    if (isRemoteEngineMode()) return appConfig?.remoteModel || 'remote-model';
+    return appConfig?.modelAlias || '';
+  }
 
   function computeDynamicThinkingBudgets(ctxSize, maxTokens) {
     const ctx = Math.max(4096, Number(ctxSize || 65536));
@@ -646,7 +923,7 @@
   }
 
   function updateDynamicThinkingLabels(ctxOverride = null, maxTokOverride = null) {
-    const ctx = ctxOverride ?? (appConfig?.ctxSize || 65536);
+    const ctx = ctxOverride ?? getEffectiveCtxSize();
     const maxOut = maxTokOverride ?? (appConfig?.sampling?.maxTokens || 16384);
     const b = computeDynamicThinkingBudgets(ctx, maxOut);
     if ($('optBudgetLow')) $('optBudgetLow').textContent = fmtK(b.low);
@@ -693,7 +970,7 @@
 
     const slot0 = hw.slots?.[0];
     const nPast = slot0?.nPast || 0;
-    const nCtx = slot0?.nCtx || appConfig?.ctxSize || 65536;
+    const nCtx = slot0?.nCtx || getEffectiveCtxSize();
     const kvPct = Math.min(100, Math.round((nPast / Math.max(1, nCtx)) * 1000) / 10);
     $('kvSlotText').textContent = `${fmtK(nPast)} / ${Math.round(nCtx / 1024)}K`;
     $('kvSlotBar').style.width = `${nPast > 0 ? Math.max(3, kvPct) : 0}%`;
@@ -701,9 +978,24 @@
     $('slotStateBadge').textContent = slot0 ? (slot0.isProcessing ? '推理计算中' : '待命就绪') : '未加载';
 
     const pwrPct = pwrLimit > 0 ? Math.min(100, Math.round((hw.powerDrawW / pwrLimit) * 100)) : 0;
-    gpuHistory.push({ v: vPct, p: pwrPct });
-    if (gpuHistory.length > 40) gpuHistory.shift();
-    drawSparkline('gpuChart', gpuHistory.map((x) => x.v), 'rgb(129, 140, 248)', gpuHistory.map((x) => x.p), 'rgb(251, 191, 36)', 100);
+    const tempC = Number(hw.gpuTemp) || 0;
+    const tempPct = Math.min(100, Math.max(0, Math.round((tempC / 100) * 100)));
+    gpuHistory.push({
+      ts: Date.now(),
+      v: vPct,
+      vGB: vUsedG,
+      vTotGB: vTotG,
+      p: pwrPct,
+      pW: Number(hw.powerDrawW) || 0,
+      pLim: pwrLimit,
+      t: tempC,
+      tPct: tempPct,
+      util: Number(hw.gpuUtil) || 0
+    });
+    if (gpuHistory.length > 150) gpuHistory.shift();
+    if (activeTurnHwTracker) sampleTurnHw(hw);
+    redrawGpuChart();
+    updateEngineRecommendationUI();
   }
 
   // ================= Quota (context remaining) =================
@@ -725,7 +1017,7 @@
   }
 
   function computeChatQuota(chat) {
-    const limit = Number(appConfig?.ctxSize || 65536);
+    const limit = Number(getEffectiveCtxSize());
     let used = 0;
     let sessionOut = 0;
     let rounds = 0;
@@ -825,6 +1117,7 @@
     $('barThinkTok').style.width = '0%';
     $('barAnswerTok').style.width = '0%';
     $('tOutSplitText').textContent = L('思考: 0 tok · 正文: 0 tok · 图复用: --', 'Think: 0 tok · Answer: 0 tok · Reused: --');
+    if ($('tEnergyRow')) $('tEnergyRow').classList.add('hidden');
   }
 
   function updateTurnInspector(t, pushHistory = false) {
@@ -855,14 +1148,38 @@
       `Think: ${t.reasoningTokens || 0} tok · Answer: ${t.answerTokens || 0} tok${t.graphsReused ? ` · Reused: ${t.graphsReused}` : ''}`
     );
 
+    const eRow = $('tEnergyRow');
+    if (eRow) {
+      if (t.energyWh !== undefined && t.energyWh !== null) {
+        const rate = Number(appConfig?.electricityRate) || 0.6;
+        const wh = Number(t.energyWh) || 0;
+        const cost = Number(((wh / 1000) * rate).toFixed(4));
+        $('tEnergyText').textContent = L(`本轮耗电 ${wh.toFixed(2)} Wh · ≈ ¥${cost.toFixed(4)}`, `Energy ${wh.toFixed(2)} Wh · ≈ ¥${cost.toFixed(4)}`);
+        const peaks = [];
+        if (t.peakVramGB) peaks.push(`${t.peakVramGB}G`);
+        if (t.peakTempC) peaks.push(`${t.peakTempC}°C`);
+        if (t.peakPowerW) peaks.push(`${t.peakPowerW}W`);
+        $('tPeakHwText').textContent = peaks.length ? L(`峰值 ${peaks.join(' · ')}`, `Peak ${peaks.join(' · ')}`) : '';
+        eRow.classList.remove('hidden');
+      } else {
+        eRow.classList.add('hidden');
+      }
+    }
+
     if (pushHistory) {
-      speedHistory.push({ g: t.predictedPerSec || 0, p: t.promptPerSec || 0 });
-      if (speedHistory.length > 30) speedHistory.shift();
-      drawSparkline('speedChart', speedHistory.map((x) => x.g), 'rgb(52, 211, 153)', speedHistory.map((x) => x.p), 'rgb(129, 140, 248)');
+      speedHistory.push({
+        ts: Date.now(),
+        g: t.predictedPerSec || 0,
+        p: t.promptPerSec || 0,
+        ttftMs: t.ttftMs || 0,
+        model: getActiveModelName()
+      });
+      if (speedHistory.length > 60) speedHistory.shift();
+      redrawSpeedChart();
     }
   }
 
-  function buildTelemetryFooterHtml(t, canContinue = false) {
+  function buildTelemetryFooterHtml(t, canContinue = false, msgIdx = -1) {
     if (!t) return '';
     const num = (v) => {
       const n = Number(v);
@@ -870,7 +1187,7 @@
     };
     const ttftMs = num(t.ttftMs);
     const ttft = ttftMs >= 1000 ? `${(ttftMs / 1000).toFixed(2)}s` : `${ttftMs}ms`;
-    const limit = num(t.ctxLimit) || num(appConfig?.ctxSize || 65536);
+    const limit = num(t.ctxLimit) || num(getEffectiveCtxSize());
     const promptTotal = num(t.promptTokensTotal);
     const compTokens = num(t.completionTokens);
     const used = t.ctxUsedTokens !== undefined && t.ctxUsedTokens !== null ? num(t.ctxUsedTokens) : (promptTotal + compTokens);
@@ -897,6 +1214,7 @@
       <span class="t-pill" title="${L('输入 / 输出 Token', 'Prompt / Output tokens')}">${L('输入', 'In')} ${promptTotal} · ${L('输出', 'Out')} ${compTokens} tok</span>
       <span class="t-pill t-pill-quota" title="${L('本轮结束后上下文剩余额度', 'Remaining context quota after this turn')}">${L('剩余额度', 'Left')} ${remainPct}% (${escapeHtml(fmtK(remain))})</span>
       <span class="t-pill" title="${L('首字延迟 / 总耗时', 'TTFT / Total time')}">${L('首字', 'TTFT')} ${ttft} · ${L('总', 'Total')} ${totalSec}s</span>
+      <button type="button" class="t-pill btn-msg-report-card" data-msg-idx="${msgIdx}" title="${L('生成本轮测速报告卡 PNG 图片，一键复制或保存晒图', 'Open shareable report card PNG for this turn')}">${L('📸 报告卡', '📸 Card')}</button>
     `;
   }
 
@@ -986,6 +1304,10 @@
 
   function updateComposerModelLabel() {
     const labelEl = $('composerModelLabel');
+    if (appConfig?.engineMode === 'remote') {
+      labelEl.textContent = `🌐 ${appConfig.remoteModel || L('远程节点', 'Remote Node')}`;
+      return;
+    }
     if (!availableModels.length) {
       labelEl.textContent = L('选择模型', 'Select Model');
       return;
@@ -1011,7 +1333,7 @@
     listEl.innerHTML = '';
 
     if (!availableModels.length) {
-      listEl.innerHTML = `<div style="padding:12px 10px;color:var(--text-muted);font-size:12px;text-align:center;">${L('当前目录未找到 .gguf 模型', 'No .gguf models found in this directory')}</div>`;
+      listEl.innerHTML = `<div style="padding:12px 10px;color:var(--text-muted);font-size:12px;text-align:center;">${L('当前目录未找到 .gguf / .basalt 模型', 'No .gguf / .basalt models found in this directory')}</div>`;
       updateComposerModelLabel();
       updateModelDot();
       return;
@@ -1026,13 +1348,15 @@
     for (const m of availableModels) {
       const parsed = parseModelName(m.name);
       const isSel = matched && m.path.toLowerCase() === matched.path.toLowerCase();
+      const isBasalt = m.format === 'basalt' || (m.path || '').toLowerCase().endsWith('.basalt');
       const row = document.createElement('div');
       row.className = `ag-model-option ${isSel ? 'selected' : ''}`;
       row.innerHTML = `
         <div class="ag-opt-main">
           <span class="ag-opt-title">${escapeHtml(parsed.shortName)}</span>
           <div class="ag-opt-meta">
-            ${parsed.quant ? `<span class="ag-opt-tag">${escapeHtml(parsed.quant)}</span>` : ''}
+            ${isBasalt ? '<span class="ag-opt-tag is-basalt-tag">Basalt</span>' : ''}
+            ${m.isNvfp4 ? '<span class="ag-opt-tag is-basalt-tag">NVFP4</span>' : (parsed.quant ? `<span class="ag-opt-tag">${escapeHtml(parsed.quant)}</span>` : '')}
             <span>${escapeHtml(String(Number(m.sizeGB) || 0))} GB</span>
             ${m.mmprojPath ? `<span class="ag-opt-tag">${L('视觉', 'Vision')}</span>` : ''}
           </div>
@@ -1048,6 +1372,7 @@
 
     updateComposerModelLabel();
     updateModelDot();
+    if (centerView === 'compare' && !isComparing) populateCompareSelectors();
   }
 
   async function selectModel(m, silent = false) {
@@ -1058,6 +1383,7 @@
       modelAlias: parsed.shortName,
       mmprojPath: m.mmprojPath || ''
     });
+    if (r.activeModelMeta !== undefined) activeModelMeta = r.activeModelMeta;
     if (r.config) {
       appConfig = r.config;
       applyComposerFromConfig();
@@ -1127,7 +1453,7 @@
   document.querySelectorAll('.ag-think-option').forEach((opt) => {
     opt.addEventListener('click', async () => {
       const level = opt.dataset.level;
-      const b = computeDynamicThinkingBudgets(appConfig?.ctxSize, appConfig?.sampling?.maxTokens);
+      const b = computeDynamicThinkingBudgets(getEffectiveCtxSize(), appConfig?.sampling?.maxTokens);
       appConfig.sampling = {
         ...appConfig.sampling,
         thinkingLevel: level,
@@ -1266,7 +1592,7 @@
           <div class="think-body">${escapeHtml(m.reasoning || '')}</div>
         </div>
         <div class="md-content"></div>
-        <div class="msg-telemetry-bar ${m.telemetry ? '' : 'hidden'}">${buildTelemetryFooterHtml(m.telemetry, canContinue)}</div>
+        <div class="msg-telemetry-bar ${m.telemetry ? '' : 'hidden'}">${buildTelemetryFooterHtml(m.telemetry, canContinue, idx)}</div>
       </div>`;
     row.querySelector('.search-header').addEventListener('click', (e) => e.currentTarget.parentElement.classList.toggle('collapsed'));
     row.querySelector('.think-header').addEventListener('click', (e) => e.currentTarget.parentElement.classList.toggle('collapsed'));
@@ -1325,6 +1651,7 @@
 
   function renderCurrentChat() {
     const chat = getCurrentChat();
+    syncPresetTriggerUI();
     const list = $('messagesList');
     list.innerHTML = '';
     if (!chat || !chat.messages.length) {
@@ -1520,7 +1847,7 @@
     const chatItem = e.target.closest('.chat-item');
     if (chatItem) {
       const chatTitle = chatItem.querySelector('.chat-item-title')?.textContent || '对话';
-      const targetChat = chats.find((c) => c.title === chatTitle || chatItem.dataset.chatId === c.id);
+      const targetChat = chats.find((c) => c.id === chatItem.dataset.chatId);
       if (targetChat && !isStreaming) {
         showContextMenuAt(e.clientX, e.clientY, [
           {
@@ -1883,8 +2210,8 @@
       if (!auto) $('liveStreamHint').textContent = '当前对话轮数较少，暂无需压缩上下文';
       return false;
     }
-    if (!appConfig?.modelPath || !availableModels.length) {
-      if (!auto) $('liveStreamHint').textContent = '请先选择本地模型后再压缩上下文';
+    if (!hasUsableModel()) {
+      if (!auto) $('liveStreamHint').textContent = isRemoteEngineMode() ? '请先在设置中填写远程节点地址后再压缩上下文' : '请先选择本地模型后再压缩上下文';
       return false;
     }
 
@@ -1978,6 +2305,7 @@
     });
 
     isStreaming = true;
+    startTurnHwTracker();
     $('btnSend').classList.add('hidden');
     $('btnStopGen').classList.remove('hidden');
     liveTag.textContent = L('继续生成中…', 'Continuing…');
@@ -1998,7 +2326,7 @@
           continueMode: true,
           contextSummary: hasValidCompaction(chat) ? chat.compaction.summary : '',
           messages: apiMsgs,
-          sampling: appConfig.sampling,
+          sampling: { ...appConfig.sampling, systemPrompt: getEffectiveSystemPrompt(chat) },
           enableWebSearch: false
         })
       });
@@ -2060,12 +2388,19 @@
           } else if (ev === 'done') {
             streamFinished = true;
             delete assistantMsg._liveQuota;
+            const hwStats = finishTurnHwTracker() || {};
             const t = p.telemetry || {};
             const merged = {
               ...t,
               completedAt: Date.now(),
               completionTokens: (prevTelemetry?.completionTokens || 0) + (t.completionTokens || 0),
-              totalMs: (prevTelemetry?.totalMs || 0) + (t.totalMs || 0)
+              totalMs: (prevTelemetry?.totalMs || 0) + (t.totalMs || 0),
+              energyWh: Number(((prevTelemetry?.energyWh || 0) + (hwStats.energyWh || 0)).toFixed(4)),
+              costCny: Number(((prevTelemetry?.costCny || 0) + (hwStats.costCny || 0)).toFixed(5)),
+              avgPowerW: hwStats.avgPowerW || prevTelemetry?.avgPowerW || 0,
+              peakPowerW: Math.max(prevTelemetry?.peakPowerW || 0, hwStats.peakPowerW || 0),
+              peakTempC: Math.max(prevTelemetry?.peakTempC || 0, hwStats.peakTempC || 0),
+              peakVramGB: Math.max(prevTelemetry?.peakVramGB || 0, hwStats.peakVramGB || 0)
             };
             assistantMsg.telemetry = merged;
             setMarkdownContent(md, assistantMsg.text, foldPrefix, false, assistantMsg.search?.results || null);
@@ -2074,7 +2409,7 @@
               ? `⚠️ 已达输出上限 (${merged.maxTokensLimit || merged.completionTokens} tok)`
               : '✓ 已续写完成';
             liveTag.style.color = hitLimit ? 'var(--amber)' : '';
-            teleBar.innerHTML = buildTelemetryFooterHtml(merged, true);
+            teleBar.innerHTML = buildTelemetryFooterHtml(merged, true, lastIdx);
             teleBar.classList.remove('hidden');
             $('liveStreamHint').textContent = hitLimit
               ? '续写再次达到单次输出上限，可继续点击「继续生成」'
@@ -2086,6 +2421,7 @@
             break;
           } else if (ev === 'aborted') {
             streamFinished = true;
+            activeTurnHwTracker = null;
             delete assistantMsg._liveQuota;
             setMarkdownContent(md, assistantMsg.text, foldPrefix, false, assistantMsg.search?.results || null);
             liveTag.textContent = '■ 已停止';
@@ -2096,6 +2432,7 @@
             break;
           } else if (ev === 'error') {
             streamFinished = true;
+            activeTurnHwTracker = null;
             delete assistantMsg._liveQuota;
             liveTag.textContent = '续写出错';
             $('liveStreamHint').textContent = p.message || '续写失败';
@@ -2128,8 +2465,8 @@
   // ================= Send & Stream =================
   async function sendMessage(overrideText = null) {
     if (isStreaming) return;
-    if (!appConfig?.modelPath || !availableModels.length) {
-      $('liveStreamHint').textContent = '请先在设置中配置模型目录并选择模型';
+    if (!hasUsableModel()) {
+      $('liveStreamHint').textContent = isRemoteEngineMode() ? '请先在设置中填写远程节点地址' : '请先在设置中配置模型目录并选择模型';
       openSettings('models');
       return;
     }
@@ -2169,7 +2506,7 @@
     const list = $('messagesList');
     list.appendChild(buildUserRow(userMsg, chat.messages.length - 1));
 
-    const assistantMsg = { role: 'assistant', model: appConfig.modelAlias, search: null, reasoning: '', text: '', telemetry: null };
+    const assistantMsg = { role: 'assistant', model: getActiveModelName(), search: null, reasoning: '', text: '', telemetry: null };
     chat.messages.push(assistantMsg);
     const msgIdx = chat.messages.length - 1;
     const foldPrefix = getMsgFoldPrefix(chat.id, assistantMsg);
@@ -2191,6 +2528,7 @@
     liveTag.textContent = '准备中…';
 
     isStreaming = true;
+    startTurnHwTracker();
     $('btnSend').classList.add('hidden');
     $('btnStopGen').classList.remove('hidden');
 
@@ -2210,7 +2548,7 @@
           baseMessages: chat.messages.slice(0, -2),
           contextSummary: hasValidCompaction(chat) ? chat.compaction.summary : '',
           messages: buildApiMessages(chat.messages.slice(0, -1), chat),
-          sampling: appConfig.sampling,
+          sampling: { ...appConfig.sampling, systemPrompt: getEffectiveSystemPrompt(chat) },
           enableWebSearch: Boolean(appConfig.enableWebSearch)
         })
       });
@@ -2303,7 +2641,11 @@
           } else if (ev === 'done') {
             streamFinished = true;
             delete assistantMsg._liveQuota;
-            if (p.telemetry) p.telemetry.completedAt = Date.now();
+            const hwStats = finishTurnHwTracker();
+            if (p.telemetry) {
+              p.telemetry.completedAt = Date.now();
+              if (hwStats) Object.assign(p.telemetry, hwStats);
+            }
             assistantMsg.telemetry = p.telemetry;
             setMarkdownContent(md, assistantMsg.text, foldPrefix, false, assistantMsg.search?.results || null);
             if (assistantMsg.reasoning) {
@@ -2315,7 +2657,8 @@
               : '✓ 完成';
             liveTag.style.color = hitLimit ? 'var(--amber)' : '';
             list.querySelectorAll('.btn-continue-gen').forEach((b) => b.remove());
-            teleBar.innerHTML = buildTelemetryFooterHtml(p.telemetry, true);
+            const aIdx = chat.messages.indexOf(assistantMsg);
+            teleBar.innerHTML = buildTelemetryFooterHtml(p.telemetry, true, aIdx);
             teleBar.classList.remove('hidden');
             $('liveStreamHint').textContent = hitLimit
               ? `已达单次最大输出上限 (${p.telemetry.maxTokensLimit || p.telemetry.completionTokens} tok)，可点击「▶ 继续生成」无缝续写`
@@ -2326,6 +2669,7 @@
             break;
           } else if (ev === 'aborted') {
             streamFinished = true;
+            activeTurnHwTracker = null;
             delete assistantMsg._liveQuota;
             updateQuotaUI();
             setMarkdownContent(md, assistantMsg.text || '*[已手动停止生成]*', foldPrefix, false, assistantMsg.search?.results || null);
@@ -2335,6 +2679,7 @@
             break;
           } else if (ev === 'error') {
             streamFinished = true;
+            activeTurnHwTracker = null;
             delete assistantMsg._liveQuota;
             updateQuotaUI();
             md.innerHTML = `<p style="color:var(--rose);font-weight:600;">请求出错：${escapeHtml(p.message)}</p>`;
@@ -2413,18 +2758,22 @@
     if (view === centerView) {
       if (view === 'stats') renderTokenStats();
       else if (view === 'hub') refreshHubHwHint();
+      else if (view === 'compare') populateCompareSelectors();
       return;
     }
     const prevWasChat = centerView === 'chat';
     centerView = view;
     const inStats = view === 'stats';
     const inHub = view === 'hub';
-    const inFull = inStats || inHub;
+    const inCompare = view === 'compare';
+    const inFull = inStats || inHub || inCompare;
     $('chatStage').classList.toggle('hidden', inFull);
     $('tokenStatsView').classList.toggle('hidden', !inStats);
     if ($('modelHubView')) $('modelHubView').classList.toggle('hidden', !inHub);
+    if ($('compareView')) $('compareView').classList.toggle('hidden', !inCompare);
     $('btnTokenStatsNav').classList.toggle('active', inStats);
     if ($('btnModelHubNav')) $('btnModelHubNav').classList.toggle('active', inHub);
+    if ($('btnCompareNav')) $('btnCompareNav').classList.toggle('active', inCompare);
 
     if (inFull) {
       if (prevWasChat) inspectorWasCollapsed = $('inspector').classList.contains('collapsed');
@@ -2432,6 +2781,7 @@
       $('btnToggleInspector').classList.remove('active');
       renderChatList();
       if (inStats) renderTokenStats();
+      if (inCompare) populateCompareSelectors();
       if (inHub) {
         refreshHubHwHint();
         if (!hubLoadedOnce) {
@@ -2854,7 +3204,11 @@
   $('btnNewChat').addEventListener('click', startDraftChat);
   $('btnToggleSidebar').addEventListener('click', () => $('sidebar').classList.toggle('collapsed'));
   $('btnToggleInspector').addEventListener('click', (e) => {
-    if (centerView === 'stats') setCenterView('chat');
+    if (centerView !== 'chat') {
+      inspectorWasCollapsed = false;
+      setCenterView('chat');
+      return;
+    }
     $('inspector').classList.toggle('collapsed');
     e.currentTarget.classList.toggle('active', !$('inspector').classList.contains('collapsed'));
   });
@@ -3061,7 +3415,12 @@
 
   $('enginePill').addEventListener('click', () => {
     if (!$('enginePill').classList.contains('is-clickable')) return;
-    if (engineStatus.llamaInstalled === false) {
+    if (isRemoteEngineMode()) {
+      openSettings('models');
+      return;
+    }
+    const actEng = engineStatus.activeEngine || 'llama';
+    if (engineStatus.engineInstalled === false || (actEng === 'llama' && engineStatus.llamaInstalled === false)) {
       openSettings('models');
       return;
     }
@@ -3071,16 +3430,23 @@
   $('btnSleepEngine').addEventListener('click', () => postJson('/api/engine/stop', { reason: 'idle' }));
   $('btnRefreshQuota')?.addEventListener('click', refreshQuotaNow);
   $('btnRefreshQuotaPanel')?.addEventListener('click', refreshQuotaNow);
+  let btnCopyApiTimer = null;
   $('btnCopyApi').addEventListener('click', () => {
-    const port = engineStatus?.llamaPort || appConfig?.llamaPort || 8088;
-    const exposed = Boolean(appConfig?.exposeLocalApi);
-    navigator.clipboard.writeText(`http://127.0.0.1:${port}/v1`);
+    const eng = engineStatus || {};
+    const cfg = appConfig || {};
+    const port = eng.llamaPort || cfg.llamaPort || 8088;
+    const exposed = Boolean(cfg.exposeLocalApi);
+    const useRemote = isRemoteEngineMode() && cfg.remoteBaseUrl;
+    const lanHost = (cfg.exposeLocalApi && cfg.exposeLanApi && eng.lanIp) ? eng.lanIp : '127.0.0.1';
+    navigator.clipboard.writeText(useRemote ? String(cfg.remoteBaseUrl) : `http://${lanHost}:${port}/v1`);
     const el = $('btnCopyApi');
-    const old = el.textContent;
-    el.textContent = exposed
-      ? L('✓ 已复制 API 地址 (已启用固定 Key)', '✓ Copied API URL (API Key enabled)')
-      : L('✓ 已复制 API 地址 (如需外部调用请在设置开启 Key)', '✓ Copied API URL (enable API Key in Settings for external apps)');
-    setTimeout(() => (el.textContent = old), 1600);
+    el.textContent = useRemote
+      ? L('✓ 已复制远程节点地址', '✓ Copied remote node URL')
+      : (exposed
+        ? L('✓ 已复制 API 地址 (已启用固定 Key)', '✓ Copied API URL (API Key enabled)')
+        : L('✓ 已复制 API 地址 (如需外部调用请在设置开启 Key)', '✓ Copied API URL (enable API Key in Settings for external apps)'));
+    clearTimeout(btnCopyApiTimer);
+    btnCopyApiTimer = setTimeout(() => updateEngineUI(engineStatus), 1600);
   });
 
   document.querySelectorAll('.tab-btn').forEach((btn) => {
@@ -3534,9 +3900,55 @@
     $('grpGpuLayers')?.classList.toggle('hidden', !manual);
   }
 
+  function isCurrentModelBasalt() {
+    return Boolean(appConfig?.modelPath && appConfig.modelPath.toLowerCase().endsWith('.basalt'));
+  }
+
+  function syncEngineSpecificCards() {
+    const isB = isCurrentModelBasalt();
+    $('basaltEngineCard')?.classList.toggle('hidden', !isB);
+  }
+
+  function updateEngineRecommendationUI() {
+    const hw = latestHardware;
+    const banners = [$('engineRecommendBanner'), $('mhHwRecommendBanner')];
+    if (!hw) {
+      banners.forEach((b) => b?.classList.add('hidden'));
+      return;
+    }
+    const supportsBasalt = Boolean(hw.supportsBasalt);
+    const reason = hw.engineRecommendReason || (supportsBasalt
+      ? L('检测到 RTX 50 系 Blackwell GPU：支持原生 NVFP4，推荐安装 Basalt 引擎运行 .basalt 模型包！', 'Blackwell GPU detected: native NVFP4 supported — Basalt is recommended!')
+      : L('当前硬件推荐使用 llama.cpp 运行 GGUF 模型。', 'llama.cpp with GGUF models is recommended for this GPU.'));
+    banners.forEach((b) => {
+      if (!b) return;
+      b.classList.remove('hidden');
+      b.classList.toggle('is-info', !supportsBasalt);
+      b.textContent = (supportsBasalt ? '⚡ ' : '💡 ') + reason;
+    });
+  }
+
   function updateCmdPreview() {
     const box = $('cmdPreviewBox');
     if (!box) return;
+    syncEngineSpecificCards();
+    if (isCurrentModelBasalt()) {
+      const bArgs = [
+        'basalt.exe', 'serve',
+        `"${appConfig.modelPath}"`,
+        '--gpu', '0',
+        '--max-context', $('numCtxSize')?.value || '131072',
+        '--kv', $('selBasaltKv')?.value || 'int8',
+        '--vision', $('selBasaltVision')?.value || 'dynamic'
+      ];
+      const spec = Number($('selBasaltSpec')?.value ?? -1);
+      if (spec >= 0) bArgs.push('--spec', spec);
+      const extra = ($('inpExtraArgs')?.value || '').trim();
+      if (extra) bArgs.push(extra);
+      box.textContent = bArgs.join(' ');
+      updateVramBudgetUI();
+      return;
+    }
     const args = [
       'llama-server.exe',
       '-m', appConfig?.modelPath ? `"${appConfig.modelPath}"` : '"<model.gguf>"'
@@ -3563,12 +3975,236 @@
     const extra = ($('inpExtraArgs')?.value || '').trim();
     if (extra) args.push(extra);
     box.textContent = args.join(' ');
+    updateVramBudgetUI();
+  }
+
+  // ================= VRAM Budget Visualizer =================
+  function kvBytesPerElement(kvType) {
+    const t = String(kvType || 'q8_0').toLowerCase();
+    if (t === 'f32') return 4.0;
+    if (t === 'f16' || t === 'bf16') return 2.0;
+    if (t === 'q8_0') return 1.0625;
+    if (t === 'q5_1') return 0.75;
+    if (t === 'q5_0') return 0.6875;
+    if (t === 'q4_1') return 0.625;
+    if (t === 'q4_0' || t === 'iq4_nl') return 0.5625;
+    return 1.0625;
+  }
+
+  function estimateVramBudget() {
+    const totalVramGB = latestHardware && latestHardware.vramTotalMiB > 0
+      ? latestHardware.vramTotalMiB / 1024
+      : 16.0;
+    const curModel = availableModels.find((m) => appConfig?.modelPath && m.path.toLowerCase() === appConfig.modelPath.toLowerCase());
+    const meta = activeModelMeta || {};
+    const rawWeightsGB = Number(meta.totalModelGB) > 0 ? Number(meta.totalModelGB) : (curModel ? Number(curModel.sizeGB) || 0 : 0);
+    const hasMmproj = Boolean($('chkVision')?.checked && (appConfig?.mmprojPath || curModel?.mmprojPath));
+    const mmprojGB = hasMmproj ? (curModel && Number(curModel.mmprojSizeGB) > 0 ? Number(curModel.mmprojSizeGB) : 0.9) : 0;
+
+    const ctx = Math.max(2048, Number($('numCtxSize')?.value || appConfig?.ctxSize || 65536));
+    const ctk = $('selCacheTypeK')?.value || appConfig?.cacheTypeK || 'q8_0';
+    const ctv = $('selCacheTypeV')?.value || appConfig?.cacheTypeV || 'q8_0';
+    const fitMode = $('selFitMode')?.value || 'auto';
+    const nGpuLayersRaw = ($('inpGpuLayers')?.value || 'all').trim().toLowerCase();
+    const kvOffload = $('chkKvOffload') ? $('chkKvOffload').checked : true;
+    const enableMtp = Boolean($('chkMtp')?.checked);
+    const nCpuMoe = Number($('numCpuMoe')?.value ?? -1);
+    const moeCacheMiB = Math.max(0, Number($('numMoeCacheMiB')?.value || 0));
+    const batch = Math.max(256, Number($('selBatchSize')?.value || 2048));
+
+    const archLow = String(meta.arch || '').toLowerCase();
+    const nameLow = String((meta.name || '') + ' ' + (appConfig?.modelAlias || '')).toLowerCase();
+    const layers = Number(meta.blockCount) > 0 ? Number(meta.blockCount) : 36;
+    const headCount = Number(meta.headCount) > 0 ? Number(meta.headCount) : 32;
+    const headCountKv = Number(meta.headCountKv) > 0 ? Number(meta.headCountKv) : Math.max(1, Math.round(headCount / 4));
+    const emb = Number(meta.embeddingLength) > 0 ? Number(meta.embeddingLength) : 4096;
+    const keyLen = Number(meta.keyLength) > 0 ? Number(meta.keyLength) : Math.max(64, Math.round(emb / headCount));
+    const valLen = Number(meta.valueLength) > 0 ? Number(meta.valueLength) : keyLen;
+    const isMoE = Number(meta.expertCount) > 0 || /-(a3b|a4b|a7b)|moe/.test(nameLow);
+    const isDeltaNet = isMoE && (archLow.includes('qwen4') || nameLow.includes('qwen4') || archLow.includes('qwen35') || archLow.includes('mamba'));
+
+    // Effective layer ratio on GPU
+    let gpuLayerRatio = 1.0;
+    if (fitMode === 'manual' && /^\d+$/.test(nGpuLayersRaw)) {
+      gpuLayerRatio = Math.min(1, Math.max(0, Number(nGpuLayersRaw) / Math.max(1, layers)));
+    }
+    let weightsOnGpuGB = rawWeightsGB * gpuLayerRatio;
+    if (isMoE && nCpuMoe > 0) {
+      const expertShare = 0.72;
+      const offloadedRatio = Math.min(1, nCpuMoe / Math.max(1, layers));
+      weightsOnGpuGB = Math.max(rawWeightsGB * (1 - expertShare), weightsOnGpuGB - rawWeightsGB * expertShare * offloadedRatio);
+    }
+    weightsOnGpuGB += moeCacheMiB / 1024;
+
+    // Effective full-attention KV layers & context
+    let kvGB = 0;
+    if (kvOffload && rawWeightsGB > 0) {
+      let effLayers = layers * gpuLayerRatio;
+      let effCtx = ctx;
+      const fullInterval = Number(meta.fullAttentionInterval) || 0;
+      const swa = Number(meta.slidingWindow) || 0;
+      if (isDeltaNet && fullInterval <= 1) {
+        effLayers = Math.max(4, Math.round(layers * 0.25)) * gpuLayerRatio;
+      } else if (fullInterval > 1) {
+        effLayers = Math.max(1, Math.ceil(layers / fullInterval)) * gpuLayerRatio;
+      }
+      if (swa > 0 && fullInterval > 1 && ctx > swa) {
+        const localLayers = Math.max(0, layers - Math.ceil(layers / fullInterval)) * gpuLayerRatio;
+        const fullL = Math.max(1, Math.ceil(layers / fullInterval)) * gpuLayerRatio;
+        const bytesPerTokPerLayer = headCountKv * (keyLen * kvBytesPerElement(ctk) + valLen * kvBytesPerElement(ctv));
+        kvGB = (fullL * ctx + localLayers * swa) * bytesPerTokPerLayer / 1073741824;
+      } else {
+        const bytesPerTokPerLayer = headCountKv * (keyLen * kvBytesPerElement(ctk) + valLen * kvBytesPerElement(ctv));
+        kvGB = effLayers * effCtx * bytesPerTokPerLayer / 1073741824;
+      }
+    }
+
+    const computeBufGB = Math.min(2.2, 0.35 + (batch / 2048) * 0.38 + (enableMtp ? 0.22 : 0));
+    const desktopReserveGB = 1.05;
+    const overheadGB = rawWeightsGB > 0 ? computeBufGB + desktopReserveGB : 0;
+    const totalUsedGB = weightsOnGpuGB + kvGB + mmprojGB + overheadGB;
+
+    return {
+      totalVramGB,
+      rawWeightsGB,
+      weightsOnGpuGB,
+      kvGB,
+      mmprojGB,
+      overheadGB,
+      totalUsedGB,
+      freeGB: totalVramGB - totalUsedGB,
+      ctx,
+      ctk,
+      ctv,
+      hasMmproj,
+      fitMode,
+      isMoE,
+      kvOffload
+    };
+  }
+
+  function updateVramBudgetUI() {
+    const card = $('vramBudgetCard');
+    if (!card) return;
+    const b = estimateVramBudget();
+    const badge = $('vramBudgetBadge');
+    const track = $('vramBudgetBar');
+    const limitMarker = $('vbLimitMarker');
+    const advice = $('vramBudgetAdvice');
+
+    if (b.rawWeightsGB <= 0) {
+      $('vbSegWeights').style.width = '0%';
+      $('vbSegKv').style.width = '0%';
+      $('vbSegMmproj').style.width = '0%';
+      $('vbSegOverhead').style.width = '0%';
+      limitMarker?.classList.add('hidden');
+      track?.classList.remove('is-over');
+      badge.className = 'mini-tag vb-badge';
+      badge.textContent = L('未选择模型', 'No model');
+      $('vramBudgetLegend').innerHTML = `<span><i class="dot vb-dot-weights"></i>${L('权重', 'Weights')} --</span><span><i class="dot vb-dot-kv"></i>KV --</span><span><i class="dot vb-dot-mmproj"></i>${L('识图', 'Vision')} --</span><span><i class="dot vb-dot-overhead"></i>${L('缓冲/系统', 'Buf/OS')} --</span>`;
+      advice.className = 'vb-advice';
+      advice.textContent = L('选择模型后将自动读取 GGUF 头部参数估算各段显存占用。', 'Select a model to estimate VRAM breakdown from its GGUF header.');
+      return;
+    }
+
+    const scaleMax = Math.max(b.totalVramGB, b.totalUsedGB);
+    const pct = (v) => `${Math.max(0, (v / scaleMax) * 100).toFixed(2)}%`;
+    $('vbSegWeights').style.width = pct(b.weightsOnGpuGB);
+    $('vbSegKv').style.width = pct(b.kvGB);
+    $('vbSegMmproj').style.width = pct(b.mmprojGB);
+    $('vbSegOverhead').style.width = pct(b.overheadGB);
+
+    const over = b.totalUsedGB > b.totalVramGB;
+    const tight = !over && b.freeGB < 1.2;
+    track?.classList.toggle('is-over', over);
+    if (limitMarker) {
+      if (over) {
+        limitMarker.classList.remove('hidden');
+        limitMarker.style.left = `${Math.min(99, Math.max(5, (b.totalVramGB / scaleMax) * 100)).toFixed(1)}%`;
+      } else {
+        limitMarker.classList.add('hidden');
+      }
+    }
+
+    badge.textContent = `${b.totalUsedGB.toFixed(1)} / ${b.totalVramGB.toFixed(1)} GB (${Math.round((b.totalUsedGB / Math.max(0.1, b.totalVramGB)) * 100)}%)`;
+    badge.className = `mini-tag vb-badge ${over ? 'is-danger' : (tight ? 'is-warn' : 'is-ok')}`;
+
+    $('vramBudgetLegend').innerHTML = [
+      `<span><i class="dot vb-dot-weights"></i>${L('权重', 'Weights')} ${b.weightsOnGpuGB.toFixed(1)}G</span>`,
+      `<span><i class="dot vb-dot-kv"></i>KV ${b.kvGB.toFixed(2)}G</span>`,
+      `<span><i class="dot vb-dot-mmproj"></i>${L('识图', 'Vision')} ${b.mmprojGB.toFixed(1)}G</span>`,
+      `<span><i class="dot vb-dot-overhead"></i>${L('缓冲/系统', 'Buf/OS')} ${b.overheadGB.toFixed(1)}G</span>`
+    ].join('');
+
+    if (over) {
+      const tips = [];
+      if (b.ctk === 'f16' || b.ctk === 'bf16' || b.ctv === 'f16' || b.ctv === 'bf16') {
+        tips.push(L('将 KV 精度调至 q8_0', 'set KV cache to q8_0'));
+      } else if (b.ctv === 'q8_0') {
+        tips.push(L('将 KV-Value 调至 q4_0', 'set KV-Value to q4_0'));
+      }
+      if (b.ctx > 65536) {
+        tips.push(L(`下调上下文至 ${Math.max(32, Math.round(b.ctx / 2048))}K`, `lower context to ${Math.max(32, Math.round(b.ctx / 2048))}K`));
+      }
+      if (b.hasMmproj) {
+        tips.push(L('关闭识图模块可立省 ' + b.mmprojGB.toFixed(1) + 'G', `disable vision to free ${b.mmprojGB.toFixed(1)}G`));
+      }
+      if (b.fitMode === 'auto') {
+        tips.push(L('自动模式将部分层卸载至内存运行', 'auto-fit will offload some layers to RAM'));
+      }
+      advice.className = 'vb-advice is-danger';
+      advice.textContent = L(
+        `预计超出物理显存 ${(b.totalUsedGB - b.totalVramGB).toFixed(1)} GB · 建议：${tips.join('、') || '换用更小量化版本'}`,
+        `Exceeds VRAM by ${(b.totalUsedGB - b.totalVramGB).toFixed(1)} GB · Tip: ${tips.join(', ') || 'use a smaller quant'}`
+      );
+    } else if (tight) {
+      advice.className = 'vb-advice is-warn';
+      advice.textContent = L(
+        `显存余量偏紧（仅剩 ${b.freeGB.toFixed(1)} GB），长对话峰值可能触发换页；建议保留 q8_0 KV 或适当降低上下文。`,
+        `Tight VRAM headroom (${b.freeGB.toFixed(1)} GB free); keep q8_0 KV or reduce context slightly for long chats.`
+      );
+    } else {
+      advice.className = 'vb-advice is-ok';
+      advice.textContent = L(
+        `全显存可流畅运行，预计仍余 ${b.freeGB.toFixed(1)} GB 显存空间${b.kvOffload ? '' : '（KV 已设在内存）'}。`,
+        `Fits comfortably in VRAM with ~${b.freeGB.toFixed(1)} GB headroom${b.kvOffload ? '' : ' (KV in RAM)'}.`
+      );
+    }
   }
 
   function getRecommendedEngineBackend() {
+    if (latestHardware && latestHardware.supportsBasalt) return 'basalt';
     const gName = String(latestHardware?.gpuName || '');
     if (/nvidia|geforce|rtx|gtx|quadro|tesla/i.test(gName)) return 'cuda13';
     return 'vulkan';
+  }
+
+  async function checkBasaltDirStatus(dir) {
+    const el = $('basaltDirStatus');
+    if (!el) return;
+    const target = (dir || '').trim();
+    if (!target) {
+      el.textContent = L('⚠️ 请输入或选择目录，或直接选择 Basalt 一键安装', '⚠️ Choose a folder or install Basalt below');
+      el.className = 'scan-summary is-warn';
+      return;
+    }
+    try {
+      const r = await fetch(`/api/engine/check?engine=basalt&dir=${encodeURIComponent(target)}`).then((x) => x.json());
+      if (r.exists) {
+        const cu = r.hasCublas13 ? 'cuBLAS 13 ✓' : L('缺 cuBLAS 13', 'no cuBLAS 13');
+        el.textContent = L(`✓ 已检测到 Basalt + .venv (${cu})`, `✓ Found Basalt + .venv (${cu})`);
+        el.className = r.hasCublas13 ? 'scan-summary is-ok' : 'scan-summary is-warn';
+      } else if (r.exeFound && !r.venvReady) {
+        el.textContent = L('⚠️ 已找到 basalt.exe 但缺少 .venv，请点击一键安装补全环境', '⚠️ basalt.exe found without .venv — click Install to set up');
+        el.className = 'scan-summary is-warn';
+      } else {
+        el.textContent = L('⚠️ 未安装 Basalt（RTX 50 系推荐在下方一键安装）', '⚠️ Basalt not installed — install below for RTX 50-series');
+        el.className = 'scan-summary is-warn';
+      }
+    } catch {
+      el.textContent = L('无法检测 Basalt 目录', 'Unable to check Basalt directory');
+      el.className = 'scan-summary is-warn';
+    }
   }
 
   async function checkLlamaDirStatus(dir) {
@@ -3621,13 +4257,43 @@
     }
 
     if (d.state === 'done') {
-      if (d.targetDir && $('inpLlamaDir')) {
-        $('inpLlamaDir').value = d.targetDir;
-        checkLlamaDirStatus(d.targetDir);
+      if (d.backend === 'basalt') {
+        if (d.targetDir && $('inpBasaltDir')) {
+          $('inpBasaltDir').value = d.targetDir;
+          checkBasaltDirStatus(d.targetDir);
+        }
+        $('liveStreamHint').textContent = `Basalt 已就绪 (${d.tag || ''})`;
+      } else {
+        if (d.targetDir && $('inpLlamaDir')) {
+          $('inpLlamaDir').value = d.targetDir;
+          checkLlamaDirStatus(d.targetDir);
+        }
+        $('liveStreamHint').textContent = `llama-server.exe 已就绪 (${d.tag || ''})`;
       }
-      $('liveStreamHint').textContent = `llama-server.exe 已就绪 (${d.tag || ''})`;
     }
   }
+
+  let basaltDirDebounce = null;
+  $('inpBasaltDir')?.addEventListener('input', (e) => {
+    clearTimeout(basaltDirDebounce);
+    basaltDirDebounce = setTimeout(() => checkBasaltDirStatus(e.target.value.trim()), 350);
+  });
+
+  $('btnBrowseBasaltDir')?.addEventListener('click', async () => {
+    const btn = $('btnBrowseBasaltDir');
+    btn.textContent = '等待选择…';
+    btn.disabled = true;
+    try {
+      const r = await pickFolderViaHost('basalt', $('inpBasaltDir').value.trim());
+      if (!r.cancelled && r.path) {
+        $('inpBasaltDir').value = r.path;
+        await checkBasaltDirStatus(r.path);
+      }
+    } finally {
+      btn.textContent = '浏览...';
+      btn.disabled = false;
+    }
+  });
 
   let llamaDirDebounce = null;
   $('inpLlamaDir').addEventListener('input', (e) => {
@@ -3652,15 +4318,18 @@
   });
 
   $('btnDownloadEngine').addEventListener('click', async () => {
-    const targetDir = $('inpLlamaDir').value.trim();
     const backend = $('selEngineBackend').value || getRecommendedEngineBackend();
+    const targetDir = backend === 'basalt'
+      ? ($('inpBasaltDir')?.value || '').trim()
+      : ($('inpLlamaDir')?.value || '').trim();
     await postJson('/api/engine/download', { targetDir, backend });
   });
   $('btnCancelDownloadEngine').addEventListener('click', () => postJson('/api/engine/download/cancel', {}));
   $('btnQuickDownloadEngine')?.addEventListener('click', async () => {
-    const backend = getRecommendedEngineBackend();
+    const backend = engineStatus.activeEngine === 'basalt' ? 'basalt' : getRecommendedEngineBackend();
     if ($('selEngineBackend')) $('selEngineBackend').value = backend;
-    await postJson('/api/engine/download', { targetDir: appConfig?.llamaDir || '', backend });
+    const targetDir = backend === 'basalt' ? (appConfig?.basaltDir || '') : (appConfig?.llamaDir || '');
+    await postJson('/api/engine/download', { targetDir, backend });
   });
   $('btnCancelHeroDownload')?.addEventListener('click', () => postJson('/api/engine/download/cancel', {}));
   $('btnOpenEngineDirSettings')?.addEventListener('click', () => openSettings('models'));
@@ -3673,7 +4342,24 @@
     if ($('bindModelNameSampling')) $('bindModelNameSampling').textContent = bindName;
     $('inpModelsRoot').value = c.modelsRoot || '';
     $('inpLlamaDir').value = c.llamaDir || '';
+    if ($('inpBasaltDir')) $('inpBasaltDir').value = c.basaltDir || '';
+    if ($('selBasaltKv')) $('selBasaltKv').value = c.basaltKvType || 'int8';
+    if ($('selBasaltVision')) $('selBasaltVision').value = c.basaltVisionMode || 'dynamic';
+    if ($('selBasaltSpec')) $('selBasaltSpec').value = String(c.basaltSpecTokens ?? -1);
     $('inpLlamaPort').value = c.llamaPort || 8088;
+    if ($('chkExposeLocalApi')) $('chkExposeLocalApi').checked = Boolean(c.exposeLocalApi);
+    if ($('chkExposeLanApi')) $('chkExposeLanApi').checked = Boolean(c.exposeLanApi);
+    if ($('inpLocalApiKey')) $('inpLocalApiKey').type = 'password';
+    if ($('btnToggleApiKeyVis')) $('btnToggleApiKeyVis').textContent = L('显示', 'Show');
+    if ($('remoteTestStatus')) { $('remoteTestStatus').className = 'remote-test-status'; $('remoteTestStatus').textContent = ''; }
+    setRemotePickerVisible(false);
+    draftEngineMode = (String(c.engineMode || 'local').toLowerCase() === 'remote') ? 'remote' : 'local';
+    if ($('inpRemoteBaseUrl')) $('inpRemoteBaseUrl').value = c.remoteBaseUrl || '';
+    if ($('inpRemoteApiKey')) $('inpRemoteApiKey').value = c.remoteApiKey || '';
+    if ($('inpRemoteModel')) $('inpRemoteModel').value = c.remoteModel || '';
+    if ($('numRemoteCtxSize')) $('numRemoteCtxSize').value = String(c.remoteCtxSize || 65536);
+    syncEngineModeUI();
+    refreshLocalApiSettingsUI();
     $('selAutoStart').value = String(Boolean(c.autoStartEngine));
     if ($('numCtxSize')) $('numCtxSize').value = String(c.ctxSize || 65536);
     if ($('selFitMode')) $('selFitMode').value = c.fitMode || 'auto';
@@ -3690,6 +4376,7 @@
     if ($('selHistoryRounds')) $('selHistoryRounds').value = String(c.historyRoundsLimit ?? 0);
     $('selIdleSleep').value = String(c.idleSleepMinutes ?? 15);
     $('selCloseAction').value = c.closeAction || 'exit';
+    if ($('numElectricityRate')) $('numElectricityRate').value = String(Number(c.electricityRate) || 0.6);
     $('chkMtp').checked = Boolean(c.enableMtp);
     if ($('selMtpDraftMax')) $('selMtpDraftMax').value = String(c.mtpDraftMax || 1);
     $('chkFlashAttn').checked = Boolean(c.flashAttn);
@@ -3712,7 +4399,12 @@
     if ($('rngDryMult')) $('rngDryMult').value = s.dryMultiplier ?? 0.0;
     if ($('numSeed')) $('numSeed').value = s.seed ?? -1;
     if ($('inpStopSeq')) $('inpStopSeq').value = s.stopSequences || '';
-    $('txtSystemPrompt').value = s.systemPrompt || '';
+    draftPromptPresets = getPromptPresets().map((p) => ({ ...p }));
+    selectedPresetEditId = getActivePresetId();
+    renderSettingsPromptPresets();
+    const selPresetObj = draftPromptPresets.find((p) => p.id === selectedPresetEditId) || draftPromptPresets[0];
+    if ($('inpPresetName')) $('inpPresetName').value = selPresetObj ? selPresetObj.name : '';
+    $('txtSystemPrompt').value = s.systemPrompt || (selPresetObj ? selPresetObj.prompt : '');
     syncSamplingPresetHighlight();
     ctxCustomMode = !CTX_PRESETS.has(Number(c.ctxSize || 65536));
     syncCtxChipsAndLabel();
@@ -3748,10 +4440,12 @@
       }
     }
     if ($('selEngineBackend')) $('selEngineBackend').value = getRecommendedEngineBackend();
-    if ($('chkExposeLocalApi')) $('chkExposeLocalApi').checked = Boolean(c.exposeLocalApi);
     fillUiLayoutForm();
     refreshLocalApiSettingsUI();
+    updateEngineRecommendationUI();
+    syncEngineSpecificCards();
     checkLlamaDirStatus(c.llamaDir || '');
+    checkBasaltDirStatus(c.basaltDir || '');
     $('settingsSaveHint').textContent = engineStatus.state === 'running'
       ? L('引擎正在运行：若修改了硬件/引擎参数，保存后将自动热重启生效', 'Engine running: hardware/engine changes trigger an automatic restart on save')
       : L('引擎未运行：保存后将在下次发送消息加载模型时生效', 'Engine idle: changes apply on the next model load');
@@ -3760,15 +4454,19 @@
   let settingsSnapshot = null;
 
   function openSettings(pane = 'models') {
-    settingsSnapshot = {
-      lang: window.LP_I18N ? window.LP_I18N.getLang() : (appConfig?.uiLang || 'zh'),
-      theme: document.documentElement.dataset.theme || localStorage.getItem('lp-theme') || 'dark',
-      layout: normalizeUiLayout(currentUiLayout)
-    };
+    const modal = $('settingsModal');
+    const wasHidden = modal ? modal.classList.contains('hidden') : true;
+    if (wasHidden || !settingsSnapshot) {
+      settingsSnapshot = {
+        lang: window.LP_I18N ? window.LP_I18N.getLang() : (appConfig?.uiLang || 'zh'),
+        theme: document.documentElement.dataset.theme || localStorage.getItem('lp-theme') || 'dark',
+        layout: normalizeUiLayout(currentUiLayout)
+      };
+    }
     fillSettingsForm();
     syncAppUpdateCardOnOpen();
     switchSettingsPane(pane);
-    $('settingsModal').classList.remove('hidden');
+    modal.classList.remove('hidden');
   }
   function closeSettings(revert = true) {
     const modal = $('settingsModal');
@@ -3802,7 +4500,15 @@
   $('btnCloseSettings').addEventListener('click', () => closeSettings(true));
   $('btnCancelSettings').addEventListener('click', () => closeSettings(true));
   $('settingsModal').addEventListener('mousedown', (e) => { if (e.target.id === 'settingsModal') closeSettings(true); });
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeSettings(true); });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      if (!$('reportCardModal')?.classList.contains('hidden')) {
+        closeReportCardModal();
+        return;
+      }
+      closeSettings(true);
+    }
+  });
   document.querySelectorAll('.s-nav-btn').forEach((b) => b.addEventListener('click', () => switchSettingsPane(b.dataset.spane)));
 
   async function previewScan(root) {
@@ -3883,7 +4589,8 @@
     'numFitTarget', 'inpGpuLayers', 'numCpuMoe', 'numMoeCacheMiB',
     'selCacheTypeK', 'selCacheTypeV', 'selBatchSize', 'selUbatchSize',
     'numThreads', 'numThreadsBatch', 'chkMtp', 'selMtpDraftMax',
-    'chkFlashAttn', 'chkKvOffload', 'chkContextShift', 'chkVision', 'inpExtraArgs'
+    'chkFlashAttn', 'chkKvOffload', 'chkContextShift', 'chkVision', 'inpExtraArgs',
+    'selBasaltKv', 'selBasaltVision', 'selBasaltSpec'
   ].forEach((id) => {
     $(id)?.addEventListener('input', updateCmdPreview);
     $(id)?.addEventListener('change', updateCmdPreview);
@@ -3960,8 +4667,8 @@
         if (m.role !== 'assistant' || !m.telemetry) continue;
         turn++;
         const t = m.telemetry;
-        const promptNew = Number(t.promptTokens ?? 0);
-        const cached = Number(t.cachedTokens ?? 0);
+        const promptNew = Number(t.promptNewTokens ?? t.promptTokens ?? 0);
+        const cached = Number(t.cacheHitTokens ?? t.cachedTokens ?? 0);
         const totalPrompt = promptNew + cached;
         rows.push({
           chatId: c.id || '',
@@ -3971,8 +4678,8 @@
           model: m.model || appConfig?.modelAlias || '',
           promptTokens: promptNew,
           cachedTokens: cached,
-          cacheHitPct: totalPrompt > 0 ? Number(((cached / totalPrompt) * 100).toFixed(1)) : Number(t.cacheHitPct ?? 0),
-          predictedTokens: Number(t.predictedTokens ?? 0),
+          cacheHitPct: totalPrompt > 0 ? Number(((cached / totalPrompt) * 100).toFixed(1)) : Number(t.cacheHitRate ?? t.cacheHitPct ?? 0),
+          predictedTokens: Number(t.completionTokens ?? t.predictedTokens ?? 0),
           reasoningTokens: Number(t.reasoningTokens ?? 0),
           answerTokens: Number(t.answerTokens ?? 0),
           promptPerSec: Number(t.promptPerSec ?? 0),
@@ -4072,63 +4779,218 @@
     exportTelemetryJson(collectTelemetryRows(chats), `llamapulse-telemetry-all-${new Date().toISOString().slice(0, 10)}.json`);
   });
 
-  // ================= v1.2.0: Local OpenAI API Key UI =================
-  function refreshLocalApiSettingsUI() {
-    const chk = $('chkExposeLocalApi');
-    const box = $('localApiDetailBox');
-    if (!chk || !box) return;
-    const on = Boolean(chk.checked);
-    box.classList.toggle('hidden', !on);
-    const port = Number($('inpLlamaPort')?.value || appConfig?.llamaPort || 8088);
-    const baseUrl = `http://127.0.0.1:${port}/v1`;
-    const key = appConfig?.localApiKey || '（保存设置后自动生成）';
-    if ($('inpLocalApiBaseUrl')) $('inpLocalApiBaseUrl').value = baseUrl;
-    if ($('inpLocalApiKey')) $('inpLocalApiKey').value = key;
-    if ($('localApiExampleCode')) {
-      const model = appConfig?.modelAlias || 'local-model';
-      const dispKey = appConfig?.localApiKey || '<YOUR_LOCAL_API_KEY>';
-      $('localApiExampleCode').textContent =
-`# curl
-curl ${baseUrl}/chat/completions \\
-  -H "Authorization: Bearer ${dispKey}" \\
-  -H "Content-Type: application/json" \\
-  -d '{"model":"${model}","messages":[{"role":"user","content":"你好"}]}'
+  // ================= v1.8.0+: OpenAI API Access Center & Remote Engine Node =================
+  let activeApiSnippetTab = 'curl';
+  let draftEngineMode = 'local';
 
-# Python (pip install openai)
-from openai import OpenAI
-client = OpenAI(base_url="${baseUrl}", api_key="${dispKey}")
-resp = client.chat.completions.create(model="${model}", messages=[{"role":"user","content":"你好"}])
-print(resp.choices[0].message.content)`;
+  function syncEngineModeUI() {
+    const isRemote = draftEngineMode === 'remote';
+    document.querySelectorAll('#engineModeSeg .eng-mode-btn').forEach((b) => {
+      b.classList.toggle('active', (b.dataset.engMode || 'local') === draftEngineMode);
+    });
+    $('localEngineSettingsWrap')?.classList.toggle('hidden', isRemote);
+    $('remoteEngineSettingsWrap')?.classList.toggle('hidden', !isRemote);
+    if ($('engineModeHintTag')) {
+      $('engineModeHintTag').textContent = isRemote ? L('远程节点', 'Remote Node') : L('本机 GPU', 'Local GPU');
     }
   }
 
+  document.querySelectorAll('#engineModeSeg .eng-mode-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      draftEngineMode = btn.dataset.engMode === 'remote' ? 'remote' : 'local';
+      syncEngineModeUI();
+    });
+  });
+
+  function setRemotePickerVisible(visible) {
+    const sel = $('selRemoteModelPicker');
+    const el = sel?.closest('.lp-select-wrap') || sel;
+    if (el) el.classList.toggle('hidden', !visible);
+  }
+
+  $('selRemoteModelPicker')?.addEventListener('change', () => {
+    const v = $('selRemoteModelPicker')?.value || '';
+    if (v && $('inpRemoteModel')) $('inpRemoteModel').value = v;
+  });
+
+  $('btnTestRemoteNode')?.addEventListener('click', async () => {
+    const btn = $('btnTestRemoteNode');
+    const st = $('remoteTestStatus');
+    const url = ($('inpRemoteBaseUrl')?.value || '').trim();
+    const key = ($('inpRemoteApiKey')?.value || '').trim();
+    if (!url) {
+      if (st) { st.className = 'remote-test-status is-err'; st.textContent = L('请先输入远程服务地址', 'Enter a remote Base URL first'); }
+      return;
+    }
+    if (btn) btn.disabled = true;
+    if (st) { st.className = 'remote-test-status'; st.textContent = L('正在测试连接…', 'Testing connection…'); }
+    try {
+      const r = await postJson('/api/remote/test', { baseUrl: url, apiKey: key });
+      if (!r || !r.ok) {
+        if (st) { st.className = 'remote-test-status is-err'; st.textContent = (r && r.error) || L('连接失败', 'Connection failed'); }
+        return;
+      }
+      const models = Array.isArray(r.models) ? r.models : [];
+      if (st) {
+        st.className = 'remote-test-status is-ok';
+        st.textContent = L(`✓ 连接成功 (${r.latencyMs}ms · 发现 ${models.length} 个模型)`, `✓ Connected (${r.latencyMs}ms · ${models.length} models)`);
+      }
+      const dl = $('remoteModelDatalist');
+      const sel = $('selRemoteModelPicker');
+      if (dl) dl.innerHTML = models.map((m) => `<option value="${escapeHtml(m)}"></option>`).join('');
+      if (sel) {
+        if (models.length > 0) {
+          sel.innerHTML = models.map((m) => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`).join('');
+          setRemotePickerVisible(true);
+          if (!$('inpRemoteModel')?.value.trim()) {
+            $('inpRemoteModel').value = models[0];
+          }
+          sel.value = $('inpRemoteModel').value || models[0];
+          if (typeof syncAllCustomSelects === 'function') syncAllCustomSelects();
+        } else {
+          setRemotePickerVisible(false);
+        }
+      }
+    } catch (err) {
+      if (st) { st.className = 'remote-test-status is-err'; st.textContent = err.message || L('连接异常', 'Error'); }
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  function buildApiSnippetText(tab, baseUrl, dispKey, model) {
+    if (tab === 'python') {
+      return `from openai import OpenAI
+
+client = OpenAI(
+    base_url="${baseUrl}",
+    api_key="${dispKey}"
+)
+resp = client.chat.completions.create(
+    model="${model}",
+    messages=[{"role": "user", "content": "你好，介绍一下你自己"}],
+    stream=True
+)
+for chunk in resp:
+    delta = chunk.choices[0].delta.content or ""
+    print(delta, end="", flush=True)`;
+    }
+    if (tab === 'cherry') {
+      return `Cherry Studio / Chatbox 接入配置：
+- API 类型：OpenAI 兼容
+- API 地址：${baseUrl}
+- API 密钥：${dispKey}
+- 模型名称：${model}
+
+（直接粘贴以上 3 项即可使用，支持流式输出与思考过程显示）`;
+    }
+    if (tab === 'continue') {
+      return `# ~/.continue/config.yaml
+models:
+  - name: LlamaPulse (${model})
+    provider: openai
+    model: ${model}
+    apiBase: ${baseUrl}
+    apiKey: ${dispKey}`;
+    }
+    return `curl ${baseUrl}/chat/completions \\
+  -H "Authorization: Bearer ${dispKey}" \\
+  -H "Content-Type: application/json" \\
+  -d '{"model":"${model}","messages":[{"role":"user","content":"你好"}]}'`;
+  }
+
+  function refreshLocalApiSettingsUI() {
+    const chk = $('chkExposeLocalApi');
+    const chkLan = $('chkExposeLanApi');
+    const box = $('localApiDetailBox');
+    if (!chk || !box) return;
+    const on = Boolean(chk.checked);
+    const lanOn = on && Boolean(chkLan?.checked);
+    box.classList.toggle('hidden', !on);
+
+    const port = Number($('inpLlamaPort')?.value || appConfig?.llamaPort || 8088);
+    const lanIp = engineStatus?.lanIp || '127.0.0.1';
+    const localUrl = `http://127.0.0.1:${port}/v1`;
+    const lanUrl = `http://${lanIp}:${port}/v1`;
+    const activeUrl = lanOn ? lanUrl : localUrl;
+    const model = appConfig?.modelAlias || 'local-model';
+    const key = appConfig?.localApiKey || L('（保存设置后自动生成）', '(auto-generated on save)');
+    const dispKey = appConfig?.localApiKey || '<YOUR_LOCAL_API_KEY>';
+
+    if ($('localApiStatusPill')) {
+      const p = $('localApiStatusPill');
+      p.classList.remove('is-local', 'is-lan');
+      if (!on) p.textContent = L('未开启', 'Off');
+      else if (lanOn) { p.textContent = L('局域网已开放', 'LAN Enabled'); p.classList.add('is-lan'); }
+      else { p.textContent = L('仅本机', 'Local Only'); p.classList.add('is-local'); }
+    }
+    if ($('lanIpBadge')) $('lanIpBadge').textContent = `LAN: ${lanIp}`;
+    if ($('localApiLanRow')) $('localApiLanRow').classList.toggle('hidden', !lanOn);
+    if ($('inpLocalApiBaseUrl')) $('inpLocalApiBaseUrl').value = localUrl;
+    if ($('inpLocalApiLanUrl')) $('inpLocalApiLanUrl').value = lanUrl;
+    if ($('inpLocalApiModelId')) $('inpLocalApiModelId').value = model;
+    if ($('inpLocalApiKey')) $('inpLocalApiKey').value = key;
+    document.querySelectorAll('#apiSnipTabs .api-snip-tab').forEach((t) => {
+      t.classList.toggle('active', (t.dataset.snip || 'curl') === activeApiSnippetTab);
+    });
+    if ($('localApiExampleCode')) {
+      $('localApiExampleCode').textContent = buildApiSnippetText(activeApiSnippetTab, activeUrl, dispKey, model);
+    }
+  }
+
+  function flashCopyBtn(btn) {
+    if (!btn) return;
+    const old = btn.textContent;
+    btn.textContent = L('已复制', 'Copied');
+    setTimeout(() => { btn.textContent = old; }, 1200);
+  }
+
   $('chkExposeLocalApi')?.addEventListener('change', refreshLocalApiSettingsUI);
+  $('chkExposeLanApi')?.addEventListener('change', refreshLocalApiSettingsUI);
   $('inpLlamaPort')?.addEventListener('input', refreshLocalApiSettingsUI);
+  document.querySelectorAll('#apiSnipTabs .api-snip-tab').forEach((t) => {
+    t.addEventListener('click', () => {
+      activeApiSnippetTab = t.dataset.snip || 'curl';
+      refreshLocalApiSettingsUI();
+    });
+  });
   $('btnToggleApiKeyVis')?.addEventListener('click', () => {
     const inp = $('inpLocalApiKey');
     const btn = $('btnToggleApiKeyVis');
     if (!inp || !btn) return;
     const show = inp.type === 'password';
     inp.type = show ? 'text' : 'password';
-    btn.textContent = show ? '隐藏' : '显示';
+    btn.textContent = show ? L('隐藏', 'Hide') : L('显示', 'Show');
   });
   $('btnCopyLocalApiUrl')?.addEventListener('click', () => {
     const val = $('inpLocalApiBaseUrl')?.value || '';
     if (!val) return;
     navigator.clipboard.writeText(val);
-    const b = $('btnCopyLocalApiUrl');
-    const old = b.textContent;
-    b.textContent = '已复制';
-    setTimeout(() => (b.textContent = old), 1200);
+    flashCopyBtn($('btnCopyLocalApiUrl'));
+  });
+  $('btnCopyLocalApiLanUrl')?.addEventListener('click', () => {
+    const val = $('inpLocalApiLanUrl')?.value || '';
+    if (!val) return;
+    navigator.clipboard.writeText(val);
+    flashCopyBtn($('btnCopyLocalApiLanUrl'));
+  });
+  $('btnCopyLocalApiModel')?.addEventListener('click', () => {
+    const val = $('inpLocalApiModelId')?.value || '';
+    if (!val) return;
+    navigator.clipboard.writeText(val);
+    flashCopyBtn($('btnCopyLocalApiModel'));
+  });
+  $('btnCopyApiSnippet')?.addEventListener('click', () => {
+    const val = $('localApiExampleCode')?.textContent || '';
+    if (!val) return;
+    navigator.clipboard.writeText(val);
+    flashCopyBtn($('btnCopyApiSnippet'));
   });
   $('btnCopyLocalApiKey')?.addEventListener('click', () => {
     const val = appConfig?.localApiKey || '';
     if (!val) return;
     navigator.clipboard.writeText(val);
-    const b = $('btnCopyLocalApiKey');
-    const old = b.textContent;
-    b.textContent = '已复制';
-    setTimeout(() => (b.textContent = old), 1200);
+    flashCopyBtn($('btnCopyLocalApiKey'));
   });
   $('btnRotateLocalApiKey')?.addEventListener('click', async () => {
     if (!await lpConfirm(L('确定重置 API Key？使用旧密钥的外部工具需要同步更新。', 'Rotate API key? External apps using the old key will need to update.'), { title: L('重置 API Key', 'Rotate API Key'), confirmText: L('重置', 'Rotate'), danger: true })) return;
@@ -4136,7 +4998,9 @@ print(resp.choices[0].message.content)`;
     if (r && r.ok && r.config) {
       appConfig = r.config;
       refreshLocalApiSettingsUI();
-      $('settingsSaveHint').textContent = r.needsRestart ? '已生成新密钥，正在热重启引擎生效…' : '已生成并保存新密钥';
+      $('settingsSaveHint').textContent = !appConfig?.exposeLocalApi
+        ? L('已生成新密钥，请点击「保存设置」启用对外 API 服务', 'New key generated — click Save Settings to enable the API service')
+        : (r.needsRestart ? L('已生成新密钥，正在热重启引擎生效…', 'New key generated — restarting engine…') : L('已生成并保存新密钥', 'New key generated and saved'));
     }
   });
 
@@ -4213,30 +5077,92 @@ print(resp.choices[0].message.content)`;
     );
   }
 
+  let hubFormatFilter = 'all';
+
+  function getFilteredHubRepos() {
+    if (hubFormatFilter === 'basalt') return hubRepos.filter((r) => r.format === 'basalt');
+    if (hubFormatFilter === 'gguf') return hubRepos.filter((r) => r.format !== 'basalt');
+    return hubRepos;
+  }
+
+  function syncHubFormatFilterUi() {
+    const ggufCount = hubRepos.filter((r) => r.format !== 'basalt').length;
+    const basaltCount = hubRepos.filter((r) => r.format === 'basalt').length;
+    document.querySelectorAll('#mhFormatFilter .mh-fmt-btn').forEach((btn) => {
+      const fmt = btn.dataset.mhFmt || 'all';
+      btn.classList.toggle('active', fmt === hubFormatFilter);
+      if (fmt === 'all') btn.title = `${L('全部', 'All')} (${hubRepos.length})`;
+      else if (fmt === 'gguf') btn.title = `GGUF (${ggufCount})`;
+      else if (fmt === 'basalt') btn.title = `Basalt (${basaltCount})`;
+    });
+  }
+
+  function setHubFormatFilter(fmt, autoSelect = true) {
+    hubFormatFilter = (fmt === 'gguf' || fmt === 'basalt') ? fmt : 'all';
+    syncHubFormatFilterUi();
+    renderHubRepos();
+    if (!autoSelect) return;
+    const filtered = getFilteredHubRepos();
+    if (!filtered.length) {
+      clearHubSelection(L('当前筛选无结果', 'No matching results'));
+      return;
+    }
+    const stillVisible = hubSelectedRepo && filtered.some((r) => r.repoId === hubSelectedRepo.repoId);
+    if (!stillVisible) {
+      selectHubRepo(filtered[0]);
+    }
+  }
+
+  function formatSourceShortLabel(src) {
+    const s = String(src || '').toLowerCase();
+    if (s === 'hf-mirror') return 'HF-Mirror';
+    if (s === 'huggingface') return 'Hugging Face';
+    if (s === 'modelscope') return 'ModelScope';
+    return s;
+  }
+
   function renderHubRepos() {
     const list = $('mhRepoList');
     if (!list) return;
-    $('mhRepoCount').textContent = String(hubRepos.length);
+    syncHubFormatFilterUi();
+    const filtered = getFilteredHubRepos();
+    const countEl = $('mhRepoCount');
+    if (countEl) {
+      countEl.textContent = hubFormatFilter === 'all' ? String(filtered.length) : `${filtered.length}/${hubRepos.length}`;
+    }
     if (!hubRepos.length) {
-      list.innerHTML = `<div class="mh-empty">${L('未找到匹配的 GGUF 模型仓库，可尝试切换下载源或更换关键词', 'No matching GGUF repos found — try another mirror or keyword')}</div>`;
+      list.innerHTML = `<div class="mh-empty">${L('未找到匹配的模型仓库，可尝试切换下载源或更换关键词', 'No matching repos found — try another mirror or keyword')}</div>`;
       return;
     }
-    list.innerHTML = hubRepos.map((r, i) => {
+    if (!filtered.length) {
+      const fmtName = hubFormatFilter === 'basalt' ? 'Basalt' : 'GGUF';
+      list.innerHTML = `<div class="mh-empty">${L(`当前筛选下无 ${fmtName} 模型，共 ${hubRepos.length} 个其他类型结果，点击「全部」查看`, `No ${fmtName} models in current results (${hubRepos.length} other models) — click "All" to view`)}</div>`;
+      return;
+    }
+    const activeSource = $('selHubSource')?.value || 'modelscope';
+    list.innerHTML = filtered.map((r, i) => {
       const active = hubSelectedRepo && hubSelectedRepo.repoId === r.repoId;
       const arch = r.architecture ? `<span>${L('架构', 'Arch')}: ${escapeHtml(r.architecture)}</span>` : '';
+      const fmtBadge = r.format === 'basalt'
+        ? '<span class="ag-opt-tag is-basalt-tag">Basalt</span>'
+        : '<span class="ag-opt-tag is-gguf-tag">GGUF</span>';
+      const srcTag = (r.source && r.source !== activeSource)
+        ? `<span class="mh-repo-src-tag">${escapeHtml(formatSourceShortLabel(r.source))}</span>`
+        : '';
       return `<div class="mh-repo-item ${active ? 'active' : ''}" data-idx="${i}">
-        <div class="mh-repo-id">${escapeHtml(r.repoId)}</div>
+        <div class="mh-repo-id">${escapeHtml(r.repoId)} ${fmtBadge}</div>
         <div class="mh-repo-meta">
           <span>↓ ${fmtNumCompact(r.downloads)}</span>
           <span>★ ${fmtNumCompact(r.likes)}</span>
           ${arch}
+          ${srcTag}
         </div>
       </div>`;
     }).join('');
 
     list.querySelectorAll('.mh-repo-item').forEach((el) => {
       el.addEventListener('click', () => {
-        const repo = hubRepos[Number(el.dataset.idx)];
+        const repo = filtered[Number(el.dataset.idx)];
         if (repo) selectHubRepo(repo);
       });
     });
@@ -4248,7 +5174,14 @@ print(resp.choices[0].message.content)`;
   async function runHubSearch() {
     const seq = ++hubSearchSeq;
     const source = $('selHubSource')?.value || 'modelscope';
-    const q = ($('inpHubQuery')?.value || '').trim() || 'GGUF';
+    const q = ($('inpHubQuery')?.value || '').trim();
+    const qLower = q.toLowerCase();
+    const explicitBasalt = qLower.includes('basalt') || qLower.includes('nvfp4');
+    const explicitGguf = qLower.includes('gguf');
+    if ((explicitBasalt && hubFormatFilter === 'gguf') || (explicitGguf && hubFormatFilter === 'basalt')) {
+      hubFormatFilter = 'all';
+      syncHubFormatFilterUi();
+    }
     const list = $('mhRepoList');
     const btn = $('btnHubSearch');
     if (btn) { btn.disabled = true; btn.textContent = L('搜索中…', 'Searching…'); }
@@ -4259,11 +5192,17 @@ print(resp.choices[0].message.content)`;
       if (!r || !r.ok) throw new Error((r && r.error) || L('搜索失败', 'Search failed'));
       hubRepos = Array.isArray(r.models) ? r.models : [];
       hubSelectedRepo = null;
+      clearHubSelection();
+      syncHubFormatFilterUi();
       renderHubRepos();
-      if (hubRepos.length > 0) selectHubRepo(hubRepos[0]);
+      const visible = getFilteredHubRepos();
+      if (visible.length > 0) selectHubRepo(visible[0]);
+      else clearHubSelection(L('当前筛选无结果', 'No matching results'));
     } catch (err) {
       if (seq !== hubSearchSeq) return;
       hubRepos = [];
+      clearHubSelection();
+      syncHubFormatFilterUi();
       $('mhRepoCount').textContent = '0';
       if (list) list.innerHTML = `<div class="mh-empty">${L('搜索失败：', 'Search failed: ')}${escapeHtml(err.message)}<br/>${L('若选择 Hugging Face 超时，建议切换至 ModelScope 魔搭或 HF-Mirror。', 'If Hugging Face times out, try switching mirror.')}</div>`;
     } finally {
@@ -4271,9 +5210,23 @@ print(resp.choices[0].message.content)`;
     }
   }
 
-  async function selectHubRepo(repo) {
+  function clearHubSelection(hint) {
+    hubFilesSeq++;
+    hubSelectedRepo = null;
+    hubCurrentFilesData = null;
+    if ($('mhSelectedRepoTitle')) $('mhSelectedRepoTitle').textContent = L('请选择左侧模型', 'Select a repo');
+    if ($('mhSelectedRepoHint')) $('mhSelectedRepoHint').textContent = hint || '';
+    if ($('mhMmprojBar')) $('mhMmprojBar').classList.add('hidden');
+    if ($('mhQuantList')) {
+      $('mhQuantList').innerHTML = `<div class="mh-empty">${L('从左侧选择一个模型仓库，自动解析各量化体积并标出最适合本机显卡/内存的版本', 'Choose a repository on the left to inspect quant sizes and best-fit picks for your hardware')}</div>`;
+    }
+  }
+
+  async function selectHubRepo(repo, srcOverride) {
     const seq = ++hubFilesSeq;
+    const trySource = srcOverride || repo.source;
     hubSelectedRepo = repo;
+    hubCurrentFilesData = null;
     renderHubRepos();
     const titleEl = $('mhSelectedRepoTitle');
     const hintEl = $('mhSelectedRepoHint');
@@ -4285,9 +5238,10 @@ print(resp.choices[0].message.content)`;
     if (mmBar) mmBar.classList.add('hidden');
 
     try {
-      const r = await fetch(`/api/hub/files?source=${encodeURIComponent(repo.source)}&repo=${encodeURIComponent(repo.repoId)}`).then((x) => x.json());
+      const r = await fetch(`/api/hub/files?source=${encodeURIComponent(trySource)}&repo=${encodeURIComponent(repo.repoId)}`).then((x) => x.json());
       if (seq !== hubFilesSeq) return;
       if (!r || !r.ok || !r.data) throw new Error((r && r.error) || L('获取文件列表失败', 'Failed to list files'));
+      repo.source = trySource;
       hubCurrentFilesData = r.data;
       const quants = r.data.quants || [];
       const mmFiles = r.data.mmprojFiles || [];
@@ -4300,7 +5254,22 @@ print(resp.choices[0].message.content)`;
     } catch (err) {
       if (seq !== hubFilesSeq) return;
       if (hintEl) hintEl.textContent = L('加载失败', 'Load failed');
-      if (qList) qList.innerHTML = `<div class="mh-empty">${L('读取仓库文件失败：', 'Failed to load repo files: ')}${escapeHtml(err.message)}</div>`;
+      if (qList) {
+        const altSrc = trySource === 'huggingface' ? 'hf-mirror' : 'huggingface';
+        const altLabel = altSrc === 'huggingface'
+          ? L('🌐 改用 Hugging Face (需代理) 重试', '🌐 Retry via Hugging Face (proxy)')
+          : L('🌐 改用 HF-Mirror 重试', '🌐 Retry via HF-Mirror');
+        qList.innerHTML = `<div class="mh-error-box">
+          <div class="mh-error-title">${L('读取仓库文件失败', 'Failed to load repo files')} · ${escapeHtml(formatSourceShortLabel(trySource))}</div>
+          <div class="mh-error-msg">${escapeHtml(err.message || String(err))}</div>
+          <div class="mh-error-actions">
+            <button type="button" class="btn-subtle" data-mh-retry="same">${L('↻ 重试', '↻ Retry')}</button>
+            <button type="button" class="btn-subtle" data-mh-retry="alt">${altLabel}</button>
+          </div>
+        </div>`;
+        qList.querySelector('[data-mh-retry="same"]')?.addEventListener('click', () => selectHubRepo(repo, trySource));
+        qList.querySelector('[data-mh-retry="alt"]')?.addEventListener('click', () => selectHubRepo(repo, altSrc));
+      }
     }
   }
 
@@ -4358,8 +5327,9 @@ print(resp.choices[0].message.content)`;
       const shardTxt = q.shardCount > 1 ? L(` · ${q.shardCount} 分片`, ` · ${q.shardCount} shards`) : '';
       const recBadge = q.recommended ? `<span class="mh-rec-star">${L('★ 最适配本机', '★ Best Fit')}</span>` : '';
       const fitCls = `mh-fit-${escapeHtml(q.fitTier || 'hybrid_ok')}`;
+      const fmtTag = q.format === 'basalt' ? '<span class="ag-opt-tag is-basalt-tag">Basalt</span>' : '';
       const fitLabelText = isEnLang()
-        ? ({ vram_full: 'Full VRAM', hybrid_ok: 'Hybrid GPU+RAM', ram_heavy: 'RAM Heavy', too_large: 'Too Large' }[q.fitTier] || q.fitLabel)
+        ? ({ vram_best: 'Full VRAM', vram_tight: 'Tight VRAM', hybrid_ok: 'Hybrid GPU+RAM', tight: 'RAM Heavy', too_large: 'Too Large', incompatible: 'Needs RTX 50-series' }[q.fitTier] || q.fitLabel)
         : q.fitLabel;
       const isThisDownloading = isAnyDownloading &&
         activeHubDownload.repoId === hubCurrentFilesData.repoId &&
@@ -4393,6 +5363,7 @@ print(resp.choices[0].message.content)`;
         <div class="mh-quant-info">
           <div class="mh-quant-title">
             <span>${escapeHtml(q.quant)}</span>
+            ${fmtTag}
             <span class="mh-fit-badge ${fitCls}">${escapeHtml(fitLabelText)}</span>
             ${recBadge}
           </div>
@@ -4504,6 +5475,8 @@ print(resp.choices[0].message.content)`;
             const isLoaded = isEngineActive && loadedPath && pLow === loadedPath;
             const isSel = selectedPath && pLow === selectedPath;
             const parsed = parseModelName(m.name || '');
+            const isBasaltModel = /\.basalt$/i.test(m.name || m.path || '') || String(m.format || '').toLowerCase() === 'basalt';
+            const fmtTag = isBasaltModel ? '<span class="ag-opt-tag is-basalt-tag">Basalt · NVFP4</span>' : '';
             const statusBadge = isLoaded
               ? `<span class="mh-status-pill is-running">${L('运行中', 'Loaded')}</span>`
               : (isSel ? `<span class="mh-status-pill is-selected">${L('当前选中', 'Selected')}</span>` : '');
@@ -4515,6 +5488,7 @@ print(resp.choices[0].message.content)`;
                 <div class="mh-local-title">
                   <span>${escapeHtml(parsed.shortName || m.name)}</span>
                   ${parsed.quant ? `<span class="ag-opt-tag">${escapeHtml(parsed.quant)}</span>` : ''}
+                  ${fmtTag}
                   ${statusBadge}
                 </div>
                 <div class="mh-local-meta">${Number(m.sizeGB) || 0} GB${escapeHtml(shardTxt)}${escapeHtml(mmTxt)} · ${escapeHtml(folderTxt)}</div>
@@ -4706,9 +5680,21 @@ print(resp.choices[0].message.content)`;
     if (hubSelectedRepo) selectHubRepo(hubSelectedRepo);
     if (hubActiveTab === 'local') loadLocalModelsManager();
   });
-  document.querySelectorAll('.mh-chip').forEach((chip) => {
+  document.querySelectorAll('#mhFormatFilter .mh-fmt-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      setHubFormatFilter(btn.dataset.mhFmt || 'all', true);
+    });
+  });
+  document.querySelectorAll('#mhQuickChips .mh-chip').forEach((chip) => {
     chip.addEventListener('click', () => {
-      if ($('inpHubQuery')) $('inpHubQuery').value = chip.dataset.q || '';
+      const qVal = chip.dataset.q || '';
+      if ($('inpHubQuery')) $('inpHubQuery').value = qVal;
+      if (String(qVal).toLowerCase() === 'basalt') {
+        hubFormatFilter = 'basalt';
+      } else {
+        hubFormatFilter = 'all';
+      }
+      syncHubFormatFilterUi();
       runHubSearch();
     });
   });
@@ -4769,11 +5755,32 @@ print(resp.choices[0].message.content)`;
     const prevRoot = appConfig.modelsRoot;
     const ctxVal = Math.max(2048, Number($('numCtxSize')?.value || 65536));
     const maxTokVal = getMaxTokensInputVal();
+    const presetListToSave = Array.isArray(draftPromptPresets) && draftPromptPresets.length
+      ? draftPromptPresets.map((p) => ({ ...p }))
+      : getPromptPresets().map((p) => ({ ...p }));
+    const editPid = selectedPresetEditId || appConfig.activePromptPresetId || 'default';
+    const editIdx = presetListToSave.findIndex((p) => p.id === editPid);
+    if (editIdx >= 0) {
+      const editedName = ($('inpPresetName')?.value || '').trim();
+      if (editedName) presetListToSave[editIdx].name = editedName;
+      presetListToSave[editIdx].prompt = $('txtSystemPrompt').value;
+    }
+    const defaultPresetObj = presetListToSave.find((p) => p.id === 'default');
     const patch = {
       modelsRoot: $('inpModelsRoot').value.trim(),
       llamaDir: $('inpLlamaDir').value.trim(),
+      basaltDir: ($('inpBasaltDir')?.value || '').trim(),
+      basaltKvType: $('selBasaltKv')?.value || 'int8',
+      basaltVisionMode: $('selBasaltVision')?.value || 'dynamic',
+      basaltSpecTokens: Number($('selBasaltSpec')?.value ?? -1),
       llamaPort: Number($('inpLlamaPort').value) || 8088,
       exposeLocalApi: Boolean($('chkExposeLocalApi')?.checked),
+      exposeLanApi: Boolean($('chkExposeLocalApi')?.checked) && Boolean($('chkExposeLanApi')?.checked),
+      engineMode: draftEngineMode === 'remote' ? 'remote' : 'local',
+      remoteBaseUrl: ($('inpRemoteBaseUrl')?.value || '').trim(),
+      remoteApiKey: ($('inpRemoteApiKey')?.value || '').trim(),
+      remoteModel: ($('inpRemoteModel')?.value || '').trim(),
+      remoteCtxSize: Math.max(2048, Number($('numRemoteCtxSize')?.value || 65536)),
       autoStartEngine: $('selAutoStart').value === 'true',
       ctxSize: ctxVal,
       fitMode: $('selFitMode')?.value || 'auto',
@@ -4790,6 +5797,9 @@ print(resp.choices[0].message.content)`;
       historyRoundsLimit: Number($('selHistoryRounds')?.value || 0),
       idleSleepMinutes: Number($('selIdleSleep').value),
       closeAction: $('selCloseAction').value,
+      electricityRate: Math.max(0.01, Math.min(50, Number($('numElectricityRate')?.value || 0.6))),
+      activePromptPresetId: editPid,
+      promptPresets: presetListToSave,
       enableMtp: $('chkMtp').checked,
       mtpDraftMax: Number($('selMtpDraftMax')?.value || 1),
       flashAttn: $('chkFlashAttn').checked,
@@ -4816,7 +5826,7 @@ print(resp.choices[0].message.content)`;
         seed: Number($('numSeed')?.value ?? -1),
         stopSequences: ($('inpStopSeq')?.value || '').trim(),
         reasoningBudget: computeDynamicThinkingBudgets(ctxVal, maxTokVal)[getCurrentThinkLevel()] ?? 3840,
-        systemPrompt: $('txtSystemPrompt').value
+        systemPrompt: editPid === 'default' ? $('txtSystemPrompt').value : (defaultPresetObj ? defaultPresetObj.prompt : appConfig.sampling?.systemPrompt || '')
       }
     };
     try {
@@ -4843,6 +5853,7 @@ print(resp.choices[0].message.content)`;
         populateModels(m.models);
       }
       applyComposerFromConfig();
+      syncPresetTriggerUI();
       syncAllCustomSelects();
       renderCurrentChat();
       $('liveStreamHint').textContent = r.needsRestart
@@ -5045,11 +6056,15 @@ print(resp.choices[0].message.content)`;
     const resolveActive = (val) => {
       if (!lpDialogActive) return;
       const done = lpDialogActive.resolve;
+      const prevFocus = lpDialogActive.prevFocus;
       lpDialogActive = null;
       backdrop.classList.remove('open');
       setTimeout(() => {
         if (!lpDialogActive) backdrop.classList.add('hidden');
       }, 140);
+      if (prevFocus && typeof prevFocus.focus === 'function' && document.body.contains(prevFocus)) {
+        try { prevFocus.focus(); } catch {}
+      }
       done(val);
     };
 
@@ -5063,11 +6078,29 @@ print(resp.choices[0].message.content)`;
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
+        e.stopImmediatePropagation();
         resolveActive(false);
       } else if (e.key === 'Enter' && e.target.tagName !== 'BUTTON') {
         e.preventDefault();
         e.stopPropagation();
-        resolveActive(!lpDialogActive.danger);
+        resolveActive(lpDialogActive.alertOnly ? true : !lpDialogActive.danger);
+      } else if (e.key === 'Tab') {
+        const focusable = [];
+        const btnC = backdrop.querySelector('#lpDialogCancel');
+        const btnOk = backdrop.querySelector('#lpDialogConfirm');
+        if (btnC && !btnC.classList.contains('hidden')) focusable.push(btnC);
+        if (btnOk && !btnOk.classList.contains('hidden')) focusable.push(btnOk);
+        if (focusable.length === 0) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const idx = focusable.indexOf(document.activeElement);
+        let nextIdx;
+        if (e.shiftKey) {
+          nextIdx = idx <= 0 ? focusable.length - 1 : idx - 1;
+        } else {
+          nextIdx = idx < 0 || idx >= focusable.length - 1 ? 0 : idx + 1;
+        }
+        try { focusable[nextIdx].focus(); } catch {}
       }
     }, true);
 
@@ -5102,7 +6135,7 @@ print(resp.choices[0].message.content)`;
 
     backdrop.classList.remove('hidden');
     return new Promise((resolve) => {
-      lpDialogActive = { resolve, danger };
+      lpDialogActive = { resolve, danger, alertOnly, prevFocus: document.activeElement };
       requestAnimationFrame(() => {
         backdrop.classList.add('open');
         try {
@@ -5281,6 +6314,14 @@ print(resp.choices[0].message.content)`;
 
       const wrap = document.createElement('div');
       wrap.className = 'lp-select-wrap';
+      if (sel.classList.contains('hidden')) {
+        wrap.classList.add('hidden');
+        sel.classList.remove('hidden');
+      }
+      if (sel.style.marginTop) {
+        wrap.style.marginTop = sel.style.marginTop;
+        sel.style.marginTop = '';
+      }
       if (sel.classList.contains('mh-source-select')) {
         wrap.classList.add('mh-source-select');
       }
@@ -5371,6 +6412,7 @@ print(resp.choices[0].message.content)`;
           }
         } else if (e.key === 'Escape' && openState) {
           e.preventDefault();
+          e.stopPropagation();
           closeMenu(true);
         }
       });
@@ -5388,9 +6430,11 @@ print(resp.choices[0].message.content)`;
       if (!openState) return;
       if (e.key === 'Escape') {
         e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
         closeMenu(true);
       }
-    });
+    }, true);
     window.addEventListener('resize', () => closeMenu(false));
     document.addEventListener('scroll', (e) => {
       if (!openState) return;
@@ -5398,6 +6442,874 @@ print(resp.choices[0].message.content)`;
       closeMenu(false);
     }, true);
   }
+
+  // ================= Prompt Library / Role Presets =================
+  const BUILTIN_PROMPT_PRESETS = [
+    { id: 'default', name: '默认助手', prompt: '', builtin: true },
+    { id: 'code_review', name: '代码审查专家', prompt: '你是一名资深软件工程师。请以结构化、务实的方式审查代码：优先指出真实 Bug、安全隐患、并发/边界条件问题与性能瓶颈，给出最小可落地的修复代码；不要吹毛求疵或泛泛而谈。', builtin: true },
+    { id: 'translator', name: '精准中英互译', prompt: '你是专业技术与日常双语译员。若输入为中文则译为地道自然的英文；若为英文则译为流畅准确的简体中文。保留代码块、标识符、命令、专有名词及 Markdown 格式，不要额外解释。', builtin: true },
+    { id: 'concise', name: '极简直答', prompt: '请用尽量简洁、直接的语言回答问题：先给结论，必要时用简短要点补充关键细节，去掉寒暄和废话。', builtin: true },
+    { id: 'tech_writer', name: '技术文档总结', prompt: '请将提供的材料整理为清晰、易读的技术文档或摘要：按核心结论、关键变更/机制、使用方法与注意事项分节输出，语言克制准确。', builtin: true },
+    { id: 'tutor', name: '逻辑拆解导师', prompt: '请作为耐心且严谨的导师，用循序渐进的方式拆解复杂概念或难题：先用生活化类比建立直觉，再给出准确原理、步骤推导与常见误区。', builtin: true }
+  ];
+
+  function getPromptPresets() {
+    const raw = appConfig?.promptPresets;
+    if (Array.isArray(raw) && raw.length > 0) return raw;
+    return BUILTIN_PROMPT_PRESETS;
+  }
+
+  function getActivePresetId() {
+    const chat = getCurrentChat();
+    return (chat && chat.presetId) || appConfig?.activePromptPresetId || 'default';
+  }
+
+  function getEffectiveSystemPrompt(chat) {
+    const pid = (chat && chat.presetId) || appConfig?.activePromptPresetId || 'default';
+    if (pid === 'default') return String(appConfig?.sampling?.systemPrompt || '').trim();
+    const list = getPromptPresets();
+    const found = list.find((p) => p.id === pid);
+    if (found && found.prompt !== undefined) return String(found.prompt || '').trim();
+    return String(appConfig?.sampling?.systemPrompt || '').trim();
+  }
+
+  function closePresetPopover() {
+    $('presetPopover')?.classList.add('hidden');
+    $('promptPresetDropdown')?.classList.remove('open');
+  }
+
+  function syncPresetTriggerUI() {
+    const lbl = $('presetTriggerLabel');
+    const btn = $('btnPresetTrigger');
+    if (!lbl || !btn) return;
+    const pid = getActivePresetId();
+    const list = getPromptPresets();
+    const active = list.find((p) => p.id === pid) || list[0];
+    const isCustom = active && active.id !== 'default';
+    lbl.textContent = isCustom ? active.name : L('角色', 'Role');
+    btn.classList.toggle('active', Boolean(isCustom));
+  }
+
+  function renderPresetPopoverList() {
+    const host = $('presetPopoverList');
+    if (!host) return;
+    const pid = getActivePresetId();
+    const list = getPromptPresets();
+    host.innerHTML = list.map((p) => {
+      const sel = p.id === pid;
+      const desc = p.prompt ? p.prompt.slice(0, 34) + (p.prompt.length > 34 ? '…' : '') : L('无额外系统提示词', 'No system prompt');
+      return `<button type="button" class="ag-preset-opt ${sel ? 'selected' : ''}" data-preset-id="${escapeHtml(p.id)}">
+        <div>
+          <div class="ag-preset-opt-name">${escapeHtml(p.name)}</div>
+          <div class="ag-preset-opt-desc">${escapeHtml(desc)}</div>
+        </div>
+        <span class="ag-opt-check">${sel ? '✓' : ''}</span>
+      </button>`;
+    }).join('');
+    host.querySelectorAll('.ag-preset-opt').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const chosenId = btn.dataset.presetId;
+        const chosen = getPromptPresets().find((x) => x.id === chosenId);
+        if (!chosen) return;
+        const chat = getCurrentChat();
+        if (chat) {
+          chat.presetId = chosen.id;
+          persistChats();
+        }
+        if (appConfig) {
+          appConfig.activePromptPresetId = chosen.id;
+          await postJson('/api/config', { activePromptPresetId: chosen.id });
+        }
+        syncPresetTriggerUI();
+        closePresetPopover();
+        $('liveStreamHint').textContent = chosen.id === 'default'
+          ? L('已切换为默认助手', 'Switched to Default Assistant')
+          : L(`已切换角色预设：${chosen.name}`, `Role preset active: ${chosen.name}`);
+      });
+    });
+  }
+
+  $('btnPresetTrigger')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    closeModelPopover();
+    closeThinkPopover();
+    closeAttachPopover();
+    const pop = $('presetPopover');
+    if (!pop) return;
+    const isOpen = !pop.classList.contains('hidden');
+    if (isOpen) {
+      closePresetPopover();
+    } else {
+      renderPresetPopoverList();
+      pop.classList.remove('hidden');
+      $('promptPresetDropdown')?.classList.add('open');
+    }
+  });
+  $('btnPopoverManagePresets')?.addEventListener('click', () => {
+    closePresetPopover();
+    openSettings('sampling');
+  });
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('#promptPresetDropdown')) closePresetPopover();
+  });
+
+  function renderSettingsPromptPresets() {
+    const host = $('settingsPresetChips');
+    if (!host) return;
+    const list = Array.isArray(draftPromptPresets) ? draftPromptPresets : getPromptPresets();
+    host.innerHTML = list.map((p) => {
+      const act = p.id === selectedPresetEditId;
+      return `<button type="button" class="preset-chip ${act ? 'active' : ''}" data-sp-id="${escapeHtml(p.id)}">${escapeHtml(p.name)}</button>`;
+    }).join('');
+    host.querySelectorAll('.preset-chip').forEach((chip) => {
+      chip.addEventListener('click', () => {
+        selectedPresetEditId = chip.dataset.spId;
+        const found = list.find((x) => x.id === selectedPresetEditId);
+        if (found) {
+          if ($('inpPresetName')) $('inpPresetName').value = found.name || '';
+          if ($('txtSystemPrompt')) $('txtSystemPrompt').value = found.prompt || '';
+        }
+        renderSettingsPromptPresets();
+        const delBtn = $('btnDeletePresetItem');
+        if (delBtn) delBtn.disabled = Boolean(found && found.id === 'default');
+      });
+    });
+    const curObj = list.find((x) => x.id === selectedPresetEditId);
+    const delBtn = $('btnDeletePresetItem');
+    if (delBtn) delBtn.disabled = Boolean(!curObj || curObj.id === 'default');
+  }
+
+  $('btnAddPromptPreset')?.addEventListener('click', () => {
+    if (!Array.isArray(draftPromptPresets)) draftPromptPresets = getPromptPresets().map((p) => ({ ...p }));
+    const id = 'preset_' + Date.now().toString(36);
+    const newPreset = { id, name: L('新角色预设', 'New Preset'), prompt: '', builtin: false };
+    draftPromptPresets.push(newPreset);
+    selectedPresetEditId = id;
+    if ($('inpPresetName')) {
+      $('inpPresetName').value = newPreset.name;
+      $('inpPresetName').focus();
+      $('inpPresetName').select();
+    }
+    if ($('txtSystemPrompt')) $('txtSystemPrompt').value = '';
+    renderSettingsPromptPresets();
+  });
+
+  $('btnSavePresetItem')?.addEventListener('click', async () => {
+    if (!Array.isArray(draftPromptPresets)) draftPromptPresets = getPromptPresets().map((p) => ({ ...p }));
+    const name = ($('inpPresetName')?.value || '').trim();
+    const prompt = $('txtSystemPrompt')?.value || '';
+    if (!name) {
+      await lpAlert(L('请先填写预设名称', 'Please enter a preset name first'));
+      return;
+    }
+    const idx = draftPromptPresets.findIndex((p) => p.id === selectedPresetEditId);
+    if (idx >= 0) {
+      draftPromptPresets[idx] = { ...draftPromptPresets[idx], name, prompt };
+    } else {
+      const id = 'preset_' + Date.now().toString(36);
+      draftPromptPresets.push({ id, name, prompt, builtin: false });
+      selectedPresetEditId = id;
+    }
+    renderSettingsPromptPresets();
+    if (appConfig) {
+      const r = await postJson('/api/config', {
+        promptPresets: draftPromptPresets,
+        activePromptPresetId: selectedPresetEditId
+      });
+      if (r && r.config) appConfig = r.config;
+      syncPresetTriggerUI();
+      if ($('settingsSaveHint')) $('settingsSaveHint').textContent = L(`✓ 已保存角色预设「${name}」`, `✓ Saved preset "${name}"`);
+    }
+  });
+
+  $('btnDeletePresetItem')?.addEventListener('click', async () => {
+    if (!Array.isArray(draftPromptPresets)) draftPromptPresets = getPromptPresets().map((p) => ({ ...p }));
+    const target = draftPromptPresets.find((p) => p.id === selectedPresetEditId);
+    if (!target || target.id === 'default') return;
+    if (!await lpConfirm(L(`确定删除角色预设「${target.name}」吗？`, `Delete prompt preset "${target.name}"?`), { title: L('删除预设', 'Delete Preset'), confirmText: L('删除', 'Delete'), danger: true })) return;
+    draftPromptPresets = draftPromptPresets.filter((p) => p.id !== target.id);
+    selectedPresetEditId = 'default';
+    if ($('inpPresetName')) $('inpPresetName').value = draftPromptPresets[0]?.name || '';
+    if ($('txtSystemPrompt')) $('txtSystemPrompt').value = draftPromptPresets[0]?.prompt || '';
+    renderSettingsPromptPresets();
+    const r = await postJson('/api/config', {
+      promptPresets: draftPromptPresets,
+      activePromptPresetId: 'default'
+    });
+    if (r && r.config) appConfig = r.config;
+    syncPresetTriggerUI();
+  });
+
+  $('btnExportPresets')?.addEventListener('click', () => {
+    const list = Array.isArray(draftPromptPresets) ? draftPromptPresets : getPromptPresets();
+    const blob = new Blob([JSON.stringify({ version: '1.7.0', presets: list }, null, 2)], { type: 'application/json;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'llamapulse-prompt-presets.json';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+  });
+
+  $('btnImportPresets')?.addEventListener('click', () => $('presetImportInput')?.click());
+  $('presetImportInput')?.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const parsed = JSON.parse(await file.text());
+      const incoming = Array.isArray(parsed) ? parsed : (Array.isArray(parsed.presets) ? parsed.presets : null);
+      if (!incoming || !incoming.length) throw new Error(L('JSON 中未找到有效预设数组', 'No valid presets array found in JSON'));
+      if (!Array.isArray(draftPromptPresets)) draftPromptPresets = getPromptPresets().map((p) => ({ ...p }));
+      const existingNames = new Set(draftPromptPresets.map((x) => x.name.toLowerCase()));
+      let added = 0;
+      for (const item of incoming) {
+        if (!item || typeof item !== 'object') continue;
+        const name = String(item.name || '').trim().slice(0, 60);
+        if (!name || existingNames.has(name.toLowerCase())) continue;
+        draftPromptPresets.push({
+          id: 'preset_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6),
+          name,
+          prompt: String(item.prompt || '').slice(0, 8000),
+          builtin: false
+        });
+        existingNames.add(name.toLowerCase());
+        added++;
+      }
+      renderSettingsPromptPresets();
+      const r = await postJson('/api/config', { promptPresets: draftPromptPresets });
+      if (r && r.config) appConfig = r.config;
+      await lpAlert(L(`已成功导入 ${added} 个新预设`, `Imported ${added} new presets`), { title: L('导入完成', 'Import Complete') });
+    } catch (err) {
+      await lpAlert(L(`导入失败：${err.message}`, `Import failed: ${err.message}`), { title: L('导入失败', 'Import Failed'), danger: true });
+    }
+  });
+
+  // ================= Telemetry Report Card (Canvas PNG + Copy/Save) =================
+  function roundRectPath(ctx, x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+
+  function computeReportCardMetrics() {
+    const chat = reportCardState.chat || getCurrentChat();
+    const rate = Number(appConfig?.electricityRate) || 0.6;
+    const hw = latestHardware || {};
+    const gpuName = hw.gpuName || hw.gpuShortName || 'Local GPU';
+    const vramTotGB = hw.vramTotalMiB ? (hw.vramTotalMiB / 1024).toFixed(1) : '--';
+    const ramTotGB = hw.ramTotalGB || '--';
+    const ctxK = Math.round(Number(getEffectiveCtxSize()) / 1024) + 'K';
+    const modelName = reportCardState.msgModel || appConfig?.modelAlias || 'LlamaPulse Model';
+
+    if (reportCardState.scope === 'session' && chat && Array.isArray(chat.messages)) {
+      const turns = chat.messages.filter((m) => m.role === 'assistant' && m.telemetry).map((m) => m.telemetry);
+      if (turns.length) {
+        const avgGen = Number((turns.reduce((s, t) => s + (Number(t.predictedPerSec) || 0), 0) / turns.length).toFixed(1));
+        const avgPref = Number((turns.reduce((s, t) => s + (Number(t.promptPerSec) || 0), 0) / turns.length).toFixed(1));
+        const avgTtft = Math.round(turns.reduce((s, t) => s + (Number(t.ttftMs) || 0), 0) / turns.length);
+        const avgCache = Number((turns.reduce((s, t) => s + (Number(t.cacheHitRate) || 0), 0) / turns.length).toFixed(1));
+        const totOut = turns.reduce((s, t) => s + (Number(t.completionTokens) || 0), 0);
+        const totMs = turns.reduce((s, t) => s + (Number(t.totalMs) || 0), 0);
+        const totWh = Number(turns.reduce((s, t) => s + (Number(t.energyWh) || 0), 0).toFixed(3));
+        const peakVram = Math.max(0, ...turns.map((t) => Number(t.peakVramGB) || 0));
+        const peakTemp = Math.max(0, ...turns.map((t) => Number(t.peakTempC) || 0));
+        const peakPwr = Math.max(0, ...turns.map((t) => Number(t.peakPowerW) || 0));
+        return {
+          title: chat.title || L('当前会话测速汇总', 'Session Telemetry Summary'),
+          subtitle: `${turns.length} ${L('轮推理汇总', 'turns')} · ${ctxK} CTX`,
+          modelName, gpuName, vramTotGB, ramTotGB,
+          genSpd: avgGen, prefSpd: avgPref, ttftMs: avgTtft, cacheRate: avgCache,
+          compTokens: totOut, totalSec: (totMs / 1000).toFixed(2),
+          energyWh: totWh, costCny: (totWh / 1000) * rate,
+          peakVramGB: peakVram || (hw.vramUsedMiB ? (hw.vramUsedMiB / 1024).toFixed(1) : '--'),
+          peakTempC: peakTemp || hw.gpuTemp || '--',
+          peakPowerW: peakPwr || hw.powerDrawW || '--',
+          kvQuant: `${appConfig?.cacheTypeK || 'q8_0'}/${appConfig?.cacheTypeV || 'q8_0'}`
+        };
+      }
+    }
+
+    const t = reportCardState.turnTelemetry || getLatestAssistantTelemetry(chat);
+    const wh = Number(t?.energyWh || 0);
+    return {
+      title: L('本地大模型推理测速报告', 'Local LLM Inference Report'),
+      subtitle: `${new Date().toLocaleString()} · ${ctxK} CTX`,
+      modelName, gpuName, vramTotGB, ramTotGB,
+      genSpd: Number(t?.predictedPerSec || 0),
+      prefSpd: Number(t?.promptPerSec || 0),
+      ttftMs: Number(t?.ttftMs || 0),
+      cacheRate: Number(t?.cacheHitRate || 0),
+      compTokens: Number(t?.completionTokens || 0),
+      totalSec: ((Number(t?.totalMs || 0)) / 1000).toFixed(2),
+      energyWh: wh, costCny: (wh / 1000) * rate,
+      peakVramGB: t?.peakVramGB || (hw.vramUsedMiB ? (hw.vramUsedMiB / 1024).toFixed(1) : '--'),
+      peakTempC: t?.peakTempC || hw.gpuTemp || '--',
+      peakPowerW: t?.peakPowerW || hw.powerDrawW || '--',
+      kvQuant: `${appConfig?.cacheTypeK || 'q8_0'}/${appConfig?.cacheTypeV || 'q8_0'}`
+    };
+  }
+
+  function getLatestAssistantTelemetry(chat) {
+    if (!chat || !Array.isArray(chat.messages)) return null;
+    for (let i = chat.messages.length - 1; i >= 0; i--) {
+      if (chat.messages[i].role === 'assistant' && chat.messages[i].telemetry) return chat.messages[i].telemetry;
+    }
+    return null;
+  }
+
+  function buildCompareMarkdownText(compareData) {
+    if (!compareData) return '';
+    const { prompt, resA, resB } = compareData;
+    const tA = resA.telemetry || {};
+    const tB = resB.telemetry || {};
+    const spdA = Number(tA.predictedPerSec || 0);
+    const spdB = Number(tB.predictedPerSec || 0);
+    const ratio = (spdA > 0 && spdB > 0) ? (Math.max(spdA, spdB) / Math.max(0.1, Math.min(spdA, spdB))).toFixed(2) : '--';
+    const winner = spdB >= spdA ? `${resB.opt.label} (${resB.opt.format})` : `${resA.opt.label} (${resA.opt.format})`;
+    const hw = latestHardware || {};
+    return [
+      `## LlamaPulse Studio 模型对比报告`,
+      `> Prompt: ${String(prompt || '').replace(/\r?\n/g, ' ')}`,
+      `> Hardware: ${hw.gpuName || 'GPU'} (${hw.vramTotalMiB ? (hw.vramTotalMiB / 1024).toFixed(1) + 'G VRAM' : '--'}) · Winner: **${winner}** (${ratio}×)`,
+      ``,
+      `| 指标 | 模型 A (${resA.opt.label} · ${resA.opt.format}) | 模型 B (${resB.opt.label} · ${resB.opt.format}) |`,
+      `| :--- | :--- | :--- |`,
+      `| 生成速度 | ${spdA.toFixed(1)} tok/s | ${spdB.toFixed(1)} tok/s |`,
+      `| 预填充速度 | ${Number(tA.promptPerSec || 0).toFixed(1)} tok/s | ${Number(tB.promptPerSec || 0).toFixed(1)} tok/s |`,
+      `| 首字延迟 (TTFT) | ${(Number(tA.ttftMs || 0) / 1000).toFixed(2)}s | ${(Number(tB.ttftMs || 0) / 1000).toFixed(2)}s |`,
+      `| 输出 Tokens | ${tA.completionTokens || 0} | ${tB.completionTokens || 0} |`,
+      `| 峰值显存 | ${resA.peakVramMiB > 0 ? (resA.peakVramMiB / 1024).toFixed(1) + ' GB' : '--'} | ${resB.peakVramMiB > 0 ? (resB.peakVramMiB / 1024).toFixed(1) + ' GB' : '--'} |`,
+      `| 平均功耗 | ${resA.avgPowerW > 0 ? Math.round(resA.avgPowerW) + ' W' : '--'} | ${resB.avgPowerW > 0 ? Math.round(resB.avgPowerW) + ' W' : '--'} |`,
+      `| 总耗时 | ${(Number(tA.totalMs || 0) / 1000).toFixed(2)}s | ${(Number(tB.totalMs || 0) / 1000).toFixed(2)}s |`
+    ].join('\n');
+  }
+
+  function renderCompareReportCardCanvas(ctx, W, H, isDark, compareData) {
+    const { prompt, resA, resB } = compareData;
+    const tA = resA.telemetry || {};
+    const tB = resB.telemetry || {};
+    const hw = latestHardware || {};
+    const gpuName = hw.gpuName || hw.gpuShortName || 'Local GPU';
+    const vramTotGB = hw.vramTotalMiB ? (hw.vramTotalMiB / 1024).toFixed(1) : '--';
+    const ramTotGB = hw.ramTotalGB ? Number(hw.ramTotalGB).toFixed(0) : '--';
+
+    const bgGrad = ctx.createLinearGradient(0, 0, W, H);
+    if (isDark) {
+      bgGrad.addColorStop(0, '#0a0f1e');
+      bgGrad.addColorStop(0.55, '#10182b');
+      bgGrad.addColorStop(1, '#0b1622');
+    } else {
+      bgGrad.addColorStop(0, '#f3f7fc');
+      bgGrad.addColorStop(0.55, '#ffffff');
+      bgGrad.addColorStop(1, '#ecf4f2');
+    }
+    ctx.fillStyle = bgGrad;
+    ctx.fillRect(0, 0, W, H);
+
+    // Subtle dual accent glows (Blue left / Emerald right)
+    const gL = ctx.createRadialGradient(W * 0.14, H * 0.16, 20, W * 0.14, H * 0.16, 460);
+    gL.addColorStop(0, isDark ? 'rgba(59, 130, 246, 0.22)' : 'rgba(59, 130, 246, 0.10)');
+    gL.addColorStop(1, 'rgba(59, 130, 246, 0)');
+    ctx.fillStyle = gL; ctx.fillRect(0, 0, W, H);
+    const gR = ctx.createRadialGradient(W * 0.86, H * 0.16, 20, W * 0.86, H * 0.16, 460);
+    gR.addColorStop(0, isDark ? 'rgba(16, 185, 129, 0.22)' : 'rgba(16, 185, 129, 0.11)');
+    gR.addColorStop(1, 'rgba(16, 185, 129, 0)');
+    ctx.fillStyle = gR; ctx.fillRect(0, 0, W, H);
+
+    const cardBg = isDark ? 'rgba(255,255,255,0.045)' : 'rgba(15,23,42,0.032)';
+    const cardStroke = isDark ? 'rgba(148,163,184,0.18)' : 'rgba(15,23,42,0.10)';
+    const fg1 = isDark ? '#f1f5f9' : '#0f172a';
+    const fg2 = isDark ? '#94a3b8' : '#475569';
+    const blue = isDark ? '#60a5fa' : '#2563eb';
+    const green = isDark ? '#34d399' : '#059669';
+    const amber = isDark ? '#fbbf24' : '#d97706';
+
+    // Header
+    ctx.fillStyle = green;
+    roundRectPath(ctx, 64, 58, 12, 54, 6);
+    ctx.fill();
+    ctx.fillStyle = fg1;
+    ctx.font = '700 40px "Segoe UI", "Microsoft YaHei", sans-serif';
+    ctx.fillText('LlamaPulse Studio', 94, 96);
+    ctx.fillStyle = fg2;
+    ctx.font = '500 22px "Segoe UI", "Microsoft YaHei", sans-serif';
+    ctx.fillText(L('模型对比测速报告卡 · A/B Side-by-Side Benchmark', 'Model Compare Report Card · A/B Benchmark'), 94, 134);
+
+    // Hardware Badge
+    const hwBoxW = 540;
+    roundRectPath(ctx, W - 64 - hwBoxW, 56, hwBoxW, 88, 16);
+    ctx.fillStyle = cardBg; ctx.fill();
+    ctx.strokeStyle = cardStroke; ctx.lineWidth = 1.5; ctx.stroke();
+    ctx.fillStyle = fg1;
+    ctx.font = '700 23px "Cascadia Code", "Segoe UI", sans-serif';
+    ctx.fillText(String(gpuName).slice(0, 32), W - 64 - hwBoxW + 24, 95);
+    ctx.fillStyle = fg2;
+    ctx.font = '500 18px "Segoe UI", "Microsoft YaHei", sans-serif';
+    const nowStr = new Date().toLocaleString();
+    ctx.fillText(`${vramTotGB}G VRAM · ${ramTotGB}G RAM · ${nowStr}`, W - 64 - hwBoxW + 24, 126);
+
+    // Winner Banner
+    const spdA = Number(tA.predictedPerSec || 0);
+    const spdB = Number(tB.predictedPerSec || 0);
+    const maxSpd = Math.max(1, spdA, spdB);
+    const aWins = spdA > spdB;
+    const bWins = spdB > spdA;
+    const ratio = (spdA > 0 && spdB > 0) ? (Math.max(spdA, spdB) / Math.max(0.1, Math.min(spdA, spdB))).toFixed(2) : '--';
+    const winRes = bWins ? resB : resA;
+    const winCol = bWins ? green : blue;
+
+    roundRectPath(ctx, 64, 178, W - 128, 118, 18);
+    ctx.fillStyle = isDark ? 'rgba(16, 185, 129, 0.09)' : 'rgba(16, 185, 129, 0.07)';
+    ctx.fill();
+    ctx.strokeStyle = isDark ? 'rgba(52, 211, 153, 0.36)' : 'rgba(5, 150, 105, 0.30)';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    ctx.fillStyle = fg1;
+    ctx.font = '700 30px "Segoe UI", "Microsoft YaHei", sans-serif';
+    const headline = (spdA > 0 && spdB > 0)
+      ? L(`🏆 ${winRes.opt.label} (${winRes.opt.format}) 生成速度领先 ${ratio}×（${Math.max(spdA, spdB).toFixed(1)} vs ${Math.min(spdA, spdB).toFixed(1)} tok/s）`,
+          `🏆 ${winRes.opt.label} (${winRes.opt.format}) is ${ratio}× faster (${Math.max(spdA, spdB).toFixed(1)} vs ${Math.min(spdA, spdB).toFixed(1)} tok/s)`)
+      : L('⚖️ A/B 模型对比完成', '⚖️ A/B Comparison Complete');
+    ctx.fillText(headline, 94, 228);
+
+    const cleanPrompt = String(prompt || '').replace(/\s+/g, ' ').trim();
+    const dispPrompt = cleanPrompt.length > 68 ? cleanPrompt.slice(0, 68) + '…' : cleanPrompt;
+    ctx.fillStyle = fg2;
+    ctx.font = '500 19px "Segoe UI", "Microsoft YaHei", sans-serif';
+    ctx.fillText(`Prompt: ${dispPrompt}`, 94, 268);
+
+    // Two Side-by-Side Model Cards
+    const gap = 32;
+    const colW = (W - 128 - gap) / 2;
+    const colY = 330;
+    const colH = 602;
+
+    const drawSideCard = (x, slotLabel, res, accent, isWinner) => {
+      const t = res.telemetry || {};
+      const spd = Number(t.predictedPerSec || 0);
+      roundRectPath(ctx, x, colY, colW, colH, 22);
+      ctx.fillStyle = cardBg; ctx.fill();
+      ctx.strokeStyle = isWinner ? accent : cardStroke;
+      ctx.lineWidth = isWinner ? 2.2 : 1.5;
+      ctx.stroke();
+
+      // Top accent bar
+      ctx.fillStyle = accent;
+      roundRectPath(ctx, x + 32, colY + 28, 48, 6, 3);
+      ctx.fill();
+
+      // Slot & Format badges
+      ctx.fillStyle = accent;
+      ctx.font = '700 20px "Cascadia Code", "Segoe UI", sans-serif';
+      ctx.fillText(`${slotLabel}  ·  ${res.opt.format}`, x + 32, colY + 68);
+
+      if (isWinner && spdA > 0 && spdB > 0) {
+        const tagText = L(`🏆 领先 ${ratio}×`, `🏆 ${ratio}× Faster`);
+        ctx.font = '700 18px "Segoe UI", "Microsoft YaHei", sans-serif';
+        const tw = ctx.measureText(tagText).width + 28;
+        roundRectPath(ctx, x + colW - 32 - tw, colY + 42, tw, 36, 18);
+        ctx.fillStyle = isDark ? 'rgba(251, 191, 36, 0.16)' : 'rgba(217, 119, 6, 0.12)';
+        ctx.fill();
+        ctx.fillStyle = amber;
+        ctx.fillText(tagText, x + colW - 32 - tw + 14, colY + 66);
+      }
+
+      // Model name
+      ctx.fillStyle = fg1;
+      ctx.font = '700 30px "Segoe UI", "Microsoft YaHei", sans-serif';
+      ctx.fillText(String(res.opt.label || '').slice(0, 32), x + 32, colY + 114);
+
+      // Hero Decode Speed
+      ctx.fillStyle = fg2;
+      ctx.font = '500 19px "Segoe UI", "Microsoft YaHei", sans-serif';
+      ctx.fillText(L('生成速度 (Decode Speed)', 'Decode Speed'), x + 32, colY + 162);
+
+      const spdTxt = spd.toFixed(1);
+      ctx.fillStyle = accent;
+      ctx.font = '700 84px "Cascadia Code", "Segoe UI", monospace';
+      ctx.fillText(spdTxt, x + 32, colY + 244);
+      const sw = ctx.measureText(spdTxt).width;
+      ctx.fillStyle = fg2;
+      ctx.font = '600 28px "Cascadia Code", "Segoe UI", sans-serif';
+      ctx.fillText('tok/s', x + 46 + sw, colY + 240);
+
+      // Proportional speed bar
+      const barX = x + 32;
+      const barY = colY + 268;
+      const barW = colW - 64;
+      const barH = 16;
+      roundRectPath(ctx, barX, barY, barW, barH, 8);
+      ctx.fillStyle = isDark ? 'rgba(148,163,184,0.14)' : 'rgba(15,23,42,0.08)';
+      ctx.fill();
+      const fillW = Math.max(18, Math.round((spd / maxSpd) * barW));
+      roundRectPath(ctx, barX, barY, fillW, barH, 8);
+      ctx.fillStyle = accent;
+      ctx.fill();
+
+      // 2x3 telemetry grid
+      const cells = [
+        { k: L('预填充速度', 'Prefill Speed'), v: `${Number(t.promptPerSec || 0).toFixed(1)} tok/s` },
+        { k: L('首字延迟 (TTFT)', 'TTFT'), v: `${(Number(t.ttftMs || 0) / 1000).toFixed(2)} s` },
+        { k: L('输出 Tokens', 'Output Tokens'), v: `${t.completionTokens || 0} tok` },
+        { k: L('峰值显存', 'Peak VRAM'), v: res.peakVramMiB > 0 ? `${(res.peakVramMiB / 1024).toFixed(1)} GB` : '--' },
+        { k: L('平均功耗', 'Avg Power'), v: res.avgPowerW > 0 ? `${Math.round(res.avgPowerW)} W` : '--' },
+        { k: L('总耗时', 'Total Time'), v: `${(Number(t.totalMs || 0) / 1000).toFixed(2)} s` }
+      ];
+      const cellGap = 16;
+      const cw = (colW - 64 - cellGap) / 2;
+      const ch = 82;
+      cells.forEach((c, idx) => {
+        const cx = x + 32 + (idx % 2) * (cw + cellGap);
+        const cy = colY + 314 + Math.floor(idx / 2) * (ch + 14);
+        roundRectPath(ctx, cx, cy, cw, ch, 14);
+        ctx.fillStyle = isDark ? 'rgba(255,255,255,0.035)' : 'rgba(15,23,42,0.03)';
+        ctx.fill();
+        ctx.strokeStyle = cardStroke; ctx.lineWidth = 1; ctx.stroke();
+        ctx.fillStyle = fg2;
+        ctx.font = '500 17px "Segoe UI", "Microsoft YaHei", sans-serif';
+        ctx.fillText(c.k, cx + 18, cy + 31);
+        ctx.fillStyle = fg1;
+        ctx.font = '700 26px "Cascadia Code", "Segoe UI", monospace';
+        ctx.fillText(c.v, cx + 18, cy + 64);
+      });
+    };
+
+    drawSideCard(64, 'MODEL A', resA, blue, aWins);
+    drawSideCard(64 + colW + gap, 'MODEL B', resB, green, bWins);
+
+    // Footer
+    ctx.fillStyle = fg2;
+    ctx.font = '500 18px "Segoe UI", "Microsoft YaHei", sans-serif';
+    ctx.fillText(`LlamaPulse Studio v${currentAppVersion || '1.8.0'} · 100% Local Inference & A/B Telemetry`, 64, H - 46);
+    const rf = `github.com/liuzhen2001/LlamaPulse-Studio`;
+    ctx.fillText(rf, W - 64 - ctx.measureText(rf).width, H - 46);
+  }
+
+  function renderReportCardCanvas() {
+    const canvas = $('reportCardCanvas');
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    const W = canvas.width;
+    const H = canvas.height;
+
+    let isDark = true;
+    if (reportCardState.style === 'light') isDark = false;
+    else if (reportCardState.style === 'dark') isDark = true;
+    else isDark = document.documentElement.dataset.themeMode !== 'light';
+
+    if (reportCardState.mode === 'compare' && reportCardState.compareData) {
+      renderCompareReportCardCanvas(ctx, W, H, isDark, reportCardState.compareData);
+      return;
+    }
+    const m = computeReportCardMetrics();
+
+    const bgGrad = ctx.createLinearGradient(0, 0, W, H);
+    if (isDark) {
+      bgGrad.addColorStop(0, '#0b1020');
+      bgGrad.addColorStop(0.55, '#11182c');
+      bgGrad.addColorStop(1, '#0d1526');
+    } else {
+      bgGrad.addColorStop(0, '#f4f7fb');
+      bgGrad.addColorStop(0.55, '#ffffff');
+      bgGrad.addColorStop(1, '#edf2fa');
+    }
+    ctx.fillStyle = bgGrad;
+    ctx.fillRect(0, 0, W, H);
+
+    // Subtle accent glow
+    const glow = ctx.createRadialGradient(W * 0.85, H * 0.14, 30, W * 0.85, H * 0.14, 460);
+    glow.addColorStop(0, isDark ? 'rgba(99, 102, 241, 0.24)' : 'rgba(99, 102, 241, 0.12)');
+    glow.addColorStop(1, 'rgba(99, 102, 241, 0)');
+    ctx.fillStyle = glow;
+    ctx.fillRect(0, 0, W, H);
+
+    const cardBg = isDark ? 'rgba(255,255,255,0.045)' : 'rgba(15,23,42,0.032)';
+    const cardStroke = isDark ? 'rgba(148,163,184,0.18)' : 'rgba(15,23,42,0.10)';
+    const fg1 = isDark ? '#f1f5f9' : '#0f172a';
+    const fg2 = isDark ? '#94a3b8' : '#475569';
+    const accentGreen = isDark ? '#34d399' : '#059669';
+    const accentIndigo = isDark ? '#818cf8' : '#4f46e5';
+    const accentAmber = isDark ? '#fbbf24' : '#d97706';
+    const accentRose = isDark ? '#f472b6' : '#db2777';
+
+    // Header
+    ctx.fillStyle = accentIndigo;
+    roundRectPath(ctx, 64, 58, 12, 54, 6);
+    ctx.fill();
+
+    ctx.fillStyle = fg1;
+    ctx.font = '700 40px "Segoe UI", "Microsoft YaHei", sans-serif';
+    ctx.fillText('LlamaPulse Studio', 94, 96);
+
+    ctx.fillStyle = fg2;
+    ctx.font = '500 22px "Segoe UI", "Microsoft YaHei", sans-serif';
+    ctx.fillText(`${m.title} · ${m.subtitle}`, 94, 134);
+
+    // Model + Hardware Badge
+    const rightBadgeW = 540;
+    roundRectPath(ctx, W - 64 - rightBadgeW, 56, rightBadgeW, 88, 16);
+    ctx.fillStyle = cardBg;
+    ctx.fill();
+    ctx.strokeStyle = cardStroke;
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    ctx.fillStyle = fg1;
+    ctx.font = '700 24px "Cascadia Code", "Segoe UI", sans-serif';
+    ctx.fillText(String(m.modelName).slice(0, 30), W - 64 - rightBadgeW + 24, 95);
+    ctx.fillStyle = fg2;
+    ctx.font = '500 18px "Segoe UI", "Microsoft YaHei", sans-serif';
+    ctx.fillText(`${String(m.gpuName).slice(0, 32)} · ${m.vramTotGB}G VRAM · KV ${m.kvQuant}`, W - 64 - rightBadgeW + 24, 126);
+
+    // 4 Hero KPI tiles
+    const kpis = [
+      { label: L('生成速度 (Decode)', 'Decode Speed'), val: `${m.genSpd}`, unit: 'tok/s', col: accentGreen },
+      { label: L('预填充速度 (Prefill)', 'Prefill Speed'), val: `${m.prefSpd}`, unit: 'tok/s', col: accentIndigo },
+      { label: L('首字延迟 (TTFT)', 'TTFT'), val: m.ttftMs >= 1000 ? (m.ttftMs / 1000).toFixed(2) : String(m.ttftMs), unit: m.ttftMs >= 1000 ? 's' : 'ms', col: accentAmber },
+      { label: L('KV 缓存命中率', 'KV Cache Hit'), val: `${m.cacheRate}`, unit: '%', col: accentRose }
+    ];
+    const gap = 24;
+    const tileW = (W - 128 - gap * 3) / 4;
+    const tileY = 188;
+    const tileH = 190;
+    kpis.forEach((k, idx) => {
+      const x = 64 + idx * (tileW + gap);
+      roundRectPath(ctx, x, tileY, tileW, tileH, 20);
+      ctx.fillStyle = cardBg;
+      ctx.fill();
+      ctx.strokeStyle = cardStroke;
+      ctx.stroke();
+
+      ctx.fillStyle = k.col;
+      roundRectPath(ctx, x + 26, tileY + 28, 36, 6, 3);
+      ctx.fill();
+
+      ctx.fillStyle = fg2;
+      ctx.font = '500 20px "Segoe UI", "Microsoft YaHei", sans-serif';
+      ctx.fillText(k.label, x + 26, tileY + 68);
+
+      ctx.fillStyle = fg1;
+      ctx.font = '700 58px "Cascadia Code", "Segoe UI", monospace';
+      ctx.fillText(k.val, x + 26, tileY + 138);
+      const valW = ctx.measureText(k.val).width;
+      ctx.fillStyle = k.col;
+      ctx.font = '600 24px "Cascadia Code", "Segoe UI", sans-serif';
+      ctx.fillText(k.unit, x + 36 + valW, tileY + 136);
+    });
+
+    // Mini Curves Row
+    const chartY = 414;
+    const chartH = 320;
+    const chartW = (W - 128 - gap) / 2;
+
+    const drawMiniChartBox = (x, title, datasets, maxFixed) => {
+      roundRectPath(ctx, x, chartY, chartW, chartH, 20);
+      ctx.fillStyle = cardBg;
+      ctx.fill();
+      ctx.strokeStyle = cardStroke;
+      ctx.stroke();
+
+      ctx.fillStyle = fg1;
+      ctx.font = '600 22px "Segoe UI", "Microsoft YaHei", sans-serif';
+      ctx.fillText(title, x + 26, chartY + 42);
+
+      const gx = x + 26;
+      const gy = chartY + 68;
+      const gw = chartW - 52;
+      const gh = chartH - 122;
+
+      ctx.strokeStyle = isDark ? 'rgba(148,163,184,0.12)' : 'rgba(15,23,42,0.08)';
+      ctx.lineWidth = 1;
+      for (let i = 0; i <= 4; i++) {
+        const y = gy + (gh / 4) * i;
+        ctx.beginPath(); ctx.moveTo(gx, y); ctx.lineTo(gx + gw, y); ctx.stroke();
+      }
+
+      const allVals = datasets.flatMap((d) => d.data);
+      const maxV = maxFixed || (allVals.length ? Math.max(20, ...allVals) * 1.15 : 100);
+      datasets.forEach((ds) => {
+        if (!ds.data.length) return;
+        const step = ds.data.length > 1 ? gw / (ds.data.length - 1) : 0;
+        ctx.beginPath();
+        ds.data.forEach((v, idx) => {
+          const px = gx + idx * step;
+          const py = gy + gh - Math.min(1, Math.max(0, v / maxV)) * gh;
+          idx === 0 ? ctx.moveTo(px, py) : ctx.lineTo(px, py);
+        });
+        ctx.strokeStyle = ds.color;
+        ctx.lineWidth = 3;
+        ctx.stroke();
+      });
+
+      // legend
+      let lx = gx;
+      const ly = chartY + chartH - 22;
+      datasets.forEach((ds) => {
+        ctx.fillStyle = ds.color;
+        ctx.beginPath(); ctx.arc(lx + 6, ly - 6, 5, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = fg2;
+        ctx.font = '500 17px "Segoe UI", "Microsoft YaHei", sans-serif';
+        ctx.fillText(ds.label, lx + 18, ly);
+        lx += ctx.measureText(ds.label).width + 48;
+      });
+    };
+
+    drawMiniChartBox(64, L('吞吐速度趋势 (tok/s)', 'Throughput History (tok/s)'), [
+      { label: L('生成', 'Decode'), color: accentGreen, data: speedHistory.map((p) => p.g) },
+      { label: L('预填充', 'Prefill'), color: accentIndigo, data: speedHistory.map((p) => p.p) }
+    ], null);
+
+    drawMiniChartBox(64 + chartW + gap, L('GPU 遥测趋势（最近 5 分钟）', 'GPU Telemetry (5 min buffer)'), [
+      { label: 'VRAM %', color: accentIndigo, data: gpuHistory.map((p) => p.v) },
+      { label: L('功耗 %', 'Power %'), color: accentAmber, data: gpuHistory.map((p) => p.p) },
+      { label: L('温度 °C', 'Temp °C'), color: accentRose, data: gpuHistory.map((p) => p.tPct) }
+    ], 100);
+
+    // Hardware & Energy Summary Row
+    const sumY = 768;
+    const sumH = 148;
+    roundRectPath(ctx, 64, sumY, W - 128, sumH, 20);
+    ctx.fillStyle = cardBg;
+    ctx.fill();
+    ctx.strokeStyle = cardStroke;
+    ctx.stroke();
+
+    const statsRow = [
+      { k: L('累计输出', 'Output Tokens'), v: `${m.compTokens.toLocaleString()} tok` },
+      { k: L('总耗时', 'Total Time'), v: `${m.totalSec} s` },
+      { k: L('峰值显存', 'Peak VRAM'), v: `${m.peakVramGB} GB` },
+      { k: L('峰值温度 / 功耗', 'Peak Temp / Power'), v: `${m.peakTempC}°C / ${m.peakPowerW}W` },
+      { k: L('耗电 / 估算电费', 'Energy / Cost'), v: `${m.energyWh.toFixed(2)} Wh · ¥${m.costCny.toFixed(4)}` }
+    ];
+    const colW = (W - 128 - 48) / statsRow.length;
+    statsRow.forEach((s, i) => {
+      const cx = 88 + i * colW;
+      ctx.fillStyle = fg2;
+      ctx.font = '500 18px "Segoe UI", "Microsoft YaHei", sans-serif';
+      ctx.fillText(s.k, cx, sumY + 56);
+      ctx.fillStyle = fg1;
+      ctx.font = '700 28px "Cascadia Code", "Segoe UI", sans-serif';
+      ctx.fillText(s.v, cx, sumY + 104);
+    });
+
+    // Footer
+    ctx.fillStyle = fg2;
+    ctx.font = '500 18px "Segoe UI", "Microsoft YaHei", sans-serif';
+    ctx.fillText(`LlamaPulse Studio v${currentAppVersion || '1.7.0'} · 100% Local Inference & Real-Time Telemetry`, 64, H - 48);
+    const rightFoot = `RAM ${m.ramTotGB} GB · github.com/liuzhen2001/LlamaPulse-Studio`;
+    const rfw = ctx.measureText(rightFoot).width;
+    ctx.fillText(rightFoot, W - 64 - rfw, H - 48);
+  }
+
+  function openReportCardModal(opts = {}) {
+    reportCardState.mode = opts.mode === 'compare' ? 'compare' : 'single';
+    reportCardState.compareData = opts.compareData || null;
+    reportCardState.scope = opts.scope === 'session' ? 'session' : 'turn';
+    reportCardState.chat = opts.chat || getCurrentChat();
+    reportCardState.turnTelemetry = opts.turnTelemetry || getLatestAssistantTelemetry(reportCardState.chat);
+    reportCardState.msgModel = opts.msgModel || '';
+    const isCmp = reportCardState.mode === 'compare';
+    if ($('rcModalTitle')) $('rcModalTitle').textContent = isCmp ? L('模型对比报告卡', 'Compare Report Card') : L('推理测速报告卡', 'Inference Report Card');
+    if ($('rcScopeGroup')) $('rcScopeGroup').classList.toggle('hidden', isCmp);
+    $('rcScopeTurn')?.classList.toggle('active', reportCardState.scope === 'turn');
+    $('rcScopeSession')?.classList.toggle('active', reportCardState.scope === 'session');
+    if ($('rcScopeTag')) {
+      $('rcScopeTag').textContent = isCmp
+        ? L('A/B 实测对比', 'A/B Benchmark')
+        : (reportCardState.scope === 'session' ? L('整场会话', 'Session') : L('本轮推理', 'Single Turn'));
+    }
+    $('reportCardHint').textContent = L('支持一键复制 PNG 图片直接粘贴到微信/QQ/社区晒图', 'Copy the PNG card directly to paste into chats or communities');
+    $('reportCardModal')?.classList.remove('hidden');
+    renderReportCardCanvas();
+  }
+
+  function closeReportCardModal() {
+    $('reportCardModal')?.classList.add('hidden');
+  }
+
+  $('btnOpenReportCard')?.addEventListener('click', () => openReportCardModal({ scope: 'turn' }));
+  $('btnCloseReportCard')?.addEventListener('click', closeReportCardModal);
+  $('reportCardModal')?.addEventListener('mousedown', (e) => {
+    if (e.target.id === 'reportCardModal') closeReportCardModal();
+  });
+  document.querySelectorAll('[data-rc-scope]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      reportCardState.scope = btn.dataset.rcScope;
+      document.querySelectorAll('[data-rc-scope]').forEach((b) => b.classList.toggle('active', b === btn));
+      if ($('rcScopeTag')) $('rcScopeTag').textContent = reportCardState.scope === 'session' ? L('整场会话', 'Session') : L('本轮推理', 'Single Turn');
+      renderReportCardCanvas();
+    });
+  });
+  document.querySelectorAll('[data-rc-style]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      reportCardState.style = btn.dataset.rcStyle;
+      document.querySelectorAll('[data-rc-style]').forEach((b) => b.classList.toggle('active', b === btn));
+      renderReportCardCanvas();
+    });
+  });
+
+  $('btnCopyReportImg')?.addEventListener('click', async () => {
+    const canvas = $('reportCardCanvas');
+    if (!canvas) return;
+    try {
+      const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+      if (!blob) throw new Error('PNG encode failed');
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+      $('reportCardHint').textContent = L('✓ 已复制报告卡图片到剪贴板，可直接 Ctrl+V 粘贴！', '✓ Report card copied as PNG — press Ctrl+V to paste!');
+    } catch (err) {
+      $('reportCardHint').textContent = L('复制图片受限，请点击「保存 PNG」导出', `Clipboard image copy unavailable — use Save PNG (${err.message})`);
+    }
+  });
+
+  $('btnSaveReportImg')?.addEventListener('click', () => {
+    const canvas = $('reportCardCanvas');
+    if (!canvas) return;
+    const a = document.createElement('a');
+    a.href = canvas.toDataURL('image/png');
+    a.download = reportCardState.mode === 'compare'
+      ? `llamapulse-compare-report-${Date.now()}.png`
+      : `llamapulse-report-${Date.now()}.png`;
+    a.click();
+    $('reportCardHint').textContent = L('✓ 已保存测速报告卡 PNG', '✓ Saved report card PNG');
+  });
+
+  $('btnCopyReportText')?.addEventListener('click', async () => {
+    const text = reportCardState.mode === 'compare' && reportCardState.compareData
+      ? buildCompareMarkdownText(reportCardState.compareData)
+      : (() => {
+          const m = computeReportCardMetrics();
+          return [
+            `LlamaPulse Studio v${currentAppVersion || '1.8.0'} · ${m.title}`,
+            `模型: ${m.modelName} | 显卡: ${m.gpuName} (${m.vramTotGB}G VRAM) | KV: ${m.kvQuant}`,
+            `生成: ${m.genSpd} tok/s | 预填充: ${m.prefSpd} tok/s | 首字: ${m.ttftMs >= 1000 ? (m.ttftMs / 1000).toFixed(2) + 's' : m.ttftMs + 'ms'} | KV命中: ${m.cacheRate}%`,
+            `输出: ${m.compTokens} tok | 耗时: ${m.totalSec}s | 峰值显存: ${m.peakVramGB}G | 峰值温度/功耗: ${m.peakTempC}°C / ${m.peakPowerW}W`,
+            `能耗估算: ${m.energyWh.toFixed(2)} Wh ≈ ¥${m.costCny.toFixed(4)}`
+          ].join('\n');
+        })();
+    try {
+      await navigator.clipboard.writeText(text);
+      $('reportCardHint').textContent = L('✓ 已复制报告文本到剪贴板', '✓ Report summary copied');
+    } catch {}
+  });
+
+  document.addEventListener('click', (e) => {
+    const rcBtn = e.target.closest('.btn-msg-report-card');
+    if (!rcBtn) return;
+    const chat = getCurrentChat();
+    const idx = Number(rcBtn.dataset.msgIdx);
+    const msg = chat && idx >= 0 && chat.messages[idx] ? chat.messages[idx] : null;
+    openReportCardModal({
+      scope: 'turn',
+      chat,
+      turnTelemetry: msg ? msg.telemetry : null,
+      msgModel: msg ? msg.model : ''
+    });
+  });
 
   // ================= Init =================
   async function init() {
@@ -5410,6 +7322,7 @@ print(resp.choices[0].message.content)`;
         fetch('/api/state').then((r) => r.json()),
         fetch('/api/chats').then((r) => r.json())
       ]);
+      if (state.activeModelMeta !== undefined) activeModelMeta = state.activeModelMeta;
       appConfig = state.config;
       const cfgLang = appConfig?.uiLang || window.LP_I18N?.getLang() || 'zh';
       if (window.LP_I18N) window.LP_I18N.setLang(cfgLang);
@@ -5418,9 +7331,11 @@ print(resp.choices[0].message.content)`;
       syncThemeGalleryToggleBtn();
       applyTheme(localStorage.getItem('lp-theme') || 'dark', false);
       applyComposerFromConfig();
+      syncPresetTriggerUI();
       populateModels(state.models);
       updateEngineUI(state.engine);
       updateHardwareUI(state.hardware);
+      updateEngineRecommendationUI();
       chats = Array.isArray(chatsResp.chats) ? chatsResp.chats : [];
       currentChatId = null; // always open on a fresh draft conversation
       renderChatList();
@@ -5670,6 +7585,525 @@ print(resp.choices[0].message.content)`;
   });
 
   $('btnCancelAppUpdate')?.addEventListener('click', () => postJson('/api/app/update/cancel', {}));
+
+  // ================= v1.8.0+: Arena Model Compare (Side-by-Side) =================
+  let isComparing = false;
+  let cmpAbortCtrl = null;
+  let lastCompareResult = null;
+
+  function buildCompareOptionsList() {
+    const opts = [];
+    for (const m of (availableModels || [])) {
+      const parsed = parseModelName(m.name);
+      const isBasalt = String(m.format || '').toLowerCase() === 'basalt' || String(m.path || '').toLowerCase().endsWith('.basalt');
+      const label = parsed.quant ? `${parsed.shortName} (${parsed.quant})` : parsed.shortName;
+      opts.push({
+        key: `local::${m.path}`,
+        kind: 'local',
+        path: m.path,
+        alias: m.alias || parsed.shortName,
+        mmprojPath: m.mmprojPath || '',
+        label,
+        format: isBasalt ? 'Basalt' : 'GGUF',
+        sizeGB: m.sizeGB || 0
+      });
+    }
+    if (appConfig?.remoteBaseUrl) {
+      const rModel = appConfig.remoteModel || 'remote-model';
+      opts.push({
+        key: `remote::${rModel}`,
+        kind: 'remote',
+        remoteModel: rModel,
+        label: `🌐 ${rModel}`,
+        format: 'Remote',
+        sizeGB: 0
+      });
+    }
+    return opts;
+  }
+
+  function updateCompareBadge(side, opt) {
+    const b = $(side === 'A' ? 'cmpBadgeA' : 'cmpBadgeB');
+    const f = $(side === 'A' ? 'cmpFmtA' : 'cmpFmtB');
+    const t = $(side === 'A' ? 'cmpTitleA' : 'cmpTitleB');
+    const label = opt ? opt.label : `--`;
+    const fmt = opt ? opt.format : '--';
+    if (t) t.textContent = label;
+    [b, f].forEach((el) => {
+      if (!el) return;
+      el.textContent = fmt;
+      el.classList.toggle('is-basalt-tag', fmt === 'Basalt');
+      el.classList.toggle('is-gguf-tag', fmt === 'GGUF');
+    });
+  }
+
+  function populateCompareSelectors() {
+    const selA = $('selCmpModelA');
+    const selB = $('selCmpModelB');
+    if (!selA || !selB) return;
+    const opts = buildCompareOptionsList();
+    const prevA = selA.value;
+    const prevB = selB.value;
+    const html = opts.length
+      ? opts.map((o) => `<option value="${escapeHtml(o.key)}">[${o.format}] ${escapeHtml(o.label)}</option>`).join('')
+      : `<option value="">${L('暂无可用模型，请先下载或配置远程节点', 'No models available yet')}</option>`;
+    selA.innerHTML = html;
+    selB.innerHTML = html;
+
+    if (opts.length) {
+      if (prevA && opts.some((o) => o.key === prevA)) selA.value = prevA;
+      else {
+        const firstGguf = opts.find((o) => o.format === 'GGUF');
+        selA.value = (firstGguf || opts[0]).key;
+      }
+      if (prevB && opts.some((o) => o.key === prevB)) selB.value = prevB;
+      else {
+        const firstBasalt = opts.find((o) => o.format === 'Basalt' && o.key !== selA.value);
+        const other = opts.find((o) => o.key !== selA.value);
+        selB.value = (firstBasalt || other || opts[0]).key;
+      }
+    }
+    updateCompareBadge('A', opts.find((o) => o.key === selA.value));
+    updateCompareBadge('B', opts.find((o) => o.key === selB.value));
+    if (typeof syncAllCustomSelects === 'function') syncAllCustomSelects();
+  }
+
+  function renderCompareBody(side, reasoning, content, streaming = false) {
+    const bodyEl = $(side === 'A' ? 'cmpBodyA' : 'cmpBodyB');
+    if (!bodyEl) return;
+    if (!reasoning && !content) {
+      bodyEl.innerHTML = `<div class="mh-empty">${L('等待输出…', 'Waiting for output…')}</div>`;
+      return;
+    }
+
+    const wasNearBottom = (bodyEl.scrollHeight - bodyEl.scrollTop - bodyEl.clientHeight) < 64;
+
+    let thinkBox = bodyEl.querySelector('.cmp-think-box');
+    let mdWrap = bodyEl.querySelector('.cmp-md-wrap');
+    if (!mdWrap) {
+      bodyEl.innerHTML = '';
+      if (reasoning) {
+        thinkBox = document.createElement('details');
+        thinkBox.className = 'cmp-think-box';
+        if (!content) thinkBox.open = true;
+        thinkBox.innerHTML = `<summary></summary><div class="cmp-think-content"></div>`;
+        bodyEl.appendChild(thinkBox);
+      }
+      mdWrap = document.createElement('div');
+      mdWrap.className = 'cmp-md-wrap';
+      bodyEl.appendChild(mdWrap);
+    }
+
+    if (reasoning) {
+      if (!thinkBox) {
+        thinkBox = document.createElement('details');
+        thinkBox.className = 'cmp-think-box';
+        if (!content) thinkBox.open = true;
+        thinkBox.innerHTML = `<summary></summary><div class="cmp-think-content"></div>`;
+        bodyEl.insertBefore(thinkBox, mdWrap);
+      } else if (streaming && content && thinkBox.dataset.autoClosed !== '1') {
+        thinkBox.open = false;
+        thinkBox.dataset.autoClosed = '1';
+      }
+      const sumEl = thinkBox.querySelector('summary');
+      const txtEl = thinkBox.querySelector('.cmp-think-content');
+      const thinkNearBottom = !txtEl || !txtEl.textContent || (txtEl.scrollHeight - txtEl.scrollTop - txtEl.clientHeight) < 48;
+      if (sumEl) sumEl.textContent = `${L('思考过程', 'Reasoning')} (${reasoning.length} chars)`;
+      if (txtEl) {
+        txtEl.textContent = reasoning;
+        if (streaming && thinkNearBottom) {
+          txtEl.scrollTop = txtEl.scrollHeight;
+        }
+      }
+    } else if (thinkBox) {
+      thinkBox.remove();
+    }
+
+    if (content) {
+      setMarkdownContent(mdWrap, content, `cmp_${cmpRunSeq}_${side}`, streaming);
+    } else {
+      mdWrap.innerHTML = '';
+      delete mdWrap.dataset.streamTrailSig;
+    }
+
+    if (streaming && wasNearBottom) {
+      bodyEl.scrollTop = bodyEl.scrollHeight;
+    }
+  }
+
+  function renderCompareTele(side, res) {
+    const el = $(side === 'A' ? 'cmpTeleA' : 'cmpTeleB');
+    if (!el || !res) return;
+    const t = res.telemetry || {};
+    const pills = [];
+    if (Number(t.predictedPerSec) > 0) pills.push(`<span class="t-pill t-pill-speed">⚡ ${Number(t.predictedPerSec).toFixed(1)} tok/s</span>`);
+    if (Number(t.promptPerSec) > 0) pills.push(`<span class="t-pill t-pill-cache">${L('预填充', 'Prefill')} ${Number(t.promptPerSec).toFixed(1)} tok/s</span>`);
+    if (Number(t.ttftMs) > 0) pills.push(`<span class="t-pill">${L('首字', 'TTFT')} ${(Number(t.ttftMs) / 1000).toFixed(2)}s</span>`);
+    if (Number(t.completionTokens) > 0) pills.push(`<span class="t-pill">${L('输出', 'Out')} ${t.completionTokens} tok</span>`);
+    if (res.peakVramMiB > 0) pills.push(`<span class="t-pill t-pill-quota">VRAM ${(res.peakVramMiB / 1024).toFixed(1)}G</span>`);
+    if (res.avgPowerW > 0) pills.push(`<span class="t-pill">${Math.round(res.avgPowerW)}W</span>`);
+    if (Number(t.totalMs) > 0) pills.push(`<span class="t-pill">${L('耗时', 'Time')} ${(Number(t.totalMs) / 1000).toFixed(2)}s</span>`);
+    el.innerHTML = pills.join('');
+  }
+
+  async function runSingleCompareSide(side, opt, prompt, thinkLvl, coldStart, signal) {
+    const statusEl = $(side === 'A' ? 'cmpStatusA' : 'cmpStatusB');
+    const teleEl = $(side === 'A' ? 'cmpTeleA' : 'cmpTeleB');
+    if (teleEl) teleEl.innerHTML = '';
+    updateCompareBadge(side, opt);
+    renderCompareBody(side, '', '');
+
+    if (opt.kind === 'local') {
+      if (statusEl) statusEl.textContent = L('正在切换模型…', 'Switching model…');
+      await postJson('/api/select-model', { modelPath: opt.path, modelAlias: opt.alias, mmprojPath: opt.mmprojPath || '' }).then((rSel) => {
+        if (rSel && rSel.activeModelMeta !== undefined) activeModelMeta = rSel.activeModelMeta;
+        if (rSel && rSel.config) {
+          appConfig = rSel.config;
+          applyComposerFromConfig();
+          updateQuotaUI();
+        }
+        if (rSel && rSel.engine) updateEngineUI(rSel.engine);
+      });
+    }
+    if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+    const cmpCtx = opt.kind === 'remote' ? (Number(appConfig?.remoteCtxSize) || 65536) : (Number(appConfig?.ctxSize) || 65536);
+    const cmpBudget = computeDynamicThinkingBudgets(cmpCtx, appConfig?.sampling?.maxTokens)[thinkLvl];
+
+    let peakVramMiB = Number(latestHardware?.vramUsedMiB || 0);
+    let powerSum = 0;
+    let powerCnt = 0;
+    const hwTimer = setInterval(() => {
+      if (latestHardware) {
+        const vu = Number(latestHardware.vramUsedMiB || 0);
+        if (vu > peakVramMiB) peakVramMiB = vu;
+        const pw = Number(latestHardware.powerDrawW || 0);
+        if (pw > 0) { powerSum += pw; powerCnt++; }
+      }
+    }, 500);
+
+    let reasoning = '';
+    let content = '';
+    let telemetry = null;
+    let lastRender = 0;
+
+    try {
+      const resp = await fetch('/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal,
+        body: JSON.stringify({
+          chatId: '',
+          messages: [{ role: 'user', content: prompt }],
+          sampling: {
+            ...(appConfig?.sampling || {}),
+            thinkingLevel: thinkLvl,
+            enableThinking: thinkLvl !== 'off',
+            ...(cmpBudget ? { reasoningBudget: cmpBudget } : {})
+          },
+          enableWebSearch: false,
+          overrideMode: opt.kind === 'remote' ? 'remote' : 'local',
+          overrideRemoteModel: opt.kind === 'remote' ? opt.remoteModel : '',
+          disableCachePrompt: Boolean(coldStart)
+        })
+      });
+      if (!resp.ok || !resp.body) throw new Error(`HTTP ${resp.status}`);
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buf = '';
+      let ev = 'message';
+      let finished = false;
+      while (!finished) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        const lines = buf.split(/\r?\n/);
+        buf = lines.pop();
+        for (const line of lines) {
+          if (line.startsWith('event:')) { ev = line.slice(6).trim(); continue; }
+          if (!line.startsWith('data:')) continue;
+          let p;
+          try { p = JSON.parse(line.slice(5).trim()); } catch { continue; }
+          if (ev === 'status') {
+            if (statusEl) statusEl.textContent = p.message || L('准备中…', 'Preparing…');
+          } else if (ev === 'delta') {
+            if (p.reasoning) reasoning += p.reasoning;
+            if (p.content) content += p.content;
+            if (statusEl && p.liveTokPerSec) statusEl.textContent = `⚡ ${Number(p.liveTokPerSec).toFixed(1)} tok/s`;
+            const now = performance.now();
+            if (now - lastRender > 80) {
+              lastRender = now;
+              renderCompareBody(side, reasoning, content, true);
+            }
+          } else if (ev === 'done') {
+            telemetry = p.telemetry || {};
+            finished = true;
+          } else if (ev === 'error') {
+            throw new Error(p.message || L('推理失败', 'Inference failed'));
+          } else if (ev === 'aborted') {
+            throw new DOMException('Aborted', 'AbortError');
+          }
+        }
+      }
+      renderCompareBody(side, reasoning, content, false);
+      const resObj = {
+        opt,
+        reasoning,
+        content,
+        telemetry: telemetry || {},
+        peakVramMiB: opt.kind === 'remote' ? 0 : peakVramMiB,
+        avgPowerW: opt.kind === 'remote' ? 0 : (powerCnt > 0 ? powerSum / powerCnt : 0)
+      };
+      renderCompareTele(side, resObj);
+      if (statusEl) statusEl.textContent = `✓ ${Number(resObj.telemetry.predictedPerSec || 0).toFixed(1)} tok/s`;
+      return resObj;
+    } catch (err) {
+      if (reasoning || content) renderCompareBody(side, reasoning, content, false);
+      throw err;
+    } finally {
+      clearInterval(hwTimer);
+    }
+  }
+
+  function renderCompareSummary(resA, resB, prompt) {
+    const card = $('cmpSummaryCard');
+    const headline = $('cmpSummaryHeadline');
+    const grid = $('cmpDeltaGrid');
+    if (!card || !headline || !grid) return;
+    const tA = resA.telemetry || {};
+    const tB = resB.telemetry || {};
+    const spdA = Number(tA.predictedPerSec || 0);
+    const spdB = Number(tB.predictedPerSec || 0);
+    if (spdA > 0 && spdB > 0) {
+      const faster = spdB >= spdA ? resB.opt : resA.opt;
+      const ratio = Math.max(spdA, spdB) / Math.max(0.1, Math.min(spdA, spdB));
+      headline.textContent = L(
+        `🏁 ${faster.label} (${faster.format}) 生成速度快 ${ratio.toFixed(2)}×（${Math.max(spdA, spdB).toFixed(1)} vs ${Math.min(spdA, spdB).toFixed(1)} tok/s）`,
+        `🏁 ${faster.label} (${faster.format}) is ${ratio.toFixed(2)}× faster (${Math.max(spdA, spdB).toFixed(1)} vs ${Math.min(spdA, spdB).toFixed(1)} tok/s)`
+      );
+    } else {
+      headline.textContent = L('🏁 对比完成', '🏁 Comparison complete');
+    }
+    const ttftA = (Number(tA.ttftMs || 0) / 1000).toFixed(2);
+    const ttftB = (Number(tB.ttftMs || 0) / 1000).toFixed(2);
+    const totA = (Number(tA.totalMs || 0) / 1000).toFixed(2);
+    const totB = (Number(tB.totalMs || 0) / 1000).toFixed(2);
+    const vramA = resA.peakVramMiB > 0 ? `${(resA.peakVramMiB / 1024).toFixed(1)}G` : '--';
+    const vramB = resB.peakVramMiB > 0 ? `${(resB.peakVramMiB / 1024).toFixed(1)}G` : '--';
+
+    grid.innerHTML = `
+      <div class="cmp-delta-tile"><span class="cmp-delta-k">${L('生成速度 (tok/s)', 'Decode (tok/s)')}</span><span class="cmp-delta-v">${spdA.toFixed(1)} vs ${spdB.toFixed(1)}</span><span class="cmp-delta-sub">A vs B</span></div>
+      <div class="cmp-delta-tile"><span class="cmp-delta-k">${L('首字延迟 (TTFT)', 'TTFT')}</span><span class="cmp-delta-v">${ttftA}s vs ${ttftB}s</span><span class="cmp-delta-sub">${L('越低越好', 'Lower is better')}</span></div>
+      <div class="cmp-delta-tile"><span class="cmp-delta-k">${L('峰值显存', 'Peak VRAM')}</span><span class="cmp-delta-v">${vramA} vs ${vramB}</span><span class="cmp-delta-sub">${L('单卡顺序采样', 'Sequential GPU peak')}</span></div>
+      <div class="cmp-delta-tile"><span class="cmp-delta-k">${L('总耗时', 'Total Time')}</span><span class="cmp-delta-v">${totA}s vs ${totB}s</span><span class="cmp-delta-sub">${L('含预填充+生成', 'Prefill + decode')}</span></div>
+    `;
+    card.classList.remove('hidden');
+    lastCompareResult = { prompt, resA, resB };
+  }
+
+  let cmpRunSeq = 0;
+  async function runArenaCompare() {
+    if (isComparing || isStreaming) return;
+    const prompt = ($('inpCmpPrompt')?.value || '').trim();
+    if (!prompt) {
+      $('inpCmpPrompt')?.focus();
+      return;
+    }
+    const opts = buildCompareOptionsList();
+    const optA = opts.find((o) => o.key === $('selCmpModelA')?.value);
+    const optB = opts.find((o) => o.key === $('selCmpModelB')?.value);
+    if (!optA || !optB) {
+      if ($('cmpStatusA')) $('cmpStatusA').textContent = L('请先选择两个可用模型', 'Please pick two available models');
+      return;
+    }
+
+    cmpRunSeq++;
+    let startedB = false;
+    const thinkLvl = $('selCmpThink')?.value || 'medium';
+    const coldStart = Boolean($('chkCmpColdStart')?.checked);
+    isComparing = true;
+    cmpAbortCtrl = new AbortController();
+    $('cmpSummaryCard')?.classList.add('hidden');
+    $('btnCmpRun')?.classList.add('hidden');
+    $('btnCmpStop')?.classList.remove('hidden');
+    if ($('cmpStatusB')) $('cmpStatusB').textContent = L('排队等待模型 A…', 'Waiting for Model A…');
+
+    try {
+      const resA = await runSingleCompareSide('A', optA, prompt, thinkLvl, coldStart, cmpAbortCtrl.signal);
+      startedB = true;
+      const resB = await runSingleCompareSide('B', optB, prompt, thinkLvl, coldStart, cmpAbortCtrl.signal);
+      renderCompareSummary(resA, resB, prompt);
+    } catch (err) {
+      const isAbort = err && err.name === 'AbortError';
+      const msg = isAbort ? L('已停止', 'Stopped') : `${L('出错', 'Error')}: ${err.message}`;
+      if ($('cmpStatusA') && !$('cmpStatusA').textContent.startsWith('✓')) $('cmpStatusA').textContent = msg;
+      if ($('cmpStatusB') && !startedB) $('cmpStatusB').textContent = isAbort ? L('已取消', 'Skipped') : L('未运行', 'Not run');
+      else if ($('cmpStatusB') && !$('cmpStatusB').textContent.startsWith('✓')) $('cmpStatusB').textContent = msg;
+    } finally {
+      isComparing = false;
+      cmpAbortCtrl = null;
+      $('btnCmpRun')?.classList.remove('hidden');
+      $('btnCmpStop')?.classList.add('hidden');
+    }
+  }
+
+  $('btnCompareNav')?.addEventListener('click', () => setCenterView('compare'));
+  $('btnCmpBackToChat')?.addEventListener('click', () => setCenterView('chat'));
+  $('selCmpModelA')?.addEventListener('change', () => {
+    const o = buildCompareOptionsList().find((x) => x.key === $('selCmpModelA').value);
+    updateCompareBadge('A', o);
+  });
+  $('selCmpModelB')?.addEventListener('change', () => {
+    const o = buildCompareOptionsList().find((x) => x.key === $('selCmpModelB').value);
+    updateCompareBadge('B', o);
+  });
+  $('btnCmpSwap')?.addEventListener('click', () => {
+    const a = $('selCmpModelA');
+    const b = $('selCmpModelB');
+    if (!a || !b) return;
+    const tmp = a.value;
+    a.value = b.value;
+    b.value = tmp;
+    const opts = buildCompareOptionsList();
+    updateCompareBadge('A', opts.find((x) => x.key === a.value));
+    updateCompareBadge('B', opts.find((x) => x.key === b.value));
+  });
+  $('btnCmpRun')?.addEventListener('click', runArenaCompare);
+  $('inpCmpPrompt')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      runArenaCompare();
+    }
+  });
+  $('btnCmpStop')?.addEventListener('click', () => {
+    try { cmpAbortCtrl?.abort(); } catch {}
+    postJson('/api/chat/abort', {});
+  });
+  $('btnCmpClear')?.addEventListener('click', () => {
+    if (isComparing) return;
+    lastCompareResult = null;
+    $('cmpSummaryCard')?.classList.add('hidden');
+    if ($('cmpStatusA')) $('cmpStatusA').textContent = L('待命', 'Idle');
+    if ($('cmpStatusB')) $('cmpStatusB').textContent = L('待命', 'Idle');
+    if ($('cmpBodyA')) $('cmpBodyA').innerHTML = `<div class="mh-empty">${L('选择两个模型并在下方输入同一道题目，开始并排实测对比', 'Pick two models and enter a prompt below to compare')}</div>`;
+    if ($('cmpBodyB')) $('cmpBodyB').innerHTML = `<div class="mh-empty">${L('支持同一模型的不同量化对比，也支持 GGUF vs Basalt NVFP4 极速对比', 'Compare quantizations, GGUF vs Basalt NVFP4, or remote nodes')}</div>`;
+    if ($('cmpTeleA')) $('cmpTeleA').innerHTML = '';
+    if ($('cmpTeleB')) $('cmpTeleB').innerHTML = '';
+  });
+  document.querySelectorAll('.cmp-quick-chip').forEach((chip) => {
+    chip.addEventListener('click', () => {
+      if ($('inpCmpPrompt')) $('inpCmpPrompt').value = chip.dataset.prompt || '';
+      $('inpCmpPrompt')?.focus();
+    });
+  });
+  $('btnCmpCopyReport')?.addEventListener('click', () => {
+    if (!lastCompareResult) return;
+    openReportCardModal({ mode: 'compare', compareData: lastCompareResult });
+  });
+
+  // Draggable width (A/B split) & height resizers for Compare view
+  (function initCompareResizers() {
+    const grid = $('cmpGrid');
+    const colHandle = $('cmpColResizer');
+    const rowHandle = $('cmpRowResizer');
+    if (!grid) return;
+
+    function applySplit(pct) {
+      const p = Math.max(22, Math.min(78, pct));
+      grid.style.setProperty('--cmp-left-col', `${p}fr`);
+      grid.style.setProperty('--cmp-right-col', `${(100 - p).toFixed(2)}fr`);
+    }
+
+    function applyHeight(px) {
+      const h = Math.max(260, Math.min(2400, Math.round(px)));
+      grid.style.flex = '0 0 auto';
+      grid.style.height = `${h}px`;
+    }
+
+    try {
+      const savedSplit = Number(localStorage.getItem('lp-cmp-split'));
+      if (Number.isFinite(savedSplit) && savedSplit >= 22 && savedSplit <= 78) {
+        applySplit(savedSplit);
+      }
+      const savedHeight = Number(localStorage.getItem('lp-cmp-height'));
+      if (Number.isFinite(savedHeight) && savedHeight >= 260 && savedHeight <= 2400) {
+        applyHeight(savedHeight);
+      }
+    } catch {}
+
+    if (colHandle) {
+      colHandle.addEventListener('mousedown', (e) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        colHandle.classList.add('dragging');
+        document.body.classList.add('cmp-resizing');
+        document.body.style.cursor = 'col-resize';
+        const rect = grid.getBoundingClientRect();
+        let lastPct = 50;
+        let moved = false;
+
+        const onMove = (ev) => {
+          moved = true;
+          const usableW = Math.max(100, rect.width - 10);
+          lastPct = Math.max(22, Math.min(78, ((ev.clientX - rect.left - 5) / usableW) * 100));
+          applySplit(lastPct);
+        };
+        const onUp = () => {
+          window.removeEventListener('mousemove', onMove);
+          window.removeEventListener('mouseup', onUp);
+          window.removeEventListener('blur', onUp);
+          colHandle.classList.remove('dragging');
+          document.body.classList.remove('cmp-resizing');
+          document.body.style.cursor = '';
+          if (moved) { try { localStorage.setItem('lp-cmp-split', String(Math.round(lastPct * 10) / 10)); } catch {} }
+        };
+        window.addEventListener('mousemove', onMove);
+        window.addEventListener('mouseup', onUp);
+        window.addEventListener('blur', onUp);
+      });
+      colHandle.addEventListener('dblclick', () => {
+        grid.style.removeProperty('--cmp-left-col');
+        grid.style.removeProperty('--cmp-right-col');
+        try { localStorage.removeItem('lp-cmp-split'); } catch {}
+      });
+    }
+
+    if (rowHandle) {
+      rowHandle.addEventListener('mousedown', (e) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        rowHandle.classList.add('dragging');
+        document.body.classList.add('cmp-resizing');
+        document.body.style.cursor = 'row-resize';
+        const startY = e.clientY;
+        const startH = grid.getBoundingClientRect().height;
+        let lastH = startH;
+        let moved = false;
+
+        const onMove = (ev) => {
+          moved = true;
+          lastH = Math.max(260, Math.min(2400, Math.round(startH + (ev.clientY - startY))));
+          applyHeight(lastH);
+        };
+        const onUp = () => {
+          window.removeEventListener('mousemove', onMove);
+          window.removeEventListener('mouseup', onUp);
+          window.removeEventListener('blur', onUp);
+          rowHandle.classList.remove('dragging');
+          document.body.classList.remove('cmp-resizing');
+          document.body.style.cursor = '';
+          if (moved) { try { localStorage.setItem('lp-cmp-height', String(lastH)); } catch {} }
+        };
+        window.addEventListener('mousemove', onMove);
+        window.addEventListener('mouseup', onUp);
+        window.addEventListener('blur', onUp);
+      });
+      rowHandle.addEventListener('dblclick', () => {
+        grid.style.flex = '';
+        grid.style.height = '';
+        try { localStorage.removeItem('lp-cmp-height'); } catch {}
+      });
+    }
+  })();
 
   init();
   setTimeout(() => runAppUpdateCheck(true), 2000);

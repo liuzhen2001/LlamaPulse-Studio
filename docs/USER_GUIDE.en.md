@@ -51,12 +51,22 @@ Open the gear icon in the top-right corner (or **Settings** at the bottom left) 
    - **Older NVIDIA drivers**: `NVIDIA CUDA 12.4`
    - **AMD / Intel GPUs**: `Vulkan Universal GPU`
    - **CPU only**: `CPU-only Fallback`
+   - **RTX 50-series (Blackwell)**: the app detects it automatically and recommends the **⚡ Basalt engine**, which runs native `.basalt` NVFP4 model packages at several times GGUF speed (see "Basalt speed engine" below)
 3. Click **Download / Update** and wait until you see `✓ Found llama-server.exe`.
 
-### Step 2: Download & Add GGUF Models
-You can search and download GGUF models directly from the built-in **Model Hub** in the left sidebar (with automatic quantization recommendations based on your GPU VRAM/RAM and resumable downloads):
+### Step 2: Download & Add Models
+Search and download models directly from the built-in **Model Hub** in the left sidebar. A query such as `Qwen4` returns both **GGUF** and **Basalt** results (filter with `All / GGUF / Basalt`); after you pick a repo, the version that best fits your GPU is marked **★ Best Fit**:
 
 ![Built-in Model Hub](images/08-model-hub.png)
+
+![Model Hub filtering and installed models](images/13-model-hub-filter.gif)
+
+- **Downloads**: large files use multi-threaded chunked downloads with resume, SHA-256 verification and a sequential queue; once paused you can **Resume** or **Delete** the partial download.
+- **When listing a repo fails**: the exact reason is shown on the right, with **Retry** and **Retry via another mirror** buttons.
+- **Installed Models**: the second tab shows disk usage, lets you select or delete a model, and cleans leftover `.part` files.
+
+### Basalt speed engine (RTX 50-series only)
+Basalt is a native NVFP4 inference engine for Blackwell GPUs (RTX 50-series) that runs `.basalt` model packages. Install it from **Settings → Models & Engine**; `.basalt` and GGUF models then appear side by side in the model picker. Use **Compare** to see the speed difference on the same prompt. Other GPUs simply keep using llama.cpp.
 
 You can also download `.gguf` files manually from open model hubs and place them under your models root folder:
 - [Hugging Face — Unsloth GGUF Collection](https://huggingface.co/unsloth)
@@ -111,6 +121,20 @@ From left to right:
    - `Fast · low` / `Std · high` / `Deep · xhigh`: combines native template effort levels with nonlinear token-budget fallbacks.
 4. **Web Search Toggle**: Automatically searches the web and attaches clickable `[Source N ↗]` citations with hover previews (works both through a system proxy and via direct proxy-free news sources).
 5. **Context Quota Pill**: Shows remaining context percentage; hover for exact used/remaining token counts and click `↻` to refresh.
+6. **Role Presets**: Switch system-prompt roles (translation, code review, writing…) in one click; create, import or export presets as JSON under **Manage Presets**.
+
+### Model Compare Lab & Report Cards
+Open **Compare** in the left sidebar, pick Model A / Model B (different quantizations of one model, GGUF vs Basalt, or a **remote node**), enter one prompt (or a quick test prompt) and click **▶ Run Compare**:
+
+![Model Compare Lab](images/12-model-compare-live.gif)
+
+- A and B run **sequentially** on a single GPU, recording decode speed, TTFT, peak VRAM and power. **Cold start** disables KV prefix reuse so both sides start fair.
+- Drag the handles to resize the A/B width and the compare area height (double-click to reset); SVG / HTML outputs render live.
+- Click **Compare Report Card** to copy or save a PNG, or copy a text summary to share:
+
+![Compare report card](images/10-compare-report-card.png)
+
+In normal chats you can also click **📸 Card** under a reply to generate a single-turn or whole-session benchmark card.
 
 ### Code Folding, Live Previews & Context Menus
 - **Smart Code Folding**: Long code blocks fold cleanly after your configured line threshold with a top preview and expand/collapse/copy buttons that stay responsive even during streaming.
@@ -131,13 +155,17 @@ The right inspector offers **Telemetry** and **Logs** tabs, and the left sidebar
 | **KV Cache Hit** | Share of prompt tokens reused directly from VRAM cache. Keeping model, prompt, and thinking tier unchanged between follow-ups achieves **90%–99%** hit rates |
 | **MTP Acceptance** | For models with Multi-Token Prediction heads (e.g. Qwen4), speculative acceptance rate and average speedup factor (e.g. `86% · 1.86x`) |
 | **Output Breakdown** | Splits each turn into Thinking vs. Answer tokens, and warns clearly if a reply hits the max output token limit |
+| **Energy per Turn** | Estimates Wh and cost from average power during inference (set your electricity rate in Settings), plus peak VRAM / temperature / power |
+| **History Curves** | Throughput curve (last 60 turns) and GPU VRAM / power / temperature curves (last 5 minutes); hover for exact values |
 
 ---
 
 ## 5. All Six Settings Pages
 
 ### 5.1 Models & Engine
-Configure your models root folder, `llama.cpp` directory, online engine download/update, local port (default `8088`), on-demand startup behavior, and idle auto-unload timer.
+Configure your models root folder, `llama.cpp` / `Basalt` engine directories, online engine download/update, local port (default `8088`), on-demand startup behavior, and idle auto-unload timer.
+
+- **Inference Mode**: `Local GPU` or `Remote Node`. For a remote node, enter the address of a `llama-server` / Basalt / any OpenAI-compatible service on another PC or server (e.g. `http://192.0.2.10:8088/v1`) and an optional API key, then click **Test & Fetch Models** to pick a remote model. Local VRAM stays free; chat and context compaction are forwarded to the remote node.
 
 ### 5.2 Hardware & Inference (Bound per Model)
 
@@ -152,6 +180,8 @@ Configure your models root folder, `llama.cpp` directory, online engine download
   - `Manual Layers (-ngl)`: specify exact GPU layers or `all`.
 - **MoE & Batch Tuning**: `-ncmoe` (CPU expert layers), `--moe-cache-mib` (VRAM hot cache for CPU experts), uncapped `Batch (-b)` / `uBatch (-ub)`, and uncapped `Threads (-t)` / `Batch Threads (-tb)`.
 - **Acceleration & Extra CLI Args**: `MTP`, `Flash Attention`, `KV Offload`, `Context Shift`, `mmproj` vision auto-attach, raw extra CLI flags, and a live copyable command preview.
+- **VRAM Budget Estimator**: For the selected model and context it splits usage into **weights / KV cache / vision / buffer** and turns red when VRAM is exceeded, suggesting a smaller quantization or context.
+- **Basalt Options**: With the Basalt engine this page shows native options instead: `KV precision (--kv)`, `Vision encoder (--vision)` and `Speculative window (--spec)`.
 
 ### 5.3 Chat & Sampling (Bound per Model)
 - **Long-Chat & Context Strategy**: Limit history turns sent and toggle automatic context compaction at ≥85% usage (keeps the entire visible chat history while summarizing older turns).
@@ -170,7 +200,10 @@ Configure your models root folder, `llama.cpp` directory, online engine download
 
 ### 5.5 Interaction & Data
 - **Interaction, Code & Window**: Switch `Enter` vs `Shift+Enter` sending, set auto-collapse line threshold for code blocks, and choose exit vs minimize-to-tray on window close.
-- **Local OpenAI-Compatible API**: Enable a persistent API key (localhost `127.0.0.1` only) for Chatbox, Cherry Studio, Cursor, or Python SDKs.
+- **OpenAI-Compatible API Hub**: Turn on **Expose API Service** to generate a persistent key, optionally **Allow LAN access** (API key always required), and copy the local / LAN Base URL, model ID and ready-made curl / Python / Cherry Studio / VS Code snippets:
+
+![Settings - API Hub](images/11-settings-api-hub.png)
+- **Electricity Rate**: Used to estimate per-turn / per-session energy cost.
 - **Chat Data & Backup**: Export all conversations as JSON or clear history.
 
 ### 5.6 About
@@ -194,3 +227,9 @@ Combined thinking + answer tokens hit `Max Output`. Click **▶ Continue** on th
 
 **Q4: Does web search work without a proxy?**  
 Yes. Web search automatically uses proxy-free real-time news sources when no proxy is active, and blends additional global news sources when a system proxy is enabled.
+
+**Q5: I have a strong GPU but it still feels slow. Why?**  
+First check that the **★ Best Fit** version from the Model Hub fits fully in VRAM, then look at Hardware & Inference: an oversized context or MoE expert layers placed in RAM both slow things down. On RTX 50-series, running a `.basalt` NVFP4 model with the Basalt engine is usually several times faster — verify it with **Compare**.
+
+**Q6: The Model Hub says it failed to read a repo, or downloads are slow?**  
+The exact reason (404, 403, 429 rate limit, timeout…) is shown in the panel. Click **Retry**, or **Retry via Hugging Face / HF-Mirror** to switch mirrors; in mainland China prefer ModelScope or HF-Mirror.

@@ -4,7 +4,7 @@
 
 **轻量、原生、零依赖的 Windows 本地大模型工作台与实时遥测面板**
 
-基于 **Native C# (.NET) + WebView2 + llama.cpp** 构建 · 无需安装 Node.js / Python · 双击安装即用
+基于 **Native C# (.NET) + WebView2 + llama.cpp / Basalt** 构建 · 无需安装 Node.js / Python · 双击安装即用
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0ea5e9?style=flat-square)](https://github.com)
 [![Engine](https://img.shields.io/badge/Backend-llama.cpp-6366f1?style=flat-square)](https://github.com/ggml-org/llama.cpp)
@@ -41,6 +41,15 @@
 ### 深度推理、SVG 实时预览与全维遥测
 ![对话与实时遥测](docs/images/02-chat-light.png)
 
+### 模型中心：GGUF / Basalt 一站式搜索筛选与管理
+![模型中心](docs/images/13-model-hub-filter.gif)
+
+### 模型对比实验室：同题 A/B 实测与报告卡
+![模型对比实验室](docs/images/12-model-compare-live.gif)
+
+### 一键生成对比报告卡
+![对比报告卡](docs/images/10-compare-report-card.png)
+
 ### 14 套风格主题与自由布局定制
 ![主题切换与布局定制演示](docs/images/07-layout-themes-demo.gif)
 
@@ -61,12 +70,15 @@
 
 ## 🌟 核心特性
 
-- **极轻原生 & 开箱即用**：纯 C# + WebView2 原生桌面端，安装包仅 ~0.7 MB，无需 Node.js / Python，内置 `llama.cpp` 引擎一键下载与应用内一键更新。
+- **极轻原生 & 开箱即用**：纯 C# + WebView2 原生桌面端，安装包仅 ~0.7 MB，无需 Node.js / Python，内置推理引擎一键下载与应用内一键更新。
+- **RTX 50 系专属 Basalt 极速引擎**：自动识别 Blackwell 显卡，推荐并一键安装 Basalt，原生运行 `.basalt` NVFP4 模型，同模型生成速度可达 GGUF 的数倍；GGUF 与 Basalt 在同一界面无缝切换。
+- **模型对比实验室**：同一道题并排跑两个模型（不同量化 / GGUF vs Basalt / 远程节点），自动记录速度、首字、显存与功耗，并一键生成可分享的对比报告卡。
 - **零显存待命 & 长对话不断线**：启动软件不占显存，发消息按需加载、闲置自动释放；上下文接近上限可自动压缩重算，单次输出截断支持一键继续生成。
-- **内置模型中心 & 显存推荐**：支持 ModelScope 魔搭、HF-Mirror、Hugging Face 搜索 GGUF 模型，自动按本机显存推荐合适量化版本，支持断点续传下载。
-- **全维本地实时监控 & 导出**：同屏查看 GPU 显存/温度/功耗、生成与预填充速度、TTFT、KV 缓存命中率、MTP 接受率与 Token 统计看板，支持一键导出 CSV / JSON。
+- **内置模型中心 & 显存推荐**：支持 ModelScope 魔搭、HF-Mirror、Hugging Face 搜索 GGUF / Basalt 模型（可按类型筛选），自动按本机显存推荐合适版本；多线程分片下载、断点续传、下载队列，并可在「已下载管理」中一键清理。
+- **全维本地实时监控 & 导出**：同屏查看 GPU 显存/温度/功耗、生成与预填充速度、TTFT、KV 缓存命中率、MTP 接受率、本轮耗电估算与 Token 统计看板；支持历史曲线、测速报告卡与 CSV / JSON 导出。
 - **多模型独立记忆 & 自由调参**：自动识别模型架构并匹配硬件推荐参数，切换模型自动保存各自设置；支持 64K–1M+ 自定义上下文、K/V 缓存量化与 MoE 混合卸载。
-- **本地 OpenAI 兼容接口**：可按需开启本机固定 API Key（仅限 `127.0.0.1`），方便对接 Chatbox、Cherry Studio、Cursor 或 Python 脚本。
+- **本地 OpenAI 兼容接口 & 远程节点**：一键开启对外 API（可选局域网访问），自带 curl / Python / Cherry Studio / VS Code 接入示例；也可把另一台电脑上的推理服务当作「远程节点」直接使用。
+- **角色预设 & 显存预算**：一键切换系统提示词角色并支持导入导出；选模型时实时估算权重 / KV / 缓冲显存占用，提前避免爆显存。
 - **实时联网 & 多模态生产力**：支持联网检索并附带可点击来源（直连与代理模式均可）；支持粘贴图片识图、上传文档/代码工程，内置代码块折叠与 SVG / HTML 实时预览。
 - **14 套主题 & 自由布局 & 中英切换**：包含 8 套经典配色 + 6 套材质/字体/形态风格主题（极光毛玻璃、赛博终端、新粗野主义、社论杂志、液态晴空、工程蓝图），支持自定义面板位置、展示项显隐与遥测卡片排序，并可一键切换简体中文 / English 界面。
 
@@ -77,9 +89,9 @@
 1. **安装软件**  
    前往本仓库 **Releases** 页面下载 `LlamaPulse-Setup.exe`，双击运行按向导完成安装（约 3 秒）。（首次运行如出现 Windows「已保护你的电脑」提示，系个人开源项目暂未签名，点击「更多信息 → 仍要运行」即可，所有源码公开并附 SHA-256 校验）
 2. **一键获取推理引擎**  
-   打开 LlamaPulse Studio，点击引导卡片或进入 **设置 → 模型与引擎**，点击 **「⬇ 一键下载 / 更新」** 自动下载适配你显卡的 `llama-server.exe`。
+   打开 LlamaPulse Studio，点击引导卡片或进入 **设置 → 模型与引擎**，点击 **「⬇ 一键下载 / 更新」**，自动下载适配你显卡的引擎（RTX 50 系会优先推荐 Basalt，其他显卡为 `llama-server.exe`）。
 3. **添加大模型即可对话**  
-   在左侧 **「模型中心」** 直接搜索并下载 GGUF 模型（支持按显存推荐量化版本与断点续传）；也可手动把 `.gguf` 文件放入模型目录，选好模型发消息即可自动加载。
+   在左侧 **「模型中心」** 直接搜索并下载模型（自动按显存推荐版本，支持断点续传）；也可手动把 `.gguf` / `.basalt` 文件放入模型目录，选好模型发消息即可自动加载。
 
 > 📘 详细的模型选型、参数调优、遥测指标解读与常见问题，请查看 **[完整图文使用手册 (docs/USER_GUIDE.md)](docs/USER_GUIDE.md)**。
 
@@ -129,6 +141,6 @@ llama-pulse/
 
 ## 🙏 致谢与协议
 
-- 推理引擎驱动：[ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp)
+- 推理引擎驱动：[ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp)、Basalt（RTX 50 系 NVFP4 原生引擎）
 - 桌面渲染宿主：[Microsoft Edge WebView2](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)
 - 开源协议：本项目采用 [MIT License](LICENSE) 开源。

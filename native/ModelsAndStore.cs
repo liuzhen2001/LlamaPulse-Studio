@@ -185,7 +185,119 @@ namespace LlamaPulseNative
             {
                 SaveJson(ConfigFile, Config);
             }
-            Chats = LoadChats();
+            bool chatsRecoveredFromBackup;
+            Chats = LoadChats(out chatsRecoveredFromBackup);
+            if (chatsRecoveredFromBackup)
+            {
+                // Preserve intact chats.json.bak instead of overwriting it with the corrupt primary file
+                try
+                {
+                    if (File.Exists(ChatsFile))
+                    {
+                        string corruptCopy = ChatsFile + ".corrupt";
+                        if (File.Exists(corruptCopy)) File.Delete(corruptCopy);
+                        File.Move(ChatsFile, corruptCopy);
+                    }
+                    SaveJsonWithoutOverwritingBak(ChatsFile, Chats);
+                }
+                catch { }
+            }
+        }
+
+        public static List<object> CreateDefaultPromptPresets()
+        {
+            return new List<object>
+            {
+                new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    { "id", "default" },
+                    { "name", "默认助手" },
+                    { "prompt", "" },
+                    { "builtin", true }
+                },
+                new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    { "id", "code_review" },
+                    { "name", "代码审查专家" },
+                    { "prompt", "你是一名资深软件工程师。请以结构化、务实的方式审查代码：优先指出真实 Bug、安全隐患、并发/边界条件问题与性能瓶颈，给出最小可落地的修复代码；不要吹毛求疵或泛泛而谈。" },
+                    { "builtin", true }
+                },
+                new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    { "id", "translator" },
+                    { "name", "精准中英互译" },
+                    { "prompt", "你是专业技术与日常双语译员。若输入为中文则译为地道自然的英文；若为英文则译为流畅准确的简体中文。保留代码块、标识符、命令、专有名词及 Markdown 格式，不要额外解释。" },
+                    { "builtin", true }
+                },
+                new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    { "id", "concise" },
+                    { "name", "极简直答" },
+                    { "prompt", "请用尽量简洁、直接的语言回答问题：先给结论，必要时用简短要点补充关键细节，去掉寒暄和废话。" },
+                    { "builtin", true }
+                },
+                new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    { "id", "tech_writer" },
+                    { "name", "技术文档总结" },
+                    { "prompt", "请将提供的材料整理为清晰、易读的技术文档或摘要：按核心结论、关键变更/机制、使用方法与注意事项分节输出，语言克制准确。" },
+                    { "builtin", true }
+                },
+                new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    { "id", "tutor" },
+                    { "name", "逻辑拆解导师" },
+                    { "prompt", "请作为耐心且严谨的导师，用循序渐进的方式拆解复杂概念或难题：先用生活化类比建立直觉，再给出准确原理、步骤推导与常见误区。" },
+                    { "builtin", true }
+                }
+            };
+        }
+
+        private static List<object> SanitizePromptPresets(IList incoming)
+        {
+            var result = new List<object>();
+            var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            result.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                { "id", "default" },
+                { "name", "默认助手" },
+                { "prompt", "" },
+                { "builtin", true }
+            });
+            seenIds.Add("default");
+
+            if (incoming == null) return result;
+            for (int i = 0; i < incoming.Count && result.Count < 50; i++)
+            {
+                var d = incoming[i] as Dictionary<string, object>;
+                if (d == null) continue;
+                string id = JsonHelper.GetStr(d, "id", "").Trim();
+                if (id.Length > 64) id = id.Substring(0, 64);
+                if (string.Equals(id, "default", StringComparison.OrdinalIgnoreCase)) continue;
+                if (string.IsNullOrEmpty(id))
+                {
+                    id = "preset_" + Guid.NewGuid().ToString("N").Substring(0, 8);
+                }
+                if (!seenIds.Add(id)) continue;
+
+                string name = JsonHelper.GetStr(d, "name", "").Trim();
+                if (string.IsNullOrEmpty(name)) continue;
+                if (name.Length > 60) name = name.Substring(0, 60);
+
+                string prompt = JsonHelper.GetStr(d, "prompt", "");
+                if (prompt.Length > 8000) prompt = prompt.Substring(0, 8000);
+
+                bool builtin = JsonHelper.GetBool(d, "builtin", false);
+                result.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    { "id", id },
+                    { "name", name },
+                    { "prompt", prompt },
+                    { "builtin", builtin }
+                });
+            }
+            return result;
         }
 
         public static Dictionary<string, object> CreateDefaultConfig()
@@ -193,6 +305,10 @@ namespace LlamaPulseNative
             return new Dictionary<string, object>(StringComparer.Ordinal)
             {
                 { "llamaDir", @"D:\LLM\llama-cpp" },
+                { "basaltDir", @"D:\LLM\basalt" },
+                { "basaltKvType", "int8" },
+                { "basaltVisionMode", "dynamic" },
+                { "basaltSpecTokens", -1 },
                 { "modelsRoot", @"D:\LLM\models" },
                 { "modelPath", @"D:\LLM\models\unsloth\Qwen4-35B-A3B-GGUF\Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf" },
                 { "mmprojPath", @"D:\LLM\models\unsloth\Qwen4-35B-A3B-GGUF\mmproj-BF16.gguf" },
@@ -218,7 +334,13 @@ namespace LlamaPulseNative
                 { "extraArgs", "" },
                 { "llamaPort", 8088 },
                 { "exposeLocalApi", false },
+                { "exposeLanApi", false },
                 { "localApiKey", "" },
+                { "engineMode", "local" },
+                { "remoteBaseUrl", "" },
+                { "remoteApiKey", "" },
+                { "remoteModel", "" },
+                { "remoteCtxSize", 65536 },
                 { "autoStartEngine", false },
                 { "idleSleepMinutes", 10 },
                 { "closeAction", "exit" },
@@ -230,6 +352,9 @@ namespace LlamaPulseNative
                 { "autoCompactContext", true },
                 { "enableWebSearch", false },
                 { "lastProjectDir", "" },
+                { "electricityRate", 0.60 },
+                { "activePromptPresetId", "default" },
+                { "promptPresets", CreateDefaultPromptPresets() },
                 { "modelProfiles", new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase) },
                 {
                     "sampling", new Dictionary<string, object>(StringComparer.Ordinal)
@@ -256,14 +381,16 @@ namespace LlamaPulseNative
 
         private static readonly HashSet<string> AllowedTopLevelConfigKeys = new HashSet<string>(StringComparer.Ordinal)
         {
-            "llamaDir", "modelsRoot", "modelPath", "mmprojPath", "modelAlias",
+            "llamaDir", "basaltDir", "basaltKvType", "basaltVisionMode", "basaltSpecTokens", "modelsRoot", "modelPath", "mmprojPath", "modelAlias",
             "enableVision", "ctxSize", "fitMode", "fitTargetMiB", "nGpuLayers",
             "nCpuMoe", "moeCacheMiB", "kvOffload", "threads", "threadsBatch",
             "flashAttn", "cacheTypeK", "cacheTypeV", "enableMtp", "mtpDraftMax",
             "batchSize", "ubatchSize", "contextShift", "extraArgs", "llamaPort",
-            "exposeLocalApi", "localApiKey",
+            "exposeLocalApi", "exposeLanApi", "localApiKey",
+            "engineMode", "remoteBaseUrl", "remoteApiKey", "remoteModel", "remoteCtxSize",
             "autoStartEngine", "idleSleepMinutes", "closeAction", "autoCollapseCodeLines",
             "sendShortcut", "uiLang", "uiLayout", "historyRoundsLimit", "autoCompactContext", "enableWebSearch", "lastProjectDir",
+            "electricityRate", "activePromptPresetId", "promptPresets",
             "sampling"
         };
 
@@ -273,6 +400,16 @@ namespace LlamaPulseNative
             "frequencyPenalty", "dryMultiplier", "maxTokens", "seed", "stopSequences",
             "enableThinking", "thinkingLevel", "thinkingBudget", "reasoningBudget",
             "systemPrompt"
+        };
+
+        private static readonly HashSet<string> AllowedBasaltKvTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "fp16", "int8", "nvfp4", "fp8", "k8v4", "k8v5"
+        };
+
+        private static readonly HashSet<string> AllowedBasaltVisionModes = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "off", "dynamic", "cpu", "0"
         };
 
         private static readonly HashSet<string> AllowedKvCacheTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -537,6 +674,26 @@ namespace LlamaPulseNative
                     case "moeCacheMiB":
                         clean[kv.Key] = Math.Max(0, JsonHelper.GetInt(incoming, kv.Key, 0));
                         break;
+                    case "basaltKvType":
+                        {
+                            string bkv = kv.Value.ToString().Trim().ToLowerInvariant();
+                            clean[kv.Key] = AllowedBasaltKvTypes.Contains(bkv) ? bkv : "int8";
+                            break;
+                        }
+                    case "basaltVisionMode":
+                        {
+                            string bvm = kv.Value.ToString().Trim().ToLowerInvariant();
+                            clean[kv.Key] = AllowedBasaltVisionModes.Contains(bvm) ? bvm : "dynamic";
+                            break;
+                        }
+                    case "basaltSpecTokens":
+                        {
+                            int bspec = JsonHelper.GetInt(incoming, kv.Key, -1);
+                            if (bspec < -1) bspec = -1;
+                            if (bspec > 16) bspec = 16;
+                            clean[kv.Key] = bspec;
+                            break;
+                        }
                     case "cacheTypeK":
                     case "cacheTypeV":
                         {
@@ -577,6 +734,77 @@ namespace LlamaPulseNative
                             clean[kv.Key] = (lang == "en") ? "en" : "zh";
                             break;
                         }
+                    case "electricityRate":
+                        {
+                            double rate = JsonHelper.GetDouble(incoming, kv.Key, 0.60);
+                            if (double.IsNaN(rate) || double.IsInfinity(rate)) rate = 0.60;
+                            rate = Math.Max(0.01, Math.Min(50.0, rate));
+                            clean[kv.Key] = Math.Round(rate, 3);
+                            break;
+                        }
+                    case "activePromptPresetId":
+                        {
+                            string pid = kv.Value.ToString().Trim();
+                            if (pid.Length > 64) pid = pid.Substring(0, 64);
+                            clean[kv.Key] = string.IsNullOrEmpty(pid) ? "default" : pid;
+                            break;
+                        }
+                    case "promptPresets":
+                        {
+                            var listIn = kv.Value as IList;
+                            if (listIn != null) clean[kv.Key] = SanitizePromptPresets(listIn);
+                            break;
+                        }
+                    case "exposeLanApi":
+                        clean[kv.Key] = JsonHelper.GetBool(incoming, kv.Key, false);
+                        break;
+                    case "engineMode":
+                        {
+                            string em = kv.Value.ToString().Trim().ToLowerInvariant();
+                            clean[kv.Key] = (em == "remote") ? "remote" : "local";
+                            break;
+                        }
+                    case "remoteBaseUrl":
+                        {
+                            string ru = kv.Value.ToString().Trim().TrimEnd('/');
+                            Uri parsedUri;
+                            if (!string.IsNullOrEmpty(ru) &&
+                                Uri.TryCreate(ru, UriKind.Absolute, out parsedUri) &&
+                                (parsedUri.Scheme == Uri.UriSchemeHttp || parsedUri.Scheme == Uri.UriSchemeHttps) &&
+                                !string.IsNullOrEmpty(parsedUri.Host) &&
+                                string.IsNullOrEmpty(parsedUri.Query) &&
+                                string.IsNullOrEmpty(parsedUri.Fragment) &&
+                                string.IsNullOrEmpty(parsedUri.UserInfo))
+                            {
+                                clean[kv.Key] = ru;
+                            }
+                            else
+                            {
+                                clean[kv.Key] = "";
+                            }
+                            break;
+                        }
+                    case "remoteApiKey":
+                        {
+                            string rk = kv.Value.ToString().Trim();
+                            if (rk.Length > 256) rk = rk.Substring(0, 256);
+                            if (!string.IsNullOrEmpty(rk) && !Regex.IsMatch(rk, @"^[\x21-\x7E]+$"))
+                            {
+                                rk = "";
+                            }
+                            clean[kv.Key] = rk;
+                            break;
+                        }
+                    case "remoteModel":
+                        {
+                            string rm = kv.Value.ToString().Trim();
+                            if (rm.Length > 160) rm = rm.Substring(0, 160);
+                            clean[kv.Key] = rm;
+                            break;
+                        }
+                    case "remoteCtxSize":
+                        clean[kv.Key] = Math.Max(2048, JsonHelper.GetInt(incoming, kv.Key, 65536));
+                        break;
                     case "localApiKey":
                         {
                             string k = kv.Value.ToString().Trim();
@@ -606,7 +834,15 @@ namespace LlamaPulseNative
             try
             {
                 var parsed = TryReadConfigFile(ConfigFile);
-                if (parsed != null) return JsonHelper.DeepMergeDefaults(defaults, parsed);
+                if (parsed != null)
+                {
+                    var merged = JsonHelper.DeepMergeDefaults(defaults, parsed);
+                    if (JsonHelper.GetBool(merged, "exposeLocalApi", false) && string.IsNullOrWhiteSpace(JsonHelper.GetStr(merged, "localApiKey")))
+                    {
+                        merged["localApiKey"] = GenerateLocalApiKey();
+                    }
+                    return merged;
+                }
             }
             catch { }
 
@@ -616,7 +852,12 @@ namespace LlamaPulseNative
                 if (bakParsed != null)
                 {
                     recoveredFromBackup = true;
-                    return JsonHelper.DeepMergeDefaults(defaults, bakParsed);
+                    var mergedBak = JsonHelper.DeepMergeDefaults(defaults, bakParsed);
+                    if (JsonHelper.GetBool(mergedBak, "exposeLocalApi", false) && string.IsNullOrWhiteSpace(JsonHelper.GetStr(mergedBak, "localApiKey")))
+                    {
+                        mergedBak["localApiKey"] = GenerateLocalApiKey();
+                    }
+                    return mergedBak;
                 }
             }
             catch { }
@@ -625,6 +866,10 @@ namespace LlamaPulseNative
             if (!File.Exists(@"D:\LLM\llama-cpp\llama-server.exe"))
             {
                 defaults["llamaDir"] = Path.Combine(appDir, "llama-cpp");
+            }
+            if (!File.Exists(@"D:\LLM\basalt\bin\basalt.exe") && !File.Exists(@"D:\LLM\basalt\basalt.exe"))
+            {
+                defaults["basaltDir"] = Path.Combine(appDir, "basalt");
             }
             if (!Directory.Exists(@"D:\LLM\models"))
             {
@@ -648,8 +893,9 @@ namespace LlamaPulseNative
             return null;
         }
 
-        private List<object> LoadChats()
+        private List<object> LoadChats(out bool recoveredFromBackup)
         {
+            recoveredFromBackup = false;
             try
             {
                 var primary = TryReadChatsFile(ChatsFile);
@@ -660,7 +906,11 @@ namespace LlamaPulseNative
             try
             {
                 var backup = TryReadChatsFile(ChatsFile + ".bak");
-                if (backup != null) return backup;
+                if (backup != null)
+                {
+                    recoveredFromBackup = true;
+                    return backup;
+                }
             }
             catch { }
 
@@ -723,6 +973,7 @@ namespace LlamaPulseNative
             "enableVision", "ctxSize", "fitMode", "fitTargetMiB", "nGpuLayers",
             "nCpuMoe", "moeCacheMiB", "kvOffload", "threads", "threadsBatch",
             "flashAttn", "cacheTypeK", "cacheTypeV", "enableMtp", "mtpDraftMax",
+            "basaltKvType", "basaltVisionMode", "basaltSpecTokens",
             "batchSize", "ubatchSize", "contextShift", "extraArgs", "historyRoundsLimit", "autoCompactContext"
         };
 
@@ -779,6 +1030,47 @@ namespace LlamaPulseNative
 
         public static Dictionary<string, object> BuildRecommendedModelProfile(string modelPath, string mmprojPath, int gpuVramMiB, int cpuPhysicalCores, out string summary)
         {
+            if (!string.IsNullOrEmpty(modelPath) && modelPath.EndsWith(".basalt", StringComparison.OrdinalIgnoreCase))
+            {
+                string bNameLow = Path.GetFileName(modelPath).ToLowerInvariant();
+                double bVramGiB = gpuVramMiB > 0 ? (gpuVramMiB / 1024.0) : 16.0;
+                int bCtx = bVramGiB >= 15.0 ? 131072 : 65536;
+                string bKv = (bNameLow.Contains("deepseek") || bNameLow.Contains("ernie") || bNameLow.Contains("mistral")) ? "fp8" : "int8";
+                string bTag = bNameLow.Contains("nvfp4") ? "NVFP4" : "Pack";
+                summary = string.Format("Basalt 原生 {0} (Blackwell 加速 · 上下文 {1}K · KV {2} · 动态视觉)", bTag, bCtx / 1024, bKv);
+                return new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    { "enableVision", true },
+                    { "ctxSize", bCtx },
+                    { "basaltKvType", bKv },
+                    { "basaltVisionMode", "dynamic" },
+                    { "basaltSpecTokens", -1 },
+                    { "extraArgs", "" },
+                    { "historyRoundsLimit", 0 },
+                    { "autoCompactContext", true },
+                    {
+                        "sampling", new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            { "temperature", bNameLow.Contains("deepseek") ? 0.6 : 1.0 },
+                            { "topP", 0.95 },
+                            { "topK", bNameLow.Contains("qwen") ? 20 : 40 },
+                            { "minP", 0.0 },
+                            { "repeatPenalty", 1.0 },
+                            { "presencePenalty", 0.0 },
+                            { "frequencyPenalty", 0.0 },
+                            { "dryMultiplier", 0.0 },
+                            { "maxTokens", 32768 },
+                            { "seed", -1 },
+                            { "stopSequences", "" },
+                            { "enableThinking", true },
+                            { "thinkingLevel", "medium" },
+                            { "thinkingBudget", 6144 },
+                            { "systemPrompt", "" }
+                        }
+                    }
+                };
+            }
+
             var meta = SystemAndFiles.ReadGgufMetadata(modelPath);
             string archLow = (meta.Arch ?? "").ToLowerInvariant();
             string nameLow = ((meta.Name ?? "") + " " + Path.GetFileName(modelPath ?? "")).ToLowerInvariant();

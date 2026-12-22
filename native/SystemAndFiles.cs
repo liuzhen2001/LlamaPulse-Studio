@@ -6,6 +6,8 @@ using System.IO;
 using System.IO.Compression;
 using System.Management;
 using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -183,6 +185,46 @@ namespace LlamaPulseNative
             catch { }
         }
 
+        public static string GetLocalLanIpv4()
+        {
+            string fallbackIp = "";
+            try
+            {
+                string[] skipTokens = new[]
+                {
+                    "virtual", "vmware", "hyper-v", "vbox", "docker", "wsl",
+                    "tailscale", "tap-", "wintun", "meta", "clash", "mihomo", "zerotier"
+                };
+                NetworkInterface[] nics = NetworkInterface.GetAllNetworkInterfaces();
+                for (int i = 0; i < nics.Length; i++)
+                {
+                    var ni = nics[i];
+                    if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                        ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
+                    string desc = ((ni.Description ?? "") + " " + (ni.Name ?? "")).ToLowerInvariant();
+                    bool isVirtual = false;
+                    for (int t = 0; t < skipTokens.Length; t++)
+                    {
+                        if (desc.Contains(skipTokens[t])) { isVirtual = true; break; }
+                    }
+
+                    IPInterfaceProperties props = ni.GetIPProperties();
+                    foreach (UnicastIPAddressInformation uni in props.UnicastAddresses)
+                    {
+                        if (uni.Address == null || uni.Address.AddressFamily != AddressFamily.InterNetwork) continue;
+                        if (IPAddress.IsLoopback(uni.Address)) continue;
+                        string ip = uni.Address.ToString();
+                        if (ip.StartsWith("169.254.", StringComparison.Ordinal)) continue;
+                        if (!isVirtual) return ip;
+                        if (string.IsNullOrEmpty(fallbackIp)) fallbackIp = ip;
+                    }
+                }
+            }
+            catch { }
+            return !string.IsNullOrEmpty(fallbackIp) ? fallbackIp : "127.0.0.1";
+        }
+
         public static void DetectCpuInfo(out string cpuName, out string cpuShortName, out int logicalCores, out int physicalCores)
         {
             cpuName = "CPU";
@@ -257,7 +299,7 @@ namespace LlamaPulseNative
                 var psi = new ProcessStartInfo
                 {
                     FileName = ResolveNvidiaSmiPath(),
-                    Arguments = "--query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu,power.draw,power.limit --format=csv,noheader,nounits",
+                    Arguments = "--query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu,power.draw,power.limit,compute_cap --format=csv,noheader,nounits",
                     UseShellExecute = false,
                     RedirectStandardOutput = true,
                     CreateNoWindow = true,
@@ -275,13 +317,32 @@ namespace LlamaPulseNative
                     string[] parts = firstLine.Split(',');
                     if (parts.Length < 7) return null;
                     string gpuName = parts[0].Trim();
-                    double vUsed = 0, vTot = 0, gUtil = 0, gTemp = 0, pDraw = 0, pLim = 0;
+                    double vUsed = 0, vTot = 0, gUtil = 0, gTemp = 0, pDraw = 0, pLim = 0, computeCap = 0;
                     double.TryParse(parts[1].Trim(), NumberStyles.Any, CultureInfo.InvariantCulture, out vUsed);
                     double.TryParse(parts[2].Trim(), NumberStyles.Any, CultureInfo.InvariantCulture, out vTot);
                     double.TryParse(parts[3].Trim(), NumberStyles.Any, CultureInfo.InvariantCulture, out gUtil);
                     double.TryParse(parts[4].Trim(), NumberStyles.Any, CultureInfo.InvariantCulture, out gTemp);
                     double.TryParse(parts[5].Trim(), NumberStyles.Any, CultureInfo.InvariantCulture, out pDraw);
                     double.TryParse(parts[6].Trim(), NumberStyles.Any, CultureInfo.InvariantCulture, out pLim);
+                    if (parts.Length >= 8)
+                    {
+                        double.TryParse(parts[7].Trim(), NumberStyles.Any, CultureInfo.InvariantCulture, out computeCap);
+                    }
+                    bool supportsBasalt = computeCap >= 12.0;
+                    string recEngine = supportsBasalt ? "basalt" : "llama";
+                    string recReason;
+                    if (supportsBasalt)
+                    {
+                        recReason = string.Format("检测到 {0} (Blackwell SM {1:0.0})：支持硬件原生 NVFP4，推荐安装 Basalt 引擎运行 .basalt 模型包，速度可达 llama.cpp 的 2~3 倍！", FormatGpuShortName(gpuName), computeCap);
+                    }
+                    else if (computeCap > 0)
+                    {
+                        recReason = string.Format("检测到 {0} (SM {1:0.0})：当前显卡非 Blackwell 架构，推荐使用 llama.cpp (CUDA 13/12) 运行 GGUF 模型。", FormatGpuShortName(gpuName), computeCap);
+                    }
+                    else
+                    {
+                        recReason = "推荐使用 llama.cpp (CUDA / Vulkan) 运行 GGUF 模型。";
+                    }
                     return new Dictionary<string, object>(StringComparer.Ordinal)
                     {
                         { "gpuName", gpuName },
@@ -291,7 +352,12 @@ namespace LlamaPulseNative
                         { "gpuUtil", gUtil },
                         { "gpuTemp", Math.Round(gTemp) },
                         { "powerDrawW", Math.Round(pDraw) },
-                        { "powerLimitW", Math.Round(pLim) }
+                        { "powerLimitW", Math.Round(pLim) },
+                        { "computeCap", Math.Round(computeCap, 1) },
+                        { "supportsBasalt", supportsBasalt },
+                        { "supportsNvfp4", supportsBasalt },
+                        { "recommendedEngine", recEngine },
+                        { "engineRecommendReason", recReason }
                     };
                 }
             }
@@ -345,22 +411,27 @@ namespace LlamaPulseNative
                     else
                     {
                         var fi = entry as FileInfo;
-                        if (fi == null || !fi.Name.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase)) continue;
-                        if (Regex.IsMatch(fi.Name, @"^(mmproj|dflash-|dspark-|eagle-|draft-|mtp-|.*imatrix|.*engram)", RegexOptions.IgnoreCase)) continue;
+                        if (fi == null) continue;
+                        bool isGguf = fi.Name.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase);
+                        bool isBasalt = fi.Name.EndsWith(".basalt", StringComparison.OrdinalIgnoreCase);
+                        if (!isGguf && !isBasalt) continue;
+                        if (isGguf && Regex.IsMatch(fi.Name, @"^(mmproj|dflash-|dspark-|eagle-|draft-|mtp-|.*imatrix|.*engram)", RegexOptions.IgnoreCase)) continue;
 
+                        string extPattern = isBasalt ? @"\.basalt$" : @"\.gguf$";
+                        string extLit = isBasalt ? ".basalt" : ".gguf";
                         long totalBytes = 0;
                         int shardCount = 1;
-                        var shardMatch = Regex.Match(fi.Name, @"-(\d{5})-of-(\d{5})\.gguf$", RegexOptions.IgnoreCase);
+                        var shardMatch = Regex.Match(fi.Name, @"-(\d{5})-of-(\d{5})" + extPattern, RegexOptions.IgnoreCase);
                         if (shardMatch.Success)
                         {
                             int idx = int.Parse(shardMatch.Groups[1].Value);
                             if (idx != 1) continue;
                             int totalShards = int.Parse(shardMatch.Groups[2].Value);
                             shardCount = totalShards;
-                            string prefix = Regex.Replace(fi.Name, @"-\d{5}-of-\d{5}\.gguf$", "", RegexOptions.IgnoreCase);
+                            string prefix = Regex.Replace(fi.Name, @"-\d{5}-of-\d{5}" + extPattern, "", RegexOptions.IgnoreCase);
                             for (int s = 1; s <= totalShards; s++)
                             {
-                                string sPath = Path.Combine(dir, string.Format("{0}-{1:D5}-of-{2:D5}.gguf", prefix, s, totalShards));
+                                string sPath = Path.Combine(dir, string.Format("{0}-{1:D5}-of-{2:D5}{3}", prefix, s, totalShards, extLit));
                                 try { if (File.Exists(sPath)) totalBytes += new FileInfo(sPath).Length; } catch { }
                             }
                         }
@@ -369,30 +440,33 @@ namespace LlamaPulseNative
                             try { totalBytes = fi.Length; } catch { }
                         }
 
-                        string detectedMmproj = !string.IsNullOrEmpty(mmprojInDir) ? Path.Combine(dir, mmprojInDir) : "";
-                        if (string.IsNullOrEmpty(detectedMmproj))
-                        {
-                            try
-                            {
-                                string parent = Path.GetDirectoryName(dir);
-                                if (!string.IsNullOrEmpty(parent) && Directory.Exists(parent))
-                                {
-                                    foreach (var pf in Directory.GetFiles(parent, "mmproj*.gguf"))
-                                    {
-                                        detectedMmproj = pf;
-                                        break;
-                                    }
-                                }
-                            }
-                            catch { }
-                        }
-
+                        string detectedMmproj = "";
                         double mmprojSizeGB = 0;
                         string mmprojName = "";
-                        if (!string.IsNullOrEmpty(detectedMmproj) && File.Exists(detectedMmproj))
+                        if (!isBasalt)
                         {
-                            mmprojName = Path.GetFileName(detectedMmproj);
-                            try { mmprojSizeGB = Math.Round((new FileInfo(detectedMmproj).Length / 1073741824.0) * 100.0) / 100.0; } catch { }
+                            detectedMmproj = !string.IsNullOrEmpty(mmprojInDir) ? Path.Combine(dir, mmprojInDir) : "";
+                            if (string.IsNullOrEmpty(detectedMmproj) && depth > 0)
+                            {
+                                try
+                                {
+                                    string parent = Path.GetDirectoryName(dir);
+                                    if (!string.IsNullOrEmpty(parent) && Directory.Exists(parent))
+                                    {
+                                        foreach (var pf in Directory.GetFiles(parent, "mmproj*.gguf"))
+                                        {
+                                            detectedMmproj = pf;
+                                            break;
+                                        }
+                                    }
+                                }
+                                catch { }
+                            }
+                            if (!string.IsNullOrEmpty(detectedMmproj) && File.Exists(detectedMmproj))
+                            {
+                                mmprojName = Path.GetFileName(detectedMmproj);
+                                try { mmprojSizeGB = Math.Round((new FileInfo(detectedMmproj).Length / 1073741824.0) * 100.0) / 100.0; } catch { }
+                            }
                         }
 
                         string folderRel = "";
@@ -407,13 +481,16 @@ namespace LlamaPulseNative
                         }
                         catch { }
 
-                        string cleanName = Regex.Replace(fi.Name, @"-00001-of-\d{5}\.gguf$", "", RegexOptions.IgnoreCase);
-                        cleanName = Regex.Replace(cleanName, @"\.gguf$", "", RegexOptions.IgnoreCase);
+                        string cleanName = Regex.Replace(fi.Name, @"-00001-of-\d{5}" + extPattern, "", RegexOptions.IgnoreCase);
+                        cleanName = Regex.Replace(cleanName, extPattern, "", RegexOptions.IgnoreCase);
 
                         results.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                         {
                             { "name", cleanName },
                             { "path", fi.FullName },
+                            { "format", isBasalt ? "basalt" : "gguf" },
+                            { "engine", isBasalt ? "basalt" : "llama" },
+                            { "isNvfp4", fi.Name.IndexOf("nvfp4", StringComparison.OrdinalIgnoreCase) >= 0 },
                             { "sizeBytes", totalBytes },
                             { "sizeGB", Math.Round((totalBytes / (1024.0 * 1024.0 * 1024.0)) * 100.0) / 100.0 },
                             { "shardCount", shardCount },
@@ -454,7 +531,7 @@ namespace LlamaPulseNative
                     else
                     {
                         var fi = entry as FileInfo;
-                        if (fi == null || !fi.Name.EndsWith(".gguf.part", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (fi == null || (!fi.Name.EndsWith(".gguf.part", StringComparison.OrdinalIgnoreCase) && !fi.Name.EndsWith(".basalt.part", StringComparison.OrdinalIgnoreCase))) continue;
                         long len = 0;
                         DateTime lw = DateTime.MinValue;
                         try { len = fi.Length; lw = fi.LastWriteTime; } catch { }
@@ -519,10 +596,11 @@ namespace LlamaPulseNative
             string resolvedRoot = Path.GetFullPath(modelsRoot.Trim());
             string rootPrefix = resolvedRoot.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
             string resolvedModel = Path.GetFullPath(modelPath.Trim());
-            if (!resolvedModel.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase) ||
-                !resolvedModel.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase))
+            bool isGguf = resolvedModel.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase);
+            bool isBasalt = resolvedModel.EndsWith(".basalt", StringComparison.OrdinalIgnoreCase);
+            if (!resolvedModel.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase) || (!isGguf && !isBasalt))
             {
-                throw new Exception("仅允许删除模型根目录内的 .gguf 模型文件");
+                throw new Exception("仅允许删除模型根目录内的 .gguf / .basalt 模型文件");
             }
 
             string dir = Path.GetDirectoryName(resolvedModel);
@@ -537,26 +615,38 @@ namespace LlamaPulseNative
 
             var toDelete = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             string baseName = Path.GetFileName(resolvedModel);
-            var shardMatch = Regex.Match(baseName, @"-(\d{5})-of-(\d{5})\.gguf$", RegexOptions.IgnoreCase);
+            string extLit = isBasalt ? ".basalt" : ".gguf";
+            string extPat = isBasalt ? @"\.basalt$" : @"\.gguf$";
+            var shardMatch = Regex.Match(baseName, @"-(\d{5})-of-(\d{5})" + extPat, RegexOptions.IgnoreCase);
             if (shardMatch.Success)
             {
                 int totalShards = int.Parse(shardMatch.Groups[2].Value);
-                string prefix = Regex.Replace(baseName, @"-\d{5}-of-\d{5}\.gguf$", "", RegexOptions.IgnoreCase);
+                if (totalShards > 256) throw new Exception("分片数量超出安全上限，拒绝批量删除");
+                string prefix = Regex.Replace(baseName, @"-\d{5}-of-\d{5}" + extPat, "", RegexOptions.IgnoreCase);
                 for (int s = 1; s <= totalShards; s++)
                 {
-                    string sp = Path.Combine(dir, string.Format("{0}-{1:D5}-of-{2:D5}.gguf", prefix, s, totalShards));
+                    string sp = Path.Combine(dir, string.Format("{0}-{1:D5}-of-{2:D5}{3}", prefix, s, totalShards, extLit));
                     if (File.Exists(sp)) toDelete.Add(sp);
                     if (File.Exists(sp + ".part")) toDelete.Add(sp + ".part");
+                    if (File.Exists(sp + ".part.chunks")) toDelete.Add(sp + ".part.chunks");
+                    if (File.Exists(sp + ".part.chunks.tmp")) toDelete.Add(sp + ".part.chunks.tmp");
                 }
             }
             else
             {
                 if (File.Exists(resolvedModel)) toDelete.Add(resolvedModel);
                 if (File.Exists(resolvedModel + ".part")) toDelete.Add(resolvedModel + ".part");
+                if (File.Exists(resolvedModel + ".part.chunks")) toDelete.Add(resolvedModel + ".part.chunks");
+                if (File.Exists(resolvedModel + ".part.chunks.tmp")) toDelete.Add(resolvedModel + ".part.chunks.tmp");
             }
 
             foreach (string fp in toDelete)
             {
+                if (!File.Exists(fp)) continue;
+                if ((File.GetAttributes(fp) & FileAttributes.ReparsePoint) != 0)
+                {
+                    throw new Exception("拒绝删除符号链接文件: " + Path.GetFileName(fp));
+                }
                 long sz = 0;
                 try { sz = new FileInfo(fp).Length; } catch { }
                 File.SetAttributes(fp, FileAttributes.Normal);
@@ -584,21 +674,19 @@ namespace LlamaPulseNative
                 {
                     try
                     {
-                        foreach (string mf in Directory.GetFiles(dir, "mmproj*.gguf"))
+                        var mmToDel = new List<string>();
+                        mmToDel.AddRange(Directory.GetFiles(dir, "mmproj*.gguf"));
+                        mmToDel.AddRange(Directory.GetFiles(dir, "mmproj*.gguf.part"));
+                        mmToDel.AddRange(Directory.GetFiles(dir, "mmproj*.gguf.part.chunks"));
+                        mmToDel.AddRange(Directory.GetFiles(dir, "mmproj*.gguf.part.chunks.tmp"));
+                        foreach (string mf in mmToDel)
                         {
+                            if (!File.Exists(mf)) continue;
+                            if ((File.GetAttributes(mf) & FileAttributes.ReparsePoint) != 0) continue;
                             long sz = 0;
                             try { sz = new FileInfo(mf).Length; } catch { }
                             File.SetAttributes(mf, FileAttributes.Normal);
                             File.Delete(mf);
-                            deletedFiles++;
-                            freedBytes += sz;
-                        }
-                        foreach (string mpf in Directory.GetFiles(dir, "mmproj*.gguf.part"))
-                        {
-                            long sz = 0;
-                            try { sz = new FileInfo(mpf).Length; } catch { }
-                            File.SetAttributes(mpf, FileAttributes.Normal);
-                            File.Delete(mpf);
                             deletedFiles++;
                             freedBytes += sz;
                         }
@@ -784,8 +872,8 @@ namespace LlamaPulseNative
         private static bool IsSensitiveFileName(string nameLow)
         {
             if (nameLow == ".env" || nameLow.StartsWith(".env.")) return true;
-            if (Regex.IsMatch(nameLow, @"\.(pem|key|p12|pfx|kdbx|crt|jks|keystore|secret|secrets)$", RegexOptions.IgnoreCase)) return true;
-            if (Regex.IsMatch(nameLow, @"^(id_rsa|id_dsa|id_ed25519|id_ecdsa|\.npmrc|\.pypirc|\.netrc|\.htpasswd|\.git-credentials|\.dockerconfigjson|kubeconfig|credentials?|credentials\.json|secrets?|secrets\.ya?ml|passwords?|passwd|chats\.json|\.tokens|appsettings\.json|appsettings\..*\.json)$", RegexOptions.IgnoreCase)) return true;
+            if (Regex.IsMatch(nameLow, @"\.(pem|key|p12|pfx|kdbx|crt|jks|keystore|secret|secrets|ovpn)$", RegexOptions.IgnoreCase)) return true;
+            if (Regex.IsMatch(nameLow, @"^(id_rsa|id_dsa|id_ed25519|id_ecdsa|\.npmrc|\.pypirc|\.netrc|\.htpasswd|\.git-credentials|\.dockerconfigjson|kubeconfig|credentials?|credentials\.json|auth\.json|auth\.ya?ml|aws_credentials|secrets?|secrets\.ya?ml|passwords?|passwd|chats\.json|\.tokens|appsettings\.json|appsettings\..*\.json)$", RegexOptions.IgnoreCase)) return true;
             if (Regex.IsMatch(nameLow, @"token.*\.(json|txt|cfg|ini|ya?ml)$", RegexOptions.IgnoreCase)) return true;
             return false;
         }
@@ -819,6 +907,10 @@ namespace LlamaPulseNative
                 throw new Exception("所选工程目录不存在");
             }
             string resolvedRoot = Path.GetFullPath(rootDir);
+            if ((File.GetAttributes(resolvedRoot) & FileAttributes.ReparsePoint) != 0)
+            {
+                throw new Exception("为保障系统安全，禁止将符号链接或联接点目录作为代码工程扫描");
+            }
             string lowRoot = resolvedRoot.ToLowerInvariant();
             if (Regex.IsMatch(resolvedRoot, @"^[a-z]:\\$", RegexOptions.IgnoreCase) ||
                 Regex.IsMatch(lowRoot, @"^c:\\(windows|program files|program files \(x86\)|programdata)(\\|$)", RegexOptions.IgnoreCase))
@@ -967,11 +1059,41 @@ namespace LlamaPulseNative
             public int ContextLength = 0;
             public int BlockCount = 0;
             public int ExpertCount = 0;
+            public int HeadCount = 0;
+            public int HeadCountKv = 0;
+            public int KeyLength = 0;
+            public int ValueLength = 0;
+            public int EmbeddingLength = 0;
+            public int FullAttentionInterval = 0;
+            public int SlidingWindow = 0;
             public bool IsHybridKv = false;
             public bool HasMtp = false;
             public bool HasThinkingTemplate = false;
             public bool HasReasoningEffort = false;
             public long TotalModelBytes = 0;
+
+            public Dictionary<string, object> ToDictionary()
+            {
+                return new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    { "arch", Arch ?? "" },
+                    { "name", Name ?? "" },
+                    { "contextLength", ContextLength },
+                    { "blockCount", BlockCount },
+                    { "expertCount", ExpertCount },
+                    { "headCount", HeadCount },
+                    { "headCountKv", HeadCountKv },
+                    { "keyLength", KeyLength },
+                    { "valueLength", ValueLength },
+                    { "embeddingLength", EmbeddingLength },
+                    { "fullAttentionInterval", FullAttentionInterval },
+                    { "slidingWindow", SlidingWindow },
+                    { "isHybridKv", IsHybridKv },
+                    { "hasMtp", HasMtp },
+                    { "totalModelBytes", TotalModelBytes },
+                    { "totalModelGB", TotalModelBytes > 0 ? Math.Round((TotalModelBytes / 1073741824.0) * 100.0) / 100.0 : 0.0 }
+                };
+            }
         }
 
         private static string ReadGgufString(BinaryReader br)
@@ -1083,14 +1205,36 @@ namespace LlamaPulseNative
                         {
                             meta.ExpertCount = t == 4 ? (int)br.ReadUInt32() : br.ReadInt32();
                         }
+                        else if (kLow.EndsWith(".attention.head_count") && (t == 4 || t == 5))
+                        {
+                            meta.HeadCount = t == 4 ? (int)br.ReadUInt32() : br.ReadInt32();
+                        }
+                        else if (kLow.EndsWith(".attention.head_count_kv") && (t == 4 || t == 5))
+                        {
+                            meta.HeadCountKv = t == 4 ? (int)br.ReadUInt32() : br.ReadInt32();
+                        }
+                        else if (kLow.EndsWith(".attention.key_length") && (t == 4 || t == 5))
+                        {
+                            meta.KeyLength = t == 4 ? (int)br.ReadUInt32() : br.ReadInt32();
+                        }
+                        else if (kLow.EndsWith(".attention.value_length") && (t == 4 || t == 5))
+                        {
+                            meta.ValueLength = t == 4 ? (int)br.ReadUInt32() : br.ReadInt32();
+                        }
+                        else if (kLow.EndsWith(".embedding_length") && (t == 4 || t == 5))
+                        {
+                            meta.EmbeddingLength = t == 4 ? (int)br.ReadUInt32() : br.ReadInt32();
+                        }
                         else if (kLow.EndsWith(".full_attention_interval") && (t == 4 || t == 5))
                         {
                             int interval = t == 4 ? (int)br.ReadUInt32() : br.ReadInt32();
+                            meta.FullAttentionInterval = interval;
                             if (interval > 1) meta.IsHybridKv = true;
                         }
                         else if (kLow.EndsWith(".sliding_window") && (t == 4 || t == 5))
                         {
                             int swa = t == 4 ? (int)br.ReadUInt32() : br.ReadInt32();
+                            meta.SlidingWindow = swa;
                             if (swa > 0) meta.IsHybridKv = true;
                         }
                         else if (kLow == "tokenizer.chat_template" && t == 8)

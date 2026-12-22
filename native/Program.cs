@@ -129,6 +129,66 @@ namespace LlamaPulseNative
                 core.Settings.IsZoomControlEnabled = false;
                 core.Settings.AreDevToolsEnabled = false;
 
+                var recentDownloads = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                object downloadLock = new object();
+                var safeOpenExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ".svg", ".png", ".jpg", ".jpeg", ".webp", ".gif",
+                    ".json", ".csv", ".txt", ".md", ".html", ".htm", ".pdf"
+                };
+                var passiveDownloadFallbackExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".json", ".csv", ".txt", ".md"
+                };
+
+                Action<Uri> tryOpenDownloadedFile = (parsed) =>
+                {
+                    try
+                    {
+                        if (parsed == null || !parsed.IsFile || parsed.IsUnc) return;
+                        string rawLocal = parsed.LocalPath;
+                        if (string.IsNullOrWhiteSpace(rawLocal) || rawLocal.StartsWith(@"\\", StringComparison.Ordinal)) return;
+
+                        string localPath = Path.GetFullPath(rawLocal);
+                        string ext = Path.GetExtension(localPath);
+                        if (string.IsNullOrEmpty(ext) || !safeOpenExts.Contains(ext)) return;
+
+                        bool allowed = false;
+                        lock (downloadLock) { allowed = recentDownloads.Contains(localPath); }
+                        if (!allowed && passiveDownloadFallbackExts.Contains(ext))
+                        {
+                            string dlDir = Path.GetFullPath(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads"))
+                                .TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                            if (localPath.StartsWith(dlDir, StringComparison.OrdinalIgnoreCase))
+                            {
+                                allowed = true;
+                            }
+                        }
+                        if (!allowed) return;
+                        if (!File.Exists(localPath)) return;
+                        if ((File.GetAttributes(localPath) & FileAttributes.ReparsePoint) != 0) return;
+
+                        Process.Start(new ProcessStartInfo(localPath) { UseShellExecute = true });
+                    }
+                    catch (Exception oex)
+                    {
+                        logFn("Open downloaded file error: " + oex.Message);
+                    }
+                };
+
+                core.DownloadStarting += (s, args) =>
+                {
+                    try
+                    {
+                        if (!string.IsNullOrWhiteSpace(args.ResultFilePath))
+                        {
+                            string fp = Path.GetFullPath(args.ResultFilePath);
+                            lock (downloadLock) { recentDownloads.Add(fp); }
+                        }
+                    }
+                    catch { }
+                };
+
                 core.NewWindowRequested += (s, args) =>
                 {
                     args.Handled = true;
@@ -136,10 +196,16 @@ namespace LlamaPulseNative
                     {
                         Uri parsed;
                         if (!string.IsNullOrEmpty(args.Uri) &&
-                            Uri.TryCreate(args.Uri, UriKind.Absolute, out parsed) &&
-                            (parsed.Scheme == Uri.UriSchemeHttp || parsed.Scheme == Uri.UriSchemeHttps))
+                            Uri.TryCreate(args.Uri, UriKind.Absolute, out parsed))
                         {
-                            Process.Start(new ProcessStartInfo(parsed.AbsoluteUri) { UseShellExecute = true });
+                            if (parsed.Scheme == Uri.UriSchemeHttp || parsed.Scheme == Uri.UriSchemeHttps)
+                            {
+                                Process.Start(new ProcessStartInfo(parsed.AbsoluteUri) { UseShellExecute = true });
+                            }
+                            else if (parsed.IsFile)
+                            {
+                                tryOpenDownloadedFile(parsed);
+                            }
                         }
                     }
                     catch { }
@@ -152,13 +218,19 @@ namespace LlamaPulseNative
                         if (string.IsNullOrEmpty(args.Uri) || string.Equals(args.Uri, "about:blank", StringComparison.OrdinalIgnoreCase))
                             return;
                         Uri target;
-                        if (Uri.TryCreate(args.Uri, UriKind.Absolute, out target) &&
-                            target.Scheme == Uri.UriSchemeHttp &&
-                            target.Port == appPort &&
-                            (string.Equals(target.Host, "127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
-                             string.Equals(target.Host, "localhost", StringComparison.OrdinalIgnoreCase)))
+                        if (Uri.TryCreate(args.Uri, UriKind.Absolute, out target))
                         {
-                            return;
+                            if (target.Scheme == Uri.UriSchemeHttp &&
+                                target.Port == appPort &&
+                                (string.Equals(target.Host, "127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
+                                 string.Equals(target.Host, "localhost", StringComparison.OrdinalIgnoreCase)))
+                            {
+                                return;
+                            }
+                            if (target.IsFile)
+                            {
+                                tryOpenDownloadedFile(target);
+                            }
                         }
                     }
                     catch { }

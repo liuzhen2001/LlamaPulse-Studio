@@ -59,6 +59,7 @@ namespace LlamaPulseNative
         private long lastActiveMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         private bool isGenerating = false;
         private Task<bool> startTask = null;
+        private CancellationTokenSource startCts = null;
         private CancellationTokenSource activeChatCts = null;
 
         private TurnLogStats turnLogStats = new TurnLogStats();
@@ -107,6 +108,11 @@ namespace LlamaPulseNative
                 { "gpuTemp", 0 },
                 { "powerDrawW", 0 },
                 { "powerLimitW", 0 },
+                { "computeCap", 0.0 },
+                { "supportsBasalt", false },
+                { "supportsNvfp4", false },
+                { "recommendedEngine", "llama" },
+                { "engineRecommendReason", "推荐使用 llama.cpp (Vulkan / CPU) 运行 GGUF 模型。" },
                 { "ramUsedGB", ramUsed },
                 { "ramTotalGB", ramTotal },
                 { "slots", new List<object>() },
@@ -247,6 +253,35 @@ namespace LlamaPulseNative
             lock (stateLock) return JsonHelper.CloneDict(lastHwStats);
         }
 
+        public static bool IsBasaltModelPath(string modelPath)
+        {
+            return !string.IsNullOrEmpty(modelPath) && modelPath.EndsWith(".basalt", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static string ResolveBasaltExe(string basaltDir)
+        {
+            if (string.IsNullOrWhiteSpace(basaltDir)) return "";
+            try
+            {
+                string p1 = Path.Combine(basaltDir.Trim(), "bin", "basalt.exe");
+                if (File.Exists(p1)) return p1;
+                string p2 = Path.Combine(basaltDir.Trim(), "basalt.exe");
+                if (File.Exists(p2)) return p2;
+            }
+            catch { }
+            return "";
+        }
+
+        public static bool IsBasaltVenvReady(string basaltDir)
+        {
+            if (string.IsNullOrWhiteSpace(basaltDir)) return false;
+            try
+            {
+                return File.Exists(Path.Combine(basaltDir.Trim(), ".venv", "Scripts", "python.exe"));
+            }
+            catch { return false; }
+        }
+
         public Dictionary<string, object> GetEngineStatus()
         {
             var cfg = store.GetConfigSnapshot();
@@ -260,29 +295,58 @@ namespace LlamaPulseNative
                     ? (int?)Math.Max(0, (now - lastActiveMs) / 1000)
                     : null;
 
+                string modelPath = JsonHelper.GetStr(cfg, "modelPath");
+                string engineMode = string.Equals(JsonHelper.GetStr(cfg, "engineMode", "local"), "remote", StringComparison.OrdinalIgnoreCase) ? "remote" : "local";
+                bool isRemote = engineMode == "remote";
+                string remoteBaseUrl = JsonHelper.GetStr(cfg, "remoteBaseUrl", "");
+                string remoteModel = JsonHelper.GetStr(cfg, "remoteModel", "");
+                int remoteCtxSize = JsonHelper.GetInt(cfg, "remoteCtxSize", 65536);
+                string activeEngine = isRemote ? "remote" : (IsBasaltModelPath(modelPath) ? "basalt" : "llama");
                 string mmprojPath = JsonHelper.GetStr(cfg, "mmprojPath");
                 bool enableVision = JsonHelper.GetBool(cfg, "enableVision", true) && !string.IsNullOrEmpty(mmprojPath) && File.Exists(mmprojPath);
                 string llamaDir = JsonHelper.GetStr(cfg, "llamaDir");
-                bool llamaInstalled = !string.IsNullOrEmpty(llamaDir) && File.Exists(Path.Combine(llamaDir, "llama-server.exe"));
+                bool llamaInstalled = isRemote || (!string.IsNullOrEmpty(llamaDir) && File.Exists(Path.Combine(llamaDir, "llama-server.exe")));
+                string basaltDir = JsonHelper.GetStr(cfg, "basaltDir");
+                string basaltExe = ResolveBasaltExe(basaltDir);
+                bool basaltExeFound = !string.IsNullOrEmpty(basaltExe);
+                bool basaltVenvReady = IsBasaltVenvReady(basaltDir);
+                bool basaltInstalled = basaltExeFound && basaltVenvReady;
+                bool engineInstalled = isRemote || (activeEngine == "basalt" ? basaltInstalled : llamaInstalled);
+                string effState = isRemote ? (string.IsNullOrWhiteSpace(remoteBaseUrl) ? "stopped" : "remote_ready") : engineState;
+                string effAlias = isRemote
+                    ? (!string.IsNullOrEmpty(remoteModel) ? remoteModel : "remote-model")
+                    : JsonHelper.GetStr(cfg, "modelAlias", "local-model");
 
                 return new Dictionary<string, object>(StringComparer.Ordinal)
                 {
-                    { "state", engineState },
-                    { "error", engineError },
-                    { "pid", llamaProc != null ? (object)llamaProc.Id : null },
+                    { "state", effState },
+                    { "error", isRemote ? "" : engineError },
+                    { "pid", (!isRemote && llamaProc != null) ? (object)llamaProc.Id : null },
+                    { "activeEngine", activeEngine },
+                    { "engineMode", engineMode },
+                    { "remoteBaseUrl", remoteBaseUrl },
+                    { "remoteModel", remoteModel },
+                    { "remoteCtxSize", remoteCtxSize },
                     { "llamaPort", JsonHelper.GetInt(cfg, "llamaPort", 8088) },
                     { "exposeLocalApi", JsonHelper.GetBool(cfg, "exposeLocalApi", false) },
+                    { "exposeLanApi", JsonHelper.GetBool(cfg, "exposeLanApi", false) },
+                    { "lanIp", SystemAndFiles.GetLocalLanIpv4() },
                     { "llamaDir", llamaDir },
                     { "llamaInstalled", llamaInstalled },
-                    { "modelPath", JsonHelper.GetStr(cfg, "modelPath") },
-                    { "loadedModelPath", loadedModelPath },
-                    { "modelAlias", JsonHelper.GetStr(cfg, "modelAlias", "local-model") },
+                    { "basaltDir", basaltDir },
+                    { "basaltExeFound", basaltExeFound },
+                    { "basaltVenvReady", basaltVenvReady },
+                    { "basaltInstalled", basaltInstalled },
+                    { "engineInstalled", engineInstalled },
+                    { "modelPath", modelPath },
+                    { "loadedModelPath", isRemote ? "" : loadedModelPath },
+                    { "modelAlias", effAlias },
                     { "modelsRoot", JsonHelper.GetStr(cfg, "modelsRoot") },
-                    { "ctxSize", JsonHelper.GetInt(cfg, "ctxSize", 65536) },
+                    { "ctxSize", isRemote ? remoteCtxSize : JsonHelper.GetInt(cfg, "ctxSize", 65536) },
                     { "enableMtp", JsonHelper.GetBool(cfg, "enableMtp", true) },
                     { "enableVision", enableVision },
-                    { "loadElapsedSec", loadElapsedSec },
-                    { "idleSec", idleSec },
+                    { "loadElapsedSec", isRemote ? null : loadElapsedSec },
+                    { "idleSec", isRemote ? null : idleSec },
                     { "idleSleepMinutes", JsonHelper.GetInt(cfg, "idleSleepMinutes", 10) }
                 };
             }
@@ -397,9 +461,12 @@ namespace LlamaPulseNative
         private static readonly HashSet<string> BlockedExtraArgFlags = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "--host", "--port", "--api-key", "--api-key-file", "-m", "--model", "--mmproj",
+            "--model-url", "-mu", "--mmproj-url", "--lora", "--lora-scaled",
+            "--control-vector", "--control-vector-scaled",
             "--rpc", "--path", "--ssl-key-file", "--ssl-cert-file",
             "--log-file", "-lf", "--slot-save-path", "--grammar-file", "--chat-template-file",
-            "-hf", "--hf-repo", "--hf-file", "--hf-token"
+            "-hf", "--hf-repo", "--hf-file", "--hf-token",
+            "--config", "--web-host", "--web-port", "--media-path", "--models-dir", "--models-preset"
         };
 
         public static List<string> FindBlockedExtraArgs(string raw)
@@ -520,6 +587,50 @@ namespace LlamaPulseNative
             return sessionApiKey;
         }
 
+        private List<string> BuildBasaltArgs(Dictionary<string, object> cfg, string kvOverride, string visionOverride, string apiKeyOverride)
+        {
+            var args = new List<string>
+            {
+                "serve",
+                JsonHelper.GetStr(cfg, "modelPath"),
+                "--alias", JsonHelper.GetStr(cfg, "modelAlias", "local-model"),
+                "--gpu", "0",
+                "--max-context", JsonHelper.GetInt(cfg, "ctxSize", 131072).ToString(CultureInfo.InvariantCulture),
+                "--health-loading", "503",
+                "--fit-max-tokens"
+            };
+            if (!string.IsNullOrEmpty(kvOverride))
+            {
+                args.Add("--kv");
+                args.Add(kvOverride);
+            }
+            if (!string.IsNullOrEmpty(visionOverride))
+            {
+                args.Add("--vision");
+                args.Add(visionOverride);
+            }
+            int specTokens = JsonHelper.GetInt(cfg, "basaltSpecTokens", -1);
+            if (specTokens >= 0)
+            {
+                args.Add("--spec");
+                args.Add(specTokens.ToString(CultureInfo.InvariantCulture));
+            }
+            string extraArgs = JsonHelper.GetStr(cfg, "extraArgs");
+            if (!string.IsNullOrWhiteSpace(extraArgs))
+            {
+                args.AddRange(StripBlockedExtraArgs(SplitExtraArgs(extraArgs)));
+            }
+            string effectiveKey = !string.IsNullOrEmpty(apiKeyOverride) ? apiKeyOverride : LlamaApiKey;
+            bool lanBind = JsonHelper.GetBool(cfg, "exposeLocalApi", false) && JsonHelper.GetBool(cfg, "exposeLanApi", false);
+            args.AddRange(new[]
+            {
+                "--api-key", effectiveKey,
+                "--host", lanBind ? "0.0.0.0" : "127.0.0.1",
+                "--port", JsonHelper.GetInt(cfg, "llamaPort", 8088).ToString(CultureInfo.InvariantCulture)
+            });
+            return args;
+        }
+
         private List<string> BuildLlamaArgs(Dictionary<string, object> cfg, bool enableMtp, bool flashAttn, string cacheTypeV, string apiKeyOverride, bool enableVision)
         {
             var samp = JsonHelper.GetDict(cfg, "sampling");
@@ -625,10 +736,11 @@ namespace LlamaPulseNative
 
             // Security order defense: always bind host/port/api-key last so nothing can override them
             string effectiveKey = !string.IsNullOrEmpty(apiKeyOverride) ? apiKeyOverride : LlamaApiKey;
+            bool lanBind = JsonHelper.GetBool(cfg, "exposeLocalApi", false) && JsonHelper.GetBool(cfg, "exposeLanApi", false);
             args.AddRange(new[]
             {
                 "--api-key", effectiveKey,
-                "--host", "127.0.0.1",
+                "--host", lanBind ? "0.0.0.0" : "127.0.0.1",
                 "--port", JsonHelper.GetInt(cfg, "llamaPort", 8088).ToString(CultureInfo.InvariantCulture)
             });
             return args;
@@ -642,9 +754,13 @@ namespace LlamaPulseNative
             public string Error;
         }
 
-        public Task<bool> StartEngineAsync()
+        public Task<bool> StartEngineAsync(bool allowInRemoteMode = false)
         {
             var cfg = store.GetConfigSnapshot();
+            if (!allowInRemoteMode && string.Equals(JsonHelper.GetStr(cfg, "engineMode", "local"), "remote", StringComparison.OrdinalIgnoreCase))
+            {
+                return Task.FromResult(false);
+            }
             string wantModel = JsonHelper.GetStr(cfg, "modelPath");
             lock (stateLock)
             {
@@ -653,30 +769,32 @@ namespace LlamaPulseNative
                 {
                     return Task.FromResult(true);
                 }
-                if (startTask != null && !startTask.IsCompleted)
+                if (startTask != null && !startTask.IsCompleted && (startCts == null || !startCts.IsCancellationRequested))
                 {
                     return startTask;
                 }
-                startTask = StartEngineCoreAsync();
+                var myCts = new CancellationTokenSource();
+                var prevTask = startTask;
+                startCts = myCts;
+                startTask = StartEngineCoreAsync(myCts, prevTask);
                 return startTask;
             }
         }
 
-        private async Task<bool> StartEngineCoreAsync()
+        private async Task<bool> StartEngineCoreAsync(CancellationTokenSource myCts, Task<bool> prevTask)
         {
             try
             {
-                var cfg = store.GetConfigSnapshot();
-                string llamaDir = JsonHelper.GetStr(cfg, "llamaDir");
-                string exePath = Path.Combine(llamaDir, "llama-server.exe");
-                string modelPath = JsonHelper.GetStr(cfg, "modelPath");
-
-                if (!File.Exists(exePath))
+                if (prevTask != null && !prevTask.IsCompleted)
                 {
-                    string msg = "未找到 llama-server.exe: " + exePath;
-                    SetEngineState("error", msg);
-                    throw new Exception(msg);
+                    try { await Task.WhenAny(prevTask, Task.Delay(3000)).ConfigureAwait(false); } catch { }
                 }
+                if (myCts.IsCancellationRequested) return false;
+
+                var cfg = store.GetConfigSnapshot();
+                string modelPath = JsonHelper.GetStr(cfg, "modelPath");
+                bool useBasalt = IsBasaltModelPath(modelPath);
+
                 if (string.IsNullOrEmpty(modelPath) || !File.Exists(modelPath))
                 {
                     string msg = "未找到模型文件: " + modelPath;
@@ -684,10 +802,40 @@ namespace LlamaPulseNative
                     throw new Exception(msg);
                 }
 
+                if (useBasalt)
+                {
+                    string basaltDir = JsonHelper.GetStr(cfg, "basaltDir");
+                    string basaltExe = ResolveBasaltExe(basaltDir);
+                    if (string.IsNullOrEmpty(basaltExe))
+                    {
+                        string msg = "未找到 basalt.exe：请在「设置 → 模型与引擎」中一键下载 Basalt 引擎，或选择已有安装目录。";
+                        SetEngineState("error", msg);
+                        throw new Exception(msg);
+                    }
+                    if (!IsBasaltVenvReady(basaltDir))
+                    {
+                        string msg = "Basalt 目录缺少 Python 运行环境 (.venv)：请在「设置 → 模型与引擎」中重新点击一键安装 Basalt。";
+                        SetEngineState("error", msg);
+                        throw new Exception(msg);
+                    }
+                }
+                else
+                {
+                    string llamaDir = JsonHelper.GetStr(cfg, "llamaDir");
+                    string exePath = Path.Combine(llamaDir, "llama-server.exe");
+                    if (!File.Exists(exePath))
+                    {
+                        string msg = "未找到 llama-server.exe: " + exePath;
+                        SetEngineState("error", msg);
+                        throw new Exception(msg);
+                    }
+                }
+
                 if (llamaProc != null)
                 {
-                    await StopEngineAsync("restart", false).ConfigureAwait(false);
+                    await StopEngineAsync("restart", false, false).ConfigureAwait(false);
                 }
+                if (myCts.IsCancellationRequested) return false;
 
                 lock (stateLock)
                 {
@@ -696,14 +844,43 @@ namespace LlamaPulseNative
                 }
                 SetEngineState("loading");
 
+                AttemptResult attempt;
+                if (useBasalt)
+                {
+                    string baseKv = JsonHelper.GetStr(cfg, "basaltKvType", "int8").Trim().ToLowerInvariant();
+                    string baseVis = JsonHelper.GetStr(cfg, "basaltVisionMode", "dynamic").Trim().ToLowerInvariant();
+                    attempt = await TrySpawnBasaltAndWaitAsync(cfg, baseKv, baseVis, "", myCts.Token).ConfigureAwait(false);
+                    if (!attempt.Ok && attempt.EarlyExit && State == "loading" && !myCts.IsCancellationRequested)
+                    {
+                        string errLow = (attempt.Error ?? "").ToLowerInvariant();
+                        if (!string.Equals(baseVis, "off", StringComparison.OrdinalIgnoreCase) &&
+                            (errLow.Contains("vision") || errLow.Contains("projector") || errLow.Contains("video") || errLow.Contains("pillow")))
+                        {
+                            PushLog("[LlamaPulse] Basalt 视觉模块启动失败，自动降级为 --vision off 重试...", "stderr");
+                            baseVis = "off";
+                            attempt = await TrySpawnBasaltAndWaitAsync(cfg, baseKv, "off", "降级: 关闭视觉模块", myCts.Token).ConfigureAwait(false);
+                        }
+                        if (!attempt.Ok && attempt.EarlyExit && State == "loading" && !myCts.IsCancellationRequested && !string.IsNullOrEmpty(baseKv))
+                        {
+                            PushLog("[LlamaPulse] Basalt 指定 --kv 失败，自动回退为模型默认 KV 精度重试...", "stderr");
+                            attempt = await TrySpawnBasaltAndWaitAsync(cfg, "", baseVis, "降级: 默认 KV", myCts.Token).ConfigureAwait(false);
+                        }
+                    }
+                    if (myCts.IsCancellationRequested) return false;
+                    if (attempt.Ok) return true;
+                    string bErr = !string.IsNullOrEmpty(attempt.Error) ? attempt.Error : "Basalt 引擎启动失败";
+                    SetEngineState("error", bErr);
+                    throw new Exception(bErr);
+                }
+
                 bool baseMtp = JsonHelper.GetBool(cfg, "enableMtp", true);
                 bool baseFa = JsonHelper.GetBool(cfg, "flashAttn", true);
                 string baseCacheV = JsonHelper.GetStr(cfg, "cacheTypeV", "q8_0");
                 string mmprojPath = JsonHelper.GetStr(cfg, "mmprojPath");
                 bool curVision = JsonHelper.GetBool(cfg, "enableVision", true) && !string.IsNullOrEmpty(mmprojPath) && File.Exists(mmprojPath);
 
-                var attempt = await TrySpawnAndWaitAsync(cfg, baseMtp, baseFa, baseCacheV, "", curVision).ConfigureAwait(false);
-                if (!attempt.Ok && attempt.EarlyExit && State == "loading")
+                attempt = await TrySpawnAndWaitAsync(cfg, baseMtp, baseFa, baseCacheV, "", curVision, myCts.Token).ConfigureAwait(false);
+                if (!attempt.Ok && attempt.EarlyExit && State == "loading" && !myCts.IsCancellationRequested)
                 {
                     string errLow = (attempt.Error ?? "").ToLowerInvariant();
                     bool isMmprojFailure = curVision && (errLow.Contains("multimodal") || errLow.Contains("mmproj") || errLow.Contains("clip") || errLow.Contains("projector"));
@@ -711,20 +888,21 @@ namespace LlamaPulseNative
                     {
                         PushLog("[LlamaPulse] 视觉投影文件 (mmproj) 加载失败（常见原因：当前 llama.cpp 引擎版本较旧暂不支持该新视觉架构，或显存不足），正在自动降级为纯文本模式启动；如需识图请在「设置 → 模型与引擎」中一键更新 llama.cpp 引擎", "stderr");
                         curVision = false;
-                        attempt = await TrySpawnAndWaitAsync(cfg, baseMtp, baseFa, baseCacheV, "降级: 纯文本模式 (跳过 mmproj)", false).ConfigureAwait(false);
+                        attempt = await TrySpawnAndWaitAsync(cfg, baseMtp, baseFa, baseCacheV, "降级: 纯文本模式 (跳过 mmproj)", false, myCts.Token).ConfigureAwait(false);
                     }
-                    if (!attempt.Ok && attempt.EarlyExit && State == "loading" && baseMtp)
+                    if (!attempt.Ok && attempt.EarlyExit && State == "loading" && !myCts.IsCancellationRequested && baseMtp)
                     {
                         PushLog("[LlamaPulse] 完整参数启动失败，正在降级关闭 MTP 投机解码重试...", "stderr");
-                        attempt = await TrySpawnAndWaitAsync(cfg, false, baseFa, baseCacheV, "降级: 关闭 MTP", curVision).ConfigureAwait(false);
+                        attempt = await TrySpawnAndWaitAsync(cfg, false, baseFa, baseCacheV, "降级: 关闭 MTP", curVision, myCts.Token).ConfigureAwait(false);
                     }
-                    if (!attempt.Ok && attempt.EarlyExit && State == "loading" && !string.Equals(baseCacheV, "f16", StringComparison.OrdinalIgnoreCase))
+                    if (!attempt.Ok && attempt.EarlyExit && State == "loading" && !myCts.IsCancellationRequested && !string.Equals(baseCacheV, "f16", StringComparison.OrdinalIgnoreCase))
                     {
                         PushLog("[LlamaPulse] 正在降级 KV-V 精度至 f16 重试...", "stderr");
-                        attempt = await TrySpawnAndWaitAsync(cfg, false, baseFa, "f16", "降级: KV-V f16", curVision).ConfigureAwait(false);
+                        attempt = await TrySpawnAndWaitAsync(cfg, false, baseFa, "f16", "降级: KV-V f16", curVision, myCts.Token).ConfigureAwait(false);
                     }
                 }
 
+                if (myCts.IsCancellationRequested) return false;
                 if (attempt.Ok) return true;
                 string err = !string.IsNullOrEmpty(attempt.Error) ? attempt.Error : "引擎启动失败";
                 SetEngineState("error", err);
@@ -732,11 +910,197 @@ namespace LlamaPulseNative
             }
             finally
             {
-                lock (stateLock) startTask = null;
+                lock (stateLock)
+                {
+                    if (ReferenceEquals(startCts, myCts))
+                    {
+                        startCts = null;
+                        startTask = null;
+                    }
+                }
+                try { myCts.Dispose(); } catch { }
             }
         }
 
-        private async Task<AttemptResult> TrySpawnAndWaitAsync(Dictionary<string, object> cfg, bool enableMtp, bool flashAttn, string cacheTypeV, string label, bool enableVision)
+        private async Task<AttemptResult> TrySpawnBasaltAndWaitAsync(Dictionary<string, object> cfg, string kvOverride, string visionOverride, string label, CancellationToken startToken)
+        {
+            string basaltDir = JsonHelper.GetStr(cfg, "basaltDir");
+            string llamaDir = JsonHelper.GetStr(cfg, "llamaDir");
+            string exePath = ResolveBasaltExe(basaltDir);
+            string modelPath = JsonHelper.GetStr(cfg, "modelPath");
+            string modelAlias = JsonHelper.GetStr(cfg, "modelAlias", "local-model");
+            int llamaPort = JsonHelper.GetInt(cfg, "llamaPort", 8088);
+
+            string desiredKey = ResolveDesiredApiKey(cfg);
+            lock (stateLock) activeApiKey = desiredKey;
+            var args = BuildBasaltArgs(cfg, kvOverride, visionOverride, desiredKey);
+            var masked = new List<string>(args.Count);
+            for (int i = 0; i < args.Count; i++)
+            {
+                if (i > 0 && args[i - 1] == "--api-key") masked.Add("***");
+                else masked.Add(QuoteArg(args[i]));
+            }
+            PushLog(string.Format("[LlamaPulse] 启动 Basalt 引擎{0}: basalt.exe {1}", string.IsNullOrEmpty(label) ? "" : " (" + label + ")", string.Join(" ", masked)), "stdout");
+
+            var argStrBuilder = new StringBuilder();
+            for (int i = 0; i < args.Count; i++)
+            {
+                if (i > 0) argStrBuilder.Append(' ');
+                argStrBuilder.Append(QuoteArg(args[i]));
+            }
+
+            var psi = new ProcessStartInfo
+            {
+                FileName = exePath,
+                Arguments = argStrBuilder.ToString(),
+                WorkingDirectory = basaltDir,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8,
+                CreateNoWindow = true,
+                WindowStyle = ProcessWindowStyle.Hidden
+            };
+
+            // Help Basalt locate bundled / llama.cpp CUDA 13 cuBLAS DLLs automatically
+            var extraPaths = new List<string>();
+            if (!string.IsNullOrEmpty(basaltDir))
+            {
+                extraPaths.Add(Path.Combine(basaltDir, "bin"));
+                extraPaths.Add(basaltDir);
+            }
+            if (!string.IsNullOrEmpty(llamaDir) && File.Exists(Path.Combine(llamaDir, "cublas64_13.dll")))
+            {
+                extraPaths.Add(llamaDir);
+            }
+            if (extraPaths.Count > 0)
+            {
+                string curPath = psi.EnvironmentVariables.ContainsKey("PATH") ? psi.EnvironmentVariables["PATH"] : Environment.GetEnvironmentVariable("PATH") ?? "";
+                psi.EnvironmentVariables["PATH"] = string.Join(";", extraPaths.ToArray()) + ";" + curPath;
+            }
+
+            return await SpawnAndWaitProcessAsync(psi, modelPath, modelAlias, llamaPort, "Basalt", 150000, startToken).ConfigureAwait(false);
+        }
+
+        private async Task<AttemptResult> SpawnAndWaitProcessAsync(ProcessStartInfo psi, string modelPath, string modelAlias, int llamaPort, string engineLabel, int timeoutMs, CancellationToken startToken)
+        {
+            var child = new Process();
+            child.StartInfo = psi;
+            child.EnableRaisingEvents = true;
+
+            string earlyExitMsg = "";
+            child.OutputDataReceived += (s, e) => { if (!string.IsNullOrEmpty(e.Data)) PushLog(e.Data, "stdout"); };
+            child.ErrorDataReceived += (s, e) => { if (!string.IsNullOrEmpty(e.Data)) PushLog(e.Data, "stderr"); };
+            child.Exited += (s, e) =>
+            {
+                bool crashedWhileRunning = false;
+                bool ownsProc = false;
+                string crashMsg = "";
+                lock (stateLock)
+                {
+                    if (llamaProc == child)
+                    {
+                        ownsProc = true;
+                        llamaProc = null;
+                        loadedModelPath = "";
+                        int code = 0;
+                        try { code = child.ExitCode; } catch { }
+                        if (engineState == "running")
+                        {
+                            crashedWhileRunning = true;
+                            crashMsg = engineLabel + " 意外退出 (code=" + code + ")";
+                        }
+                        else
+                        {
+                            earlyExitMsg = engineLabel + " 进程退出 (code=" + code + ")";
+                        }
+                    }
+                }
+                if (crashedWhileRunning)
+                {
+                    string tail = GetRecentErrorTail(3);
+                    string fullMsg = string.IsNullOrEmpty(tail) ? crashMsg : (crashMsg + "：" + tail);
+                    PushLog("[LlamaPulse] " + fullMsg + "，发送消息时将自动重新加载", "error");
+                    SetEngineState("error", fullMsg);
+                }
+                if (ownsProc)
+                {
+                    try { child.Dispose(); } catch { }
+                }
+            };
+
+            if (!child.Start())
+            {
+                try { child.Dispose(); } catch { }
+                return new AttemptResult { Ok = false, EarlyExit = true, Error = "无法创建 " + engineLabel + " 进程" };
+            }
+
+            jobManager.Assign(child);
+            lock (stateLock) llamaProc = child;
+            child.BeginOutputReadLine();
+            child.BeginErrorReadLine();
+
+            string healthUrl = "http://127.0.0.1:" + llamaPort + "/health";
+            var sw = Stopwatch.StartNew();
+
+            while (sw.ElapsedMilliseconds < timeoutMs)
+            {
+                if (startToken.IsCancellationRequested)
+                {
+                    return new AttemptResult { Ok = false, EarlyExit = false, Error = "" };
+                }
+                lock (stateLock)
+                {
+                    if (llamaProc == null || llamaProc != child)
+                    {
+                        string baseErr = !string.IsNullOrEmpty(earlyExitMsg) ? earlyExitMsg : (!string.IsNullOrEmpty(engineError) ? engineError : "引擎启动意外中断");
+                        string tail = GetRecentErrorTail(3);
+                        string fullErr = string.IsNullOrEmpty(tail) ? baseErr : (baseErr + "：" + tail);
+                        return new AttemptResult { Ok = false, EarlyExit = true, Error = fullErr };
+                    }
+                }
+
+                try
+                {
+                    string body = await HttpGetStringWithAuthAsync(healthUrl, 1200).ConfigureAwait(false);
+                    var d = JsonHelper.DeserializeDict(body);
+                    bool ready = d != null && (JsonHelper.GetStr(d, "status") == "ok" || JsonHelper.GetBool(d, "loaded", false));
+                    if (ready && !startToken.IsCancellationRequested)
+                    {
+                        long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                        double sec;
+                        lock (stateLock)
+                        {
+                            lastActiveMs = now;
+                            loadedModelPath = modelPath;
+                            sec = Math.Round((now - loadStartMs) / 100.0) / 10.0;
+                        }
+                        PushLog(string.Format("[LlamaPulse] {0} 引擎就绪！耗时 {1:F1} 秒 (模型: {2}, 端口 {3})", engineLabel, sec, modelAlias, llamaPort), "stdout");
+                        SetEngineState("running");
+                        return new AttemptResult { Ok = true };
+                    }
+                }
+                catch { }
+
+                if (startToken.IsCancellationRequested)
+                {
+                    return new AttemptResult { Ok = false, EarlyExit = false, Error = "" };
+                }
+                broadcastFn("engine", GetEngineStatus());
+                try { await Task.Delay(500, startToken).ConfigureAwait(false); }
+                catch (OperationCanceledException) { return new AttemptResult { Ok = false, EarlyExit = false, Error = "" }; }
+            }
+
+            await StopEngineAsync("timeout", false, false).ConfigureAwait(false);
+            string timeoutTail = GetRecentErrorTail(3);
+            string timeoutErr = string.IsNullOrEmpty(timeoutTail)
+                ? string.Format("{0} 引擎启动超时 (超过 {1} 秒)", engineLabel, timeoutMs / 1000)
+                : string.Format("{0} 引擎启动超时 (超过 {1} 秒)：{2}", engineLabel, timeoutMs / 1000, timeoutTail);
+            return new AttemptResult { Ok = false, TimedOut = true, Error = timeoutErr };
+        }
+
+        private async Task<AttemptResult> TrySpawnAndWaitAsync(Dictionary<string, object> cfg, bool enableMtp, bool flashAttn, string cacheTypeV, string label, bool enableVision, CancellationToken startToken)
         {
             string llamaDir = JsonHelper.GetStr(cfg, "llamaDir");
             string exePath = Path.Combine(llamaDir, "llama-server.exe");
@@ -776,122 +1140,27 @@ namespace LlamaPulseNative
                 WindowStyle = ProcessWindowStyle.Hidden
             };
 
-            var child = new Process();
-            child.StartInfo = psi;
-            child.EnableRaisingEvents = true;
-
-            string earlyExitMsg = "";
-            child.OutputDataReceived += (s, e) => { if (!string.IsNullOrEmpty(e.Data)) PushLog(e.Data, "stdout"); };
-            child.ErrorDataReceived += (s, e) => { if (!string.IsNullOrEmpty(e.Data)) PushLog(e.Data, "stderr"); };
-            child.Exited += (s, e) =>
-            {
-                bool crashedWhileRunning = false;
-                string crashMsg = "";
-                lock (stateLock)
-                {
-                    if (llamaProc == child)
-                    {
-                        llamaProc = null;
-                        loadedModelPath = "";
-                        int code = 0;
-                        try { code = child.ExitCode; } catch { }
-                        if (engineState == "running")
-                        {
-                            crashedWhileRunning = true;
-                            crashMsg = "引擎意外退出 (code=" + code + ")";
-                        }
-                        else
-                        {
-                            earlyExitMsg = "引擎进程退出 (code=" + code + ")";
-                        }
-                    }
-                }
-                if (crashedWhileRunning)
-                {
-                    string tail = GetRecentErrorTail(3);
-                    string fullMsg = string.IsNullOrEmpty(tail) ? crashMsg : (crashMsg + "：" + tail);
-                    PushLog("[LlamaPulse] " + fullMsg + "，发送消息时将自动重新加载", "error");
-                    SetEngineState("error", fullMsg);
-                }
-            };
-
-            if (!child.Start())
-            {
-                return new AttemptResult { Ok = false, EarlyExit = true, Error = "无法创建 llama-server.exe 进程" };
-            }
-
-            jobManager.Assign(child);
-            lock (stateLock) llamaProc = child;
-            child.BeginOutputReadLine();
-            child.BeginErrorReadLine();
-
-            string healthUrl = "http://127.0.0.1:" + llamaPort + "/health";
-            var sw = Stopwatch.StartNew();
-            const int timeoutMs = 90000;
-
-            while (sw.ElapsedMilliseconds < timeoutMs)
-            {
-                lock (stateLock)
-                {
-                    if (llamaProc == null || llamaProc != child)
-                    {
-                        string baseErr = !string.IsNullOrEmpty(earlyExitMsg) ? earlyExitMsg : (!string.IsNullOrEmpty(engineError) ? engineError : "引擎启动意外中断");
-                        string tail = GetRecentErrorTail(3);
-                        string fullErr = string.IsNullOrEmpty(tail) ? baseErr : (baseErr + "：" + tail);
-                        return new AttemptResult
-                        {
-                            Ok = false,
-                            EarlyExit = true,
-                            Error = fullErr
-                        };
-                    }
-                }
-
-                try
-                {
-                    string body = await HttpGetStringWithAuthAsync(healthUrl, 1200).ConfigureAwait(false);
-                    var d = JsonHelper.DeserializeDict(body);
-                    if (d != null && JsonHelper.GetStr(d, "status") == "ok")
-                    {
-                        long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                        double sec;
-                        lock (stateLock)
-                        {
-                            lastActiveMs = now;
-                            loadedModelPath = modelPath;
-                            sec = Math.Round((now - loadStartMs) / 100.0) / 10.0;
-                        }
-                        PushLog(string.Format("[LlamaPulse] 引擎就绪！耗时 {0:F1} 秒 (模型: {1}, 端口 {2})", sec, modelAlias, llamaPort), "stdout");
-                        SetEngineState("running");
-                        return new AttemptResult { Ok = true };
-                    }
-                }
-                catch { }
-
-                broadcastFn("engine", GetEngineStatus());
-                await Task.Delay(500).ConfigureAwait(false);
-            }
-
-            await StopEngineAsync("timeout", false).ConfigureAwait(false);
-            string timeoutTail = GetRecentErrorTail(3);
-            string timeoutErr = string.IsNullOrEmpty(timeoutTail)
-                ? "引擎启动超时 (超过 90 秒)"
-                : ("引擎启动超时 (超过 90 秒)：" + timeoutTail);
-            return new AttemptResult { Ok = false, TimedOut = true, Error = timeoutErr };
+            return await SpawnAndWaitProcessAsync(psi, modelPath, modelAlias, llamaPort, "llama-server", 90000, startToken).ConfigureAwait(false);
         }
 
-        public async Task StopEngineAsync(string reason = "manual", bool abortActiveChat = true)
+        public async Task StopEngineAsync(string reason = "manual", bool abortActiveChat = true, bool cancelPendingStart = true)
         {
             if (abortActiveChat)
             {
                 AbortActiveChat();
             }
+            CancellationTokenSource pendingStartCts = null;
             Process proc;
             lock (stateLock)
             {
+                if (cancelPendingStart) pendingStartCts = startCts;
                 proc = llamaProc;
                 llamaProc = null;
                 loadedModelPath = "";
+            }
+            if (pendingStartCts != null)
+            {
+                try { pendingStartCts.Cancel(); } catch { }
             }
 
             string targetState = reason == "idle" ? "sleeping" : "stopped";
@@ -914,12 +1183,14 @@ namespace LlamaPulseNative
                     {
                         if (!proc.HasExited)
                         {
-                            var kp = Process.Start(new ProcessStartInfo("taskkill", "/PID " + proc.Id + " /T /F")
+                            using (var kp = Process.Start(new ProcessStartInfo("taskkill", "/PID " + proc.Id + " /T /F")
                             {
                                 CreateNoWindow = true,
                                 UseShellExecute = false
-                            });
-                            if (kp != null) kp.WaitForExit(2000);
+                            }))
+                            {
+                                if (kp != null) kp.WaitForExit(2000);
+                            }
                             if (!proc.HasExited)
                             {
                                 try { proc.Kill(); } catch { }

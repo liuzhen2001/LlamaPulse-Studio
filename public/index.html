@@ -112,6 +112,10 @@
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
             <span>模型中心</span>
           </button>
+          <button id="btnCompareNav" class="sidebar-nav-btn">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="4" width="7" height="16" rx="1.5"/><rect x="14" y="4" width="7" height="16" rx="1.5"/></svg>
+            <span>模型对比</span>
+          </button>
         </div>
 
         <div class="sidebar-section-label">历史对话</div>
@@ -282,6 +286,22 @@
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
                   <span>联网</span>
                 </button>
+
+                <!-- Prompt Preset Quick Switcher -->
+                <div class="ag-preset-dropdown" id="promptPresetDropdown">
+                  <button type="button" id="btnPresetTrigger" class="ag-pill-toggle ag-preset-pill" title="快速切换角色与系统提示词预设">
+                    <svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+                    <span id="presetTriggerLabel">角色</span>
+                    <svg class="ag-chevron" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="6 9 12 15 18 9"/></svg>
+                  </button>
+                  <div class="ag-think-popover ag-preset-popover hidden" id="presetPopover">
+                    <div class="ag-popover-header"><span>角色与提示词预设</span></div>
+                    <div class="ag-preset-list" id="presetPopoverList"></div>
+                    <div class="ag-popover-footer">
+                      <button type="button" id="btnPopoverManagePresets" class="ag-popover-settings">⚙ 管理预设...</button>
+                    </div>
+                  </div>
+                </div>
               </div>
 
               <div class="composer-right-controls">
@@ -490,11 +510,12 @@
                   <option value="hf-mirror">HF-Mirror (国内镜像直连)</option>
                   <option value="huggingface">Hugging Face (国际 / 代理)</option>
                 </select>
-                <input type="text" id="inpHubQuery" class="s-input mh-query-input" placeholder="搜索 GGUF 模型或仓库，如 Qwen4、Gemma-4、DeepSeek..." />
+                <input type="text" id="inpHubQuery" class="s-input mh-query-input" placeholder="搜索 GGUF / Basalt 模型或仓库，如 Qwen4、Gemma-4、DeepSeek..." />
                 <button type="button" id="btnHubSearch" class="btn-solid mh-search-btn">搜索模型</button>
               </div>
               <div class="mh-quick-row" id="mhQuickChips">
                 <span class="mh-quick-label">精选：</span>
+                <button type="button" class="mh-chip mh-chip-basalt" data-q="Basalt">⚡ Basalt NVFP4</button>
                 <button type="button" class="mh-chip" data-q="Qwen4-35B-A3B">Qwen4-35B-A3B</button>
                 <button type="button" class="mh-chip" data-q="gemma-4-26B-A4B">Gemma-4-26B-A4B</button>
                 <button type="button" class="mh-chip" data-q="Qwen3">Qwen3</button>
@@ -502,16 +523,24 @@
                 <button type="button" class="mh-chip" data-q="Llama-3.3">Llama-3.3</button>
                 <button type="button" class="mh-chip" data-q="GLM-4">GLM-4</button>
               </div>
+              <div class="hw-rec-banner hidden" id="mhHwRecommendBanner"></div>
             </div>
 
             <div class="mh-grid">
               <div class="mh-col mh-repo-col">
-                <div class="mh-col-head">
-                  <span>搜索结果</span>
-                  <span class="mini-tag" id="mhRepoCount">0</span>
+                <div class="mh-col-head mh-repo-head">
+                  <div class="mh-col-head-left">
+                    <span>搜索结果</span>
+                    <span class="mini-tag" id="mhRepoCount">0</span>
+                  </div>
+                  <div class="mh-fmt-filter" id="mhFormatFilter" role="tablist" aria-label="模型类型筛选">
+                    <button type="button" class="mh-fmt-btn active" data-mh-fmt="all">全部</button>
+                    <button type="button" class="mh-fmt-btn" data-mh-fmt="gguf">GGUF</button>
+                    <button type="button" class="mh-fmt-btn" data-mh-fmt="basalt">Basalt</button>
+                  </div>
                 </div>
                 <div class="mh-repo-list" id="mhRepoList">
-                  <div class="mh-empty">点击「搜索模型」或上方精选标签浏览最新 GGUF 模型</div>
+                  <div class="mh-empty">点击「搜索模型」或上方精选标签浏览最新 GGUF / Basalt 模型</div>
                 </div>
               </div>
               <div class="mh-col mh-detail-col">
@@ -554,6 +583,121 @@
                 </div>
               </div>
               <div class="mh-local-list" id="mhPartialList"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Arena Model Compare View (Single-GPU safe sequential A/B benchmark) -->
+      <section class="compare-view hidden" id="compareView">
+        <div class="cmp-scroll">
+          <div class="cmp-header">
+            <div>
+              <h2>⚖️ 模型对比实验室</h2>
+              <p class="cmp-sub">单卡安全顺序 A/B 实测：自动切换模型并记录输出速度、首字延迟、显存峰值与功耗差异（支持 GGUF vs Basalt NVFP4 / 远程节点）</p>
+            </div>
+            <button type="button" id="btnCmpBackToChat" class="btn-subtle">← 返回对话</button>
+          </div>
+
+          <div class="cmp-config-card">
+            <div class="cmp-model-row">
+              <div class="cmp-model-pick">
+                <div class="cmp-pick-head">
+                  <span class="cmp-slot-badge is-a">模型 A</span>
+                  <span class="mini-tag" id="cmpBadgeA">--</span>
+                </div>
+                <select id="selCmpModelA" class="s-select"></select>
+              </div>
+
+              <div class="cmp-vs-box">
+                <button type="button" id="btnCmpSwap" class="icon-btn cmp-swap-btn" title="互换模型 A 与模型 B">⇄</button>
+                <span class="cmp-vs-txt">VS</span>
+              </div>
+
+              <div class="cmp-model-pick">
+                <div class="cmp-pick-head">
+                  <span class="cmp-slot-badge is-b">模型 B</span>
+                  <span class="mini-tag" id="cmpBadgeB">--</span>
+                </div>
+                <select id="selCmpModelB" class="s-select"></select>
+              </div>
+
+              <div class="cmp-opts-col">
+                <div class="cmp-pick-head">
+                  <span class="cmp-slot-label">思考强度</span>
+                  <label class="s-toggle-inline cmp-cold-chk" title="禁用 KV 前缀缓存复用，确保两个模型都从冷启动状态公平测速">
+                    <input type="checkbox" id="chkCmpColdStart" checked />
+                    <span>公平冷测</span>
+                  </label>
+                </div>
+                <select id="selCmpThink" class="s-select cmp-think-sel">
+                  <option value="off">关闭</option>
+                  <option value="low">快速</option>
+                  <option value="medium" selected>标准</option>
+                  <option value="high">深度</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="cmp-quick-row">
+              <span class="mh-quick-label">快速测试题：</span>
+              <button type="button" class="mh-chip cmp-quick-chip" data-prompt="请用 Python 实现一个支持 LRU 淘汰机制且操作时间复杂度为 O(1) 的缓存类，附带简要思路说明与边界测试用例。">💻 算法代码</button>
+              <button type="button" class="mh-chip cmp-quick-chip" data-prompt="桌上有三个不透明盒子，分别贴着“全是红球”、“全是蓝球”、“一红一蓝”，但所有标签全都贴错了。最少摸几次能100%确定每个盒子里的球？请给出严格推导过程。">🧠 逻辑推理</button>
+              <button type="button" class="mh-chip cmp-quick-chip" data-prompt="请用克制、专业且有画面感的语言，写一段 200 字左右的产品发布开场白，介绍一款面向开发者的本地 GPU 大模型性能仪表盘工具。">✍️ 中文写作</button>
+              <button type="button" class="mh-chip cmp-quick-chip" data-prompt="请分点对比 MoE（混合专家）模型与 Dense（稠密）模型在显存占用、推理速度、长上下文扩展和微调成本上的核心差异，最后给出一句选型建议。">📊 技术总结</button>
+            </div>
+          </div>
+
+          <div class="cmp-summary-card hidden" id="cmpSummaryCard">
+            <div class="cmp-summary-top">
+              <div class="cmp-summary-headline" id="cmpSummaryHeadline">对比完成</div>
+              <button type="button" id="btnCmpCopyReport" class="btn-subtle">📊 生成对比报告卡</button>
+            </div>
+            <div class="cmp-delta-grid" id="cmpDeltaGrid"></div>
+          </div>
+
+          <div class="cmp-grid" id="cmpGrid">
+            <div class="cmp-pane" id="cmpPaneA">
+              <div class="cmp-pane-head">
+                <div class="cmp-pane-title-wrap">
+                  <span class="cmp-slot-dot is-a"></span>
+                  <strong id="cmpTitleA">模型 A</strong>
+                  <span class="mini-tag" id="cmpFmtA">--</span>
+                </div>
+                <span class="cmp-pane-status" id="cmpStatusA">待命</span>
+              </div>
+              <div class="cmp-pane-body md-content" id="cmpBodyA">
+                <div class="mh-empty">选择两个模型并在下方输入同一道题目，开始并排实测对比</div>
+              </div>
+              <div class="cmp-pane-tele" id="cmpTeleA"></div>
+            </div>
+
+            <div class="cmp-col-resizer" id="cmpColResizer" title="左右拖动调整模型 A / B 展示宽度（双击恢复 50/50）" role="separator" aria-orientation="vertical"></div>
+
+            <div class="cmp-pane" id="cmpPaneB">
+              <div class="cmp-pane-head">
+                <div class="cmp-pane-title-wrap">
+                  <span class="cmp-slot-dot is-b"></span>
+                  <strong id="cmpTitleB">模型 B</strong>
+                  <span class="mini-tag" id="cmpFmtB">--</span>
+                </div>
+                <span class="cmp-pane-status" id="cmpStatusB">待命</span>
+              </div>
+              <div class="cmp-pane-body md-content" id="cmpBodyB">
+                <div class="mh-empty">支持同一模型的不同量化对比，也支持 GGUF vs Basalt NVFP4 极速对比</div>
+              </div>
+              <div class="cmp-pane-tele" id="cmpTeleB"></div>
+            </div>
+          </div>
+
+          <div class="cmp-row-resizer" id="cmpRowResizer" title="上下拖动调整对比区高度（双击恢复自适应满屏）" role="separator" aria-orientation="horizontal"></div>
+
+          <div class="cmp-composer-bar">
+            <textarea id="inpCmpPrompt" class="cmp-prompt-input" rows="2" placeholder="输入同一道测试 Prompt，同时对比模型 A 与模型 B（Ctrl+Enter 快速开始）..."></textarea>
+            <div class="cmp-composer-actions">
+              <button type="button" id="btnCmpClear" class="btn-subtle">清空</button>
+              <button type="button" id="btnCmpStop" class="btn-subtle btn-danger-ghost hidden">■ 停止</button>
+              <button type="button" id="btnCmpRun" class="btn-solid">▶ 开始对比</button>
             </div>
           </div>
         </div>
@@ -642,9 +786,16 @@
               <div class="breakdown-sub" id="tOutSplitText">思考: 0 tok · 正文: 0 tok · 图复用: --</div>
             </div>
 
+            <div class="tele-energy-row hidden" id="tEnergyRow">
+              <span id="tEnergyText">本轮耗电 0.00 Wh · ≈ ¥0.0000</span>
+              <span class="muted-num" id="tPeakHwText">峰值 --</span>
+            </div>
+
             <div class="tele-export-row">
               <span>导出本会话遥测</span>
               <div class="tele-export-btns">
+                <button type="button" id="btnOpenReportCard" class="link-btn" title="生成可一键复制/保存的测速报告卡 PNG 图片">📸 报告卡</button>
+                <span class="tele-sep">·</span>
                 <button type="button" id="btnExportTeleCsv" class="link-btn" title="导出当前对话各轮 tok/s、TTFT、KV 命中率、MTP 数据为 CSV">CSV</button>
                 <span class="tele-sep">·</span>
                 <button type="button" id="btnExportTeleJson" class="link-btn" title="导出当前对话完整遥测 JSON（含硬件与汇总均值）">JSON</button>
@@ -658,7 +809,8 @@
               <span>吞吐速度曲线 (tok/s)</span>
               <span class="accent-num" id="latestSpeedBadge">-- tok/s</span>
             </div>
-            <canvas id="speedChart" width="316" height="80" class="spark-canvas"></canvas>
+            <canvas id="speedChart" width="316" height="86" class="spark-canvas"></canvas>
+            <div class="chart-hover-readout" id="speedHoverReadout">最近 60 轮 · 悬停曲线查看明细</div>
             <div class="chart-legend">
               <span><i class="dot dot-emerald"></i>生成 (tok/s)</span>
               <span><i class="dot dot-indigo"></i>预填充 (tok/s)</span>
@@ -670,10 +822,12 @@
               <span id="gpuChartTitle">GPU 显存与功耗实时监控</span>
               <span class="muted-num" id="latestPowerBadge">-- W</span>
             </div>
-            <canvas id="gpuChart" width="316" height="80" class="spark-canvas"></canvas>
+            <canvas id="gpuChart" width="316" height="86" class="spark-canvas"></canvas>
+            <div class="chart-hover-readout" id="gpuHoverReadout">最近 5 分钟环形缓存 · 悬停查看读数</div>
             <div class="chart-legend">
               <span><i class="dot dot-indigo"></i>显存 (%)</span>
               <span id="gpuPowerLegend"><i class="dot dot-amber"></i>功耗 (%)</span>
+              <span id="gpuTempLegend"><i class="dot dot-rose"></i>温度 (°C)</span>
             </div>
           </div>
 
@@ -748,6 +902,50 @@
 
         <!-- Pane 1: Models & Engine Setup -->
         <div class="s-pane active" id="spane-models">
+          <div class="hw-rec-banner hidden" id="engineRecommendBanner"></div>
+          <div class="s-card">
+            <div class="s-label-row">
+              <span class="s-card-title" style="margin:0;">推理运行模式</span>
+              <span class="mini-tag" id="engineModeHintTag">本机 GPU</span>
+            </div>
+            <div class="eng-mode-seg" id="engineModeSeg" role="tablist">
+              <button type="button" class="eng-mode-btn active" data-eng-mode="local">🖥️ 本地引擎 (本机 GPU)</button>
+              <button type="button" class="eng-mode-btn" data-eng-mode="remote">🌐 远程引擎节点 (多机 / LAN)</button>
+            </div>
+          </div>
+
+          <div id="remoteEngineSettingsWrap" class="hidden">
+            <div class="s-card">
+              <div class="s-card-title">远程引擎节点配置（llama-server / Basalt / OpenAI 兼容）</div>
+              <p class="s-help-note">连接局域网另一台机器（如台式机）或远程服务器上运行的推理服务。开启后本机零显存占用，聊天与压缩摘要将直接转发至远程节点。</p>
+              <div class="s-group">
+                <label class="s-label">远程服务地址 (Base URL)</label>
+                <input type="text" id="inpRemoteBaseUrl" class="s-input s-mono" placeholder="http://192.168.1.100:8088/v1" />
+              </div>
+              <div class="s-group">
+                <label class="s-label">API Key（可选）</label>
+                <input type="password" id="inpRemoteApiKey" class="s-input s-mono" placeholder="若远程节点开启了密钥验证请填入" />
+              </div>
+              <div class="remote-test-row">
+                <button type="button" id="btnTestRemoteNode" class="btn-subtle">🔌 测试连接 & 拉取模型</button>
+                <span class="remote-test-status" id="remoteTestStatus"></span>
+              </div>
+              <div class="s-row-2" style="margin-top:8px;">
+                <div class="s-group">
+                  <label class="s-label">远程模型 ID</label>
+                  <input type="text" id="inpRemoteModel" class="s-input s-mono" list="remoteModelDatalist" placeholder="如 Qwen4-35B-A3B 或点击上方拉取" />
+                  <datalist id="remoteModelDatalist"></datalist>
+                  <select id="selRemoteModelPicker" class="s-select hidden" style="margin-top:6px;"></select>
+                </div>
+                <div class="s-group">
+                  <label class="s-label">上下文参考上限 (tokens)</label>
+                  <input type="number" id="numRemoteCtxSize" class="s-input" min="2048" step="1024" value="65536" />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div id="localEngineSettingsWrap">
           <div class="s-card">
             <div class="s-card-title">本地目录配置</div>
             <div class="s-group">
@@ -756,7 +954,7 @@
                 <span class="scan-summary" id="scanSummaryText">已识别 1 个可用模型</span>
               </div>
               <div class="input-with-btn">
-                <input type="text" id="inpModelsRoot" class="s-input" placeholder="例如 D:\LLM\models" title="放入 .gguf 模型及可选 mmproj 文件后会自动扫描识别" />
+                <input type="text" id="inpModelsRoot" class="s-input" placeholder="例如 D:\LLM\models" title="放入 .gguf / .basalt 模型及可选 mmproj 文件后会自动扫描识别" />
                 <button id="btnBrowseModelsDir" class="btn-subtle">浏览...</button>
               </div>
             </div>
@@ -767,8 +965,19 @@
                 <span class="scan-summary" id="llamaDirStatus">正在检测...</span>
               </div>
               <div class="input-with-btn">
-                <input type="text" id="inpLlamaDir" class="s-input" placeholder="D:\LLM\llama-cpp" title="包含 llama-server.exe 与运行库的目录" />
+                <input type="text" id="inpLlamaDir" class="s-input" placeholder="D:\LLM\llama-cpp" title="包含 llama-server.exe 与运行库的目录（运行 GGUF 模型）" />
                 <button type="button" id="btnBrowseLlamaDir" class="btn-subtle">浏览...</button>
+              </div>
+            </div>
+
+            <div class="s-group">
+              <div class="s-label-row">
+                <label class="s-label">Basalt 引擎目录（RTX 50 系 Blackwell · 原生 NVFP4）</label>
+                <span class="scan-summary" id="basaltDirStatus">正在检测...</span>
+              </div>
+              <div class="input-with-btn">
+                <input type="text" id="inpBasaltDir" class="s-input" placeholder="D:\LLM\basalt" title="包含 bin\basalt.exe 与 .venv 的目录（运行 .basalt 原生 NVFP4 模型包）" />
+                <button type="button" id="btnBrowseBasaltDir" class="btn-subtle">浏览...</button>
               </div>
             </div>
           </div>
@@ -777,10 +986,11 @@
             <div class="s-card-title">在线获取 / 更新引擎</div>
             <div class="engine-dl-row">
               <select id="selEngineBackend" class="s-select">
-                <option value="cuda13">NVIDIA CUDA 13.x (RTX 40/50 · 推荐)</option>
-                <option value="cuda12">NVIDIA CUDA 12.4 (旧版 N 卡驱动)</option>
-                <option value="vulkan">Vulkan 通用 GPU 加速 (~39MB)</option>
-                <option value="cpu">纯 CPU 兼容版 (~25MB)</option>
+                <option value="basalt">⚡ Basalt 引擎 (RTX 50 系 Blackwell 原生 NVFP4 · 极速)</option>
+                <option value="cuda13">NVIDIA CUDA 13.x (llama.cpp · GGUF 推荐)</option>
+                <option value="cuda12">NVIDIA CUDA 12.4 (llama.cpp · 旧版 N 卡)</option>
+                <option value="vulkan">Vulkan 通用 GPU 加速 (llama.cpp ~39MB)</option>
+                <option value="cpu">纯 CPU 兼容版 (llama.cpp ~25MB)</option>
               </select>
               <button type="button" id="btnDownloadEngine" class="btn-solid"><svg class="btn-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg><span class="btn-lbl">一键下载 / 更新</span></button>
               <button type="button" id="btnCancelDownloadEngine" class="btn-subtle hidden">取消</button>
@@ -817,6 +1027,7 @@
               </div>
             </div>
           </div>
+          </div>
         </div>
 
         <!-- Pane 2: Hardware & Inference -->
@@ -824,6 +1035,67 @@
           <div class="model-bind-bar">
             <span class="model-bind-info">🔗 当前独立绑定：<strong id="bindModelNameEngine">--</strong></span>
             <button type="button" id="btnResetModelEngine" class="link-btn" title="读取当前模型 GGUF 架构与本机显存/CPU 自动计算最优硬件参数">✨ 恢复该模型智能推荐</button>
+          </div>
+
+          <div class="s-card vram-budget-card" id="vramBudgetCard">
+            <div class="s-label-row">
+              <span class="s-card-title" style="margin:0;">显存预算实时估算</span>
+              <span class="mini-tag vb-badge" id="vramBudgetBadge">计算中…</span>
+            </div>
+            <div class="vb-bar-wrap">
+              <div class="vb-track" id="vramBudgetBar">
+                <div class="vb-seg vb-seg-weights" id="vbSegWeights" style="width:0%"></div>
+                <div class="vb-seg vb-seg-kv" id="vbSegKv" style="width:0%"></div>
+                <div class="vb-seg vb-seg-mmproj" id="vbSegMmproj" style="width:0%"></div>
+                <div class="vb-seg vb-seg-overhead" id="vbSegOverhead" style="width:0%"></div>
+                <div class="vb-limit-marker hidden" id="vbLimitMarker"></div>
+              </div>
+            </div>
+            <div class="vb-legend" id="vramBudgetLegend">
+              <span><i class="dot vb-dot-weights"></i>权重 --</span>
+              <span><i class="dot vb-dot-kv"></i>KV --</span>
+              <span><i class="dot vb-dot-mmproj"></i>识图 --</span>
+              <span><i class="dot vb-dot-overhead"></i>缓冲/系统 --</span>
+            </div>
+            <div class="vb-advice is-ok" id="vramBudgetAdvice">选择模型后将自动读取 GGUF 头部参数估算各段显存占用。</div>
+          </div>
+
+          <div class="s-card hidden" id="basaltEngineCard">
+            <div class="s-label-row">
+              <span class="s-card-title" style="margin:0;">⚡ Basalt 原生引擎专属参数 (Blackwell NVFP4)</span>
+              <span class="mini-tag is-basalt-tag">Basalt</span>
+            </div>
+            <div class="s-row-3">
+              <div class="s-group">
+                <label class="s-label" title="Basalt KV 缓存精度 (--kv)：int8 为官方推荐平衡点，nvfp4 最省显存">KV 缓存精度 (--kv)</label>
+                <select id="selBasaltKv" class="s-select">
+                  <option value="int8" selected>int8 (官方推荐)</option>
+                  <option value="nvfp4">nvfp4 (4-bit · 超省显存)</option>
+                  <option value="fp16">fp16 (无损)</option>
+                  <option value="fp8">fp8 (DeepSeek / Gemma 4)</option>
+                  <option value="k8v4">k8v4 (实验)</option>
+                  <option value="k8v5">k8v5 (实验)</option>
+                </select>
+              </div>
+              <div class="s-group">
+                <label class="s-label" title="dynamic 模式仅在识图瞬间将视觉塔载入显存，闲置零显存占用">视觉编码器 (--vision)</label>
+                <select id="selBasaltVision" class="s-select">
+                  <option value="dynamic" selected>dynamic (零闲置显存 · 推荐)</option>
+                  <option value="off">off (关闭视觉)</option>
+                  <option value="cpu">cpu (纯 CPU 编码)</option>
+                </select>
+              </div>
+              <div class="s-group">
+                <label class="s-label" title="投机解码验证窗口大小 (--spec)，自动模式将启用模型内置 DFlash 2 / dmtp 草稿器">投机窗口 (--spec)</label>
+                <select id="selBasaltSpec" class="s-select">
+                  <option value="-1" selected>自动最佳 (DFlash 2 / dmtp)</option>
+                  <option value="0">0 (关闭投机解码)</option>
+                  <option value="4">4</option>
+                  <option value="8">8</option>
+                  <option value="16">16</option>
+                </select>
+              </div>
+            </div>
           </div>
 
           <div class="s-card">
@@ -1098,8 +1370,25 @@
           </div>
 
           <div class="s-card">
-            <div class="s-card-title">全局系统提示词 (System Prompt)</div>
-            <textarea id="txtSystemPrompt" rows="2" class="s-textarea" placeholder="默认留空以获得最快首字响应，或填写全局人设/输出规范..."></textarea>
+            <div class="s-label-row">
+              <span class="s-card-title" style="margin:0;">角色与提示词预设库</span>
+              <div class="preset-lib-actions">
+                <button type="button" id="btnAddPromptPreset" class="link-btn">+ 新建</button>
+                <span class="tele-sep">·</span>
+                <button type="button" id="btnImportPresets" class="link-btn">导入</button>
+                <span class="tele-sep">·</span>
+                <button type="button" id="btnExportPresets" class="link-btn">导出</button>
+                <input type="file" id="presetImportInput" accept=".json" class="hidden" />
+              </div>
+            </div>
+            <div class="preset-chips-row" id="settingsPresetChips"></div>
+            <div class="preset-editor-bar">
+              <input type="text" id="inpPresetName" class="s-input" placeholder="预设名称，如：代码审查专家" />
+              <button type="button" id="btnSavePresetItem" class="btn-subtle">保存预设</button>
+              <button type="button" id="btnDeletePresetItem" class="btn-subtle btn-danger-ghost">删除</button>
+            </div>
+            <label class="s-label" style="margin-top:4px;">全局系统提示词 (System Prompt)</label>
+            <textarea id="txtSystemPrompt" rows="3" class="s-textarea" placeholder="默认留空以获得最快首字响应，或填写全局人设/输出规范..."></textarea>
           </div>
         </div>
 
@@ -1249,23 +1538,54 @@
                 </select>
               </div>
             </div>
+            <div class="s-row-2" style="margin-top:6px;">
+              <div class="s-group">
+                <label class="s-label" title="用于估算每轮/整场会话推理所消耗的电费成本（人民币元 / kWh）">电价设置 (元/度)</label>
+                <input type="number" id="numElectricityRate" class="s-input" min="0.01" max="50" step="0.05" value="0.60" />
+              </div>
+              <div class="s-group"></div>
+            </div>
           </div>
 
           <div class="s-card">
             <div class="s-label-row">
-              <span class="s-card-title" style="margin:0;">本地 OpenAI 兼容 API（外部客户端接入）</span>
+              <div class="api-head-left">
+                <span class="s-card-title" style="margin:0;">OpenAI 兼容 API 接入中心</span>
+                <span class="mini-tag api-status-pill" id="localApiStatusPill">未开启</span>
+              </div>
               <label class="s-toggle-inline">
                 <input type="checkbox" id="chkExposeLocalApi" />
-                <span>启用固定 API Key</span>
+                <span>对外提供 API 服务</span>
               </label>
             </div>
-            <p class="s-help-note">默认仅监听本机 <code>127.0.0.1</code>（不暴露到局域网）。开启后生成固定密钥供 Chatbox、Cherry Studio、Cursor、Python SDK 等本地工具调用。</p>
+            <p class="s-help-note">开启后生成固定 API Key，可将本机或局域网内的 Cherry Studio、Chatbox、VS Code (Continue/Cline)、Python SDK 直接接入当前运行中的模型。</p>
             <div id="localApiDetailBox" class="local-api-box hidden">
+              <div class="api-lan-row">
+                <label class="s-toggle-inline">
+                  <input type="checkbox" id="chkExposeLanApi" />
+                  <span>允许局域网设备访问（监听 0.0.0.0 · 强制 API Key 鉴权）</span>
+                </label>
+                <span class="mini-tag" id="lanIpBadge">LAN: --</span>
+              </div>
               <div class="s-group">
-                <label class="s-label">Base URL</label>
+                <label class="s-label">本机 Base URL</label>
                 <div class="input-with-btn">
                   <input type="text" id="inpLocalApiBaseUrl" class="s-input s-mono" readonly />
                   <button type="button" id="btnCopyLocalApiUrl" class="btn-subtle">复制地址</button>
+                </div>
+              </div>
+              <div class="s-group hidden" id="localApiLanRow">
+                <label class="s-label">局域网 Base URL（同 Wi-Fi / 网线其他设备使用）</label>
+                <div class="input-with-btn">
+                  <input type="text" id="inpLocalApiLanUrl" class="s-input s-mono" readonly />
+                  <button type="button" id="btnCopyLocalApiLanUrl" class="btn-subtle">复制地址</button>
+                </div>
+              </div>
+              <div class="s-group">
+                <label class="s-label">当前模型 ID (model)</label>
+                <div class="input-with-btn">
+                  <input type="text" id="inpLocalApiModelId" class="s-input s-mono" readonly />
+                  <button type="button" id="btnCopyLocalApiModel" class="btn-subtle">复制</button>
                 </div>
               </div>
               <div class="s-group">
@@ -1277,10 +1597,18 @@
                   <button type="button" id="btnRotateLocalApiKey" class="btn-subtle">重置</button>
                 </div>
               </div>
-              <details class="local-api-examples">
-                <summary>查看 curl / Python SDK 调用示例</summary>
+              <div class="api-snippet-wrap">
+                <div class="api-snip-head">
+                  <div class="api-snip-tabs" id="apiSnipTabs" role="tablist">
+                    <button type="button" class="api-snip-tab active" data-snip="curl">curl</button>
+                    <button type="button" class="api-snip-tab" data-snip="python">Python</button>
+                    <button type="button" class="api-snip-tab" data-snip="cherry">Cherry Studio</button>
+                    <button type="button" class="api-snip-tab" data-snip="continue">VS Code</button>
+                  </div>
+                  <button type="button" id="btnCopyApiSnippet" class="btn-subtle">复制示例</button>
+                </div>
                 <pre class="s-cmd-preview" id="localApiExampleCode"></pre>
-              </details>
+              </div>
             </div>
           </div>
 
@@ -1371,6 +1699,41 @@
             <button id="btnCancelSettings" class="btn-subtle">取消</button>
             <button id="btnSaveSettings" class="btn-solid">保存设置</button>
           </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Telemetry Report Card Modal -->
+  <div class="modal-backdrop hidden" id="reportCardModal">
+    <div class="report-card-modal" role="dialog" aria-modal="true">
+      <div class="rc-header">
+        <div class="rc-title-wrap">
+          <strong id="rcModalTitle">推理测速报告卡</strong>
+          <span class="mini-tag" id="rcScopeTag">本轮推理</span>
+        </div>
+        <div class="rc-toolbar">
+          <div class="rc-seg-group" id="rcScopeGroup">
+            <button type="button" class="rc-seg-btn active" id="rcScopeTurn" data-rc-scope="turn">本轮推理</button>
+            <button type="button" class="rc-seg-btn" id="rcScopeSession" data-rc-scope="session">整场会话</button>
+          </div>
+          <div class="rc-seg-group">
+            <button type="button" class="rc-seg-btn active" id="rcStyleAuto" data-rc-style="auto">跟随主题</button>
+            <button type="button" class="rc-seg-btn" id="rcStyleDark" data-rc-style="dark">极夜深色</button>
+            <button type="button" class="rc-seg-btn" id="rcStyleLight" data-rc-style="light">纯净浅色</button>
+          </div>
+          <button type="button" class="icon-btn" id="btnCloseReportCard" title="关闭">✕</button>
+        </div>
+      </div>
+      <div class="rc-canvas-wrap">
+        <canvas id="reportCardCanvas" width="1680" height="1040"></canvas>
+      </div>
+      <div class="rc-footer">
+        <span class="rc-hint" id="reportCardHint">支持一键复制 PNG 图片直接粘贴到微信/QQ/社区晒图</span>
+        <div class="rc-actions">
+          <button type="button" class="btn-subtle" id="btnCopyReportText">📄 复制文本</button>
+          <button type="button" class="btn-subtle" id="btnSaveReportImg">⬇ 保存 PNG</button>
+          <button type="button" class="btn-solid" id="btnCopyReportImg">📋 复制图片</button>
         </div>
       </div>
     </div>

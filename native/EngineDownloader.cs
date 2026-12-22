@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Net;
@@ -125,6 +126,480 @@ namespace LlamaPulseNative
             }
         }
 
+        public static Dictionary<string, object> CheckBasaltDir(string dir, string llamaDir = "")
+        {
+            string normalized = (dir ?? "").Trim();
+            string exePath = LlamaEngine.ResolveBasaltExe(normalized);
+            bool exeFound = !string.IsNullOrEmpty(exePath);
+            bool venvReady = LlamaEngine.IsBasaltVenvReady(normalized);
+            bool hasCublas13 = false;
+            try
+            {
+                if (!string.IsNullOrEmpty(normalized))
+                {
+                    if (File.Exists(Path.Combine(normalized, "bin", "cublas64_13.dll")) ||
+                        File.Exists(Path.Combine(normalized, "cublas64_13.dll")))
+                    {
+                        hasCublas13 = true;
+                    }
+                }
+                if (!hasCublas13 && !string.IsNullOrEmpty(llamaDir) && File.Exists(Path.Combine(llamaDir, "cublas64_13.dll")))
+                {
+                    hasCublas13 = true;
+                }
+                if (!hasCublas13)
+                {
+                    string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
+                    foreach (string seg in pathEnv.Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        try
+                        {
+                            if (File.Exists(Path.Combine(seg.Trim(), "cublas64_13.dll")))
+                            {
+                                hasCublas13 = true;
+                                break;
+                            }
+                        }
+                        catch { }
+                    }
+                }
+            }
+            catch { }
+
+            return new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                { "dir", normalized },
+                { "exists", exeFound && venvReady },
+                { "exeFound", exeFound },
+                { "exePath", exePath },
+                { "venvReady", venvReady },
+                { "hasCublas13", hasCublas13 }
+            };
+        }
+
+        private static string FindUvExe(string basaltDir)
+        {
+            string localUv = Path.Combine(basaltDir, "tools", "uv.exe");
+            if (File.Exists(localUv)) return localUv;
+            string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
+            foreach (string seg in pathEnv.Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                try
+                {
+                    string cand = Path.Combine(seg.Trim(), "uv.exe");
+                    if (File.Exists(cand)) return cand;
+                }
+                catch { }
+            }
+            return "";
+        }
+
+        private string ValidateEngineTargetDir(string targetDir)
+        {
+            if (string.IsNullOrWhiteSpace(targetDir))
+            {
+                throw new Exception("引擎安装目录不能为空");
+            }
+            string full = Path.GetFullPath(targetDir.Trim());
+            string root = Path.GetPathRoot(full);
+            if (!string.IsNullOrEmpty(root) && string.Equals(full.TrimEnd('\\'), root.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+            {
+                throw new Exception("禁止将磁盘根目录作为引擎安装目录，请选择独立子文件夹");
+            }
+            string normFull = full.TrimEnd('\\') + "\\";
+            string normApp = Path.GetFullPath(appDir).TrimEnd('\\') + "\\";
+            if (string.Equals(normFull, normApp, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new Exception("禁止将软件主目录直接作为引擎覆盖目录，请选择 llama-cpp 或 basalt 子目录");
+            }
+            string[] blockedDirs = new[]
+            {
+                Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
+                Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads")
+            };
+            for (int i = 0; i < blockedDirs.Length; i++)
+            {
+                string bd = blockedDirs[i];
+                if (string.IsNullOrWhiteSpace(bd)) continue;
+                string normBd = Path.GetFullPath(bd).TrimEnd('\\');
+                if (string.Equals(full.TrimEnd('\\'), normBd, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new Exception("为防止误删文件，禁止直接使用系统或用户主目录作为引擎目录: " + normBd);
+                }
+                if (i <= 3 && normFull.StartsWith(normBd + "\\", StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new Exception("为保障系统安全，禁止将引擎下载到系统保护目录: " + normBd);
+                }
+            }
+            string cur = full.TrimEnd('\\');
+            while (!string.IsNullOrEmpty(cur))
+            {
+                if (Directory.Exists(cur) && (File.GetAttributes(cur) & FileAttributes.ReparsePoint) != 0)
+                {
+                    throw new Exception("引擎安装目录路径包含符号链接或联接点，已拒绝写入");
+                }
+                string parent = Path.GetDirectoryName(cur);
+                if (string.IsNullOrEmpty(parent) || string.Equals(parent, cur, StringComparison.OrdinalIgnoreCase)) break;
+                cur = parent.TrimEnd('\\');
+            }
+            return full;
+        }
+
+        private static void KillProcessTree(Process proc)
+        {
+            try
+            {
+                if (proc.HasExited) return;
+                using (var kp = Process.Start(new ProcessStartInfo("taskkill", "/PID " + proc.Id + " /T /F")
+                {
+                    CreateNoWindow = true,
+                    UseShellExecute = false
+                }))
+                {
+                    if (kp != null) kp.WaitForExit(2000);
+                }
+            }
+            catch { }
+            try { if (!proc.HasExited) proc.Kill(); } catch { }
+        }
+
+        private async Task<bool> RunToolProcessAsync(string exePath, string args, string workDir, int timeoutMs, CancellationToken ct)
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = exePath,
+                Arguments = args,
+                WorkingDirectory = workDir,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true,
+                WindowStyle = ProcessWindowStyle.Hidden
+            };
+            using (var proc = new Process())
+            {
+                proc.StartInfo = psi;
+                proc.OutputDataReceived += (s, e) => { if (!string.IsNullOrEmpty(e.Data)) engine.PushLog("[BasaltSetup] " + e.Data, "stdout"); };
+                proc.ErrorDataReceived += (s, e) => { if (!string.IsNullOrEmpty(e.Data)) engine.PushLog("[BasaltSetup] " + e.Data, "warn"); };
+                if (!proc.Start()) return false;
+                proc.BeginOutputReadLine();
+                proc.BeginErrorReadLine();
+                var sw = Stopwatch.StartNew();
+                while (!proc.HasExited)
+                {
+                    if (ct.IsCancellationRequested || sw.ElapsedMilliseconds > timeoutMs)
+                    {
+                        KillProcessTree(proc);
+                        return false;
+                    }
+                    await Task.Delay(300).ConfigureAwait(false);
+                }
+                return proc.ExitCode == 0;
+            }
+        }
+
+        private async Task StartBasaltDownloadAsync(string requestedDir)
+        {
+            string targetDir = (requestedDir ?? "").Trim();
+            if (string.IsNullOrEmpty(targetDir)) targetDir = Path.Combine(appDir, "basalt");
+            targetDir = ValidateEngineTargetDir(targetDir);
+
+            CancellationTokenSource cts;
+            lock (dlLock)
+            {
+                if (isDownloading) return;
+                isDownloading = true;
+                activeCts = new CancellationTokenSource();
+                cts = activeCts;
+            }
+
+            string runId = Guid.NewGuid().ToString("N").Substring(0, 8);
+            string stagingDir = Path.Combine(targetDir, ".staging_" + runId);
+            string backupDir = Path.Combine(targetDir, ".bak_" + runId);
+            string tempZip = Path.Combine(Path.GetTempPath(), "lp-basalt-" + runId + ".zip");
+            string tempUvZip = Path.Combine(Path.GetTempPath(), "lp-uv-" + runId + ".zip");
+
+            try
+            {
+                Directory.CreateDirectory(targetDir);
+                EmitStatus("fetching", "正在连接 GitHub 获取最新 Basalt (Blackwell NVFP4) 发行版...", 2, "basalt", "", 0, 1, "", 0, 0, 0, targetDir);
+                engine.PushLog("[LlamaPulse] 正在查询官方 jesdga95/basalt 最新 Windows x64 构建版本...", "stdout");
+
+                string relJson;
+                using (var metaCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token))
+                {
+                    metaCts.CancelAfter(20000);
+                    using (var resp = await SendWithValidatedRedirectsAsync(new Uri("https://api.github.com/repos/jesdga95/basalt/releases?per_page=5"), HttpCompletionOption.ResponseContentRead, metaCts.Token).ConfigureAwait(false))
+                    {
+                        resp.EnsureSuccessStatusCode();
+                        relJson = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                    }
+                }
+
+                var relArray = JsonHelper.Deserialize(relJson) as object[];
+                if (relArray == null || relArray.Length == 0) throw new Exception("未能获取到 Basalt 发布版本列表");
+
+                string tag = "";
+                ReleaseAsset winAsset = null;
+                foreach (var relObj in relArray)
+                {
+                    var rd = relObj as Dictionary<string, object>;
+                    if (rd == null || JsonHelper.GetBool(rd, "draft", false)) continue;
+                    var assets = JsonHelper.GetList(rd, "assets");
+                    if (assets == null) continue;
+                    foreach (var aObj in assets)
+                    {
+                        var ad = aObj as Dictionary<string, object>;
+                        if (ad == null) continue;
+                        string name = JsonHelper.GetStr(ad, "name");
+                        if (Regex.IsMatch(name, @"^basalt-.*-windows-x64\.zip$", RegexOptions.IgnoreCase))
+                        {
+                            winAsset = new ReleaseAsset
+                            {
+                                Name = name,
+                                Url = JsonHelper.GetStr(ad, "browser_download_url"),
+                                Size = JsonHelper.GetLong(ad, "size", 0),
+                                Digest = JsonHelper.GetStr(ad, "digest", "").Trim()
+                            };
+                            tag = JsonHelper.GetStr(rd, "tag_name");
+                            break;
+                        }
+                    }
+                    if (winAsset != null) break;
+                }
+                if (winAsset == null) throw new Exception("未在最近发行版中找到 basalt-windows-x64.zip");
+                if (string.IsNullOrEmpty(winAsset.Digest) || !winAsset.Digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new Exception("安全校验失败：官方发行版缺少 SHA-256 摘要");
+                }
+                string expectedSha = winAsset.Digest.Substring(7).Trim().ToLowerInvariant();
+
+                EmitStatus("downloading", "正在下载 " + winAsset.Name + "...", 6, "basalt", tag, 1, 1, winAsset.Name, 0, winAsset.Size, 0, targetDir);
+                using (var resp = await SendWithValidatedRedirectsAsync(new Uri(winAsset.Url), HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false))
+                {
+                    resp.EnsureSuccessStatusCode();
+                    long total = winAsset.Size > 0 ? winAsset.Size : (resp.Content.Headers.ContentLength ?? 0);
+                    long rec = 0;
+                    var sw = Stopwatch.StartNew();
+                    long lastUi = 0;
+                    using (var net = await resp.Content.ReadAsStreamAsync().ConfigureAwait(false))
+                    using (var fs = new FileStream(tempZip, FileMode.Create, FileAccess.Write, FileShare.None, 65536, true))
+                    {
+                        byte[] buf = new byte[65536];
+                        int n;
+                        while ((n = await net.ReadAsync(buf, 0, buf.Length, cts.Token).ConfigureAwait(false)) > 0)
+                        {
+                            await fs.WriteAsync(buf, 0, n, cts.Token).ConfigureAwait(false);
+                            rec += n;
+                            if (sw.ElapsedMilliseconds - lastUi >= 200)
+                            {
+                                lastUi = sw.ElapsedMilliseconds;
+                                double mbps = (rec / 1048576.0) / Math.Max(0.1, sw.ElapsedMilliseconds / 1000.0);
+                                int pct = total > 0 ? (int)Math.Min(68, 6 + Math.Round((rec / (double)total) * 62.0)) : 35;
+                                EmitStatus("downloading", string.Format("正在下载 Basalt ({0:F1}/{1:F1} MB · {2:F2} MB/s)", rec / 1048576.0, total / 1048576.0, mbps), pct, "basalt", tag, 1, 1, winAsset.Name, rec, total, mbps, targetDir);
+                            }
+                        }
+                    }
+                }
+
+                EmitStatus("extracting", "正在校验 SHA-256 并解压 Basalt...", 70, "basalt", tag, 1, 1, winAsset.Name, 0, 0, 0, targetDir);
+                string actualSha = ComputeFileSha256Hex(tempZip);
+                if (!string.Equals(actualSha, expectedSha, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new Exception("Basalt 下载包 SHA-256 校验不匹配");
+                }
+
+                Directory.CreateDirectory(stagingDir);
+                string stagingPrefix = Path.GetFullPath(stagingDir).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                long cumulative = 0;
+                const long maxBytes = 4L * 1024 * 1024 * 1024;
+                using (var zip = ZipFile.OpenRead(tempZip))
+                {
+                    foreach (var entry in zip.Entries)
+                    {
+                        cts.Token.ThrowIfCancellationRequested();
+                        if (string.IsNullOrEmpty(entry.Name)) continue;
+                        string dest = Path.GetFullPath(Path.Combine(stagingDir, entry.FullName));
+                        if (!dest.StartsWith(stagingPrefix, StringComparison.OrdinalIgnoreCase)) continue;
+                        Directory.CreateDirectory(Path.GetDirectoryName(dest));
+                        using (var es = entry.Open())
+                        using (var dfs = new FileStream(dest, FileMode.Create, FileAccess.Write, FileShare.None))
+                        {
+                            byte[] ebuf = new byte[65536];
+                            int er;
+                            while ((er = es.Read(ebuf, 0, ebuf.Length)) > 0)
+                            {
+                                cumulative += er;
+                                if (cumulative > maxBytes) throw new Exception("Basalt 解压大小超出上限");
+                                dfs.Write(ebuf, 0, er);
+                            }
+                        }
+                    }
+                }
+
+                string contentDir = stagingDir;
+                if (!File.Exists(Path.Combine(contentDir, "pyproject.toml")))
+                {
+                    string[] foundToml = Directory.GetFiles(stagingDir, "pyproject.toml", SearchOption.AllDirectories);
+                    if (foundToml.Length > 0) contentDir = Path.GetDirectoryName(foundToml[0]);
+                }
+
+                await engine.StopEngineAsync("update").ConfigureAwait(false);
+                await Task.Delay(250).ConfigureAwait(false);
+
+                Directory.CreateDirectory(backupDir);
+                var moved = new List<string>();
+                var backed = new List<string>();
+                try
+                {
+                    MoveDirectoryContents(contentDir, targetDir, backupDir, moved, backed);
+                }
+                catch
+                {
+                    RollbackMove(targetDir, backupDir, moved, backed);
+                    throw;
+                }
+                finally
+                {
+                    try { if (Directory.Exists(backupDir)) Directory.Delete(backupDir, true); } catch { }
+                }
+
+                // Auto-copy CUDA 13 cuBLAS DLLs from existing llama.cpp dir if missing in Basalt bin\
+                var curCfg = store.GetConfigSnapshot();
+                string llamaDir = JsonHelper.GetStr(curCfg, "llamaDir");
+                string basaltBinDir = Path.Combine(targetDir, "bin");
+                if (Directory.Exists(basaltBinDir) && !string.IsNullOrEmpty(llamaDir))
+                {
+                    foreach (var dll in new[] { "cublas64_13.dll", "cublasLt64_13.dll" })
+                    {
+                        string srcDll = Path.Combine(llamaDir, dll);
+                        string dstDll = Path.Combine(basaltBinDir, dll);
+                        if (File.Exists(srcDll) && !File.Exists(dstDll))
+                        {
+                            try
+                            {
+                                File.Copy(srcDll, dstDll, false);
+                                engine.PushLog("[BasaltSetup] 已自动复用 CUDA 13 运行库: " + dll, "stdout");
+                            }
+                            catch { }
+                        }
+                    }
+                }
+
+                // Bootstrap Python .venv via uv sync
+                string uvExe = FindUvExe(targetDir);
+                if (string.IsNullOrEmpty(uvExe))
+                {
+                    EmitStatus("extracting", "正在获取 uv 工具以配置 Basalt Python 环境...", 80, "basalt", tag, 1, 1, "uv.exe", 0, 0, 0, targetDir);
+                    using (var uvMeta = await SendWithValidatedRedirectsAsync(new Uri("https://api.github.com/repos/astral-sh/uv/releases/latest"), HttpCompletionOption.ResponseContentRead, cts.Token).ConfigureAwait(false))
+                    {
+                        uvMeta.EnsureSuccessStatusCode();
+                        var uvRel = JsonHelper.DeserializeDict(await uvMeta.Content.ReadAsStringAsync().ConfigureAwait(false));
+                        var uvAssets = JsonHelper.GetList(uvRel, "assets");
+                        string uvUrl = "";
+                        string uvDigest = "";
+                        if (uvAssets != null)
+                        {
+                            foreach (var aObj in uvAssets)
+                            {
+                                var ad = aObj as Dictionary<string, object>;
+                                if (ad == null) continue;
+                                if (string.Equals(JsonHelper.GetStr(ad, "name"), "uv-x86_64-pc-windows-msvc.zip", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    uvUrl = JsonHelper.GetStr(ad, "browser_download_url");
+                                    uvDigest = JsonHelper.GetStr(ad, "digest", "").Trim();
+                                    break;
+                                }
+                            }
+                        }
+                        if (string.IsNullOrEmpty(uvUrl) || !uvDigest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
+                        {
+                            throw new Exception("未能获取经校验的 uv Windows 下载包");
+                        }
+                        using (var uResp = await SendWithValidatedRedirectsAsync(new Uri(uvUrl), HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false))
+                        {
+                            uResp.EnsureSuccessStatusCode();
+                            using (var net = await uResp.Content.ReadAsStreamAsync().ConfigureAwait(false))
+                            using (var fs = new FileStream(tempUvZip, FileMode.Create, FileAccess.Write, FileShare.None))
+                            {
+                                await net.CopyToAsync(fs, 65536, cts.Token).ConfigureAwait(false);
+                            }
+                        }
+                        string uvActual = ComputeFileSha256Hex(tempUvZip);
+                        if (!string.Equals(uvActual, uvDigest.Substring(7).Trim(), StringComparison.OrdinalIgnoreCase))
+                        {
+                            throw new Exception("uv 下载包 SHA-256 校验失败");
+                        }
+                        string toolsDir = Path.Combine(targetDir, "tools");
+                        Directory.CreateDirectory(toolsDir);
+                        using (var uzip = ZipFile.OpenRead(tempUvZip))
+                        {
+                            foreach (var e in uzip.Entries)
+                            {
+                                if (string.Equals(e.Name, "uv.exe", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    e.ExtractToFile(Path.Combine(toolsDir, "uv.exe"), true);
+                                    uvExe = Path.Combine(toolsDir, "uv.exe");
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (!string.IsNullOrEmpty(uvExe) && File.Exists(Path.Combine(targetDir, "pyproject.toml")))
+                {
+                    EmitStatus("extracting", "正在初始化 Basalt 运行环境 (uv sync，首次约 20~60 秒)...", 88, "basalt", tag, 1, 1, ".venv", 0, 0, 0, targetDir);
+                    bool syncOk = await RunToolProcessAsync(uvExe, "sync", targetDir, 300000, cts.Token).ConfigureAwait(false);
+                    if (!syncOk)
+                    {
+                        throw new Exception("uv sync 配置 Basalt Python 环境失败，请查看右侧「底层日志」");
+                    }
+                }
+
+                string bExe = LlamaEngine.ResolveBasaltExe(targetDir);
+                if (!string.IsNullOrEmpty(bExe))
+                {
+                    EmitStatus("extracting", "正在运行 basalt.exe doctor 自检...", 96, "basalt", tag, 1, 1, "doctor", 0, 0, 0, targetDir);
+                    await RunToolProcessAsync(bExe, "doctor", targetDir, 20000, cts.Token).ConfigureAwait(false);
+                }
+
+                store.SetConfigKey("basaltDir", targetDir);
+                var cfgNow = store.GetConfigSnapshot();
+                broadcastFn("config", new Dictionary<string, object> { { "config", cfgNow }, { "needsRestart", false } });
+                broadcastFn("engine", engine.GetEngineStatus());
+                EmitStatus("done", string.Format("Basalt ({0}) 已就绪！可前往模型中心下载 .basalt NVFP4 模型包", tag), 100, "basalt", tag, 1, 1, "", 0, 0, 0, targetDir);
+                engine.PushLog(string.Format("[LlamaPulse] Basalt ({0}) 安装与环境配置完成 -> {1}", tag, targetDir), "stdout");
+            }
+            catch (OperationCanceledException)
+            {
+                EmitStatus("cancelled", "已取消 Basalt 下载", 0, "basalt", "", 0, 0, "", 0, 0, 0, targetDir);
+            }
+            catch (Exception ex)
+            {
+                engine.PushLog("[LlamaPulse] 安装 Basalt 失败: " + ex.Message, "error");
+                EmitStatus("error", "Basalt 安装失败: " + ex.Message, 0, "basalt", "", 0, 0, "", 0, 0, 0, targetDir);
+            }
+            finally
+            {
+                try { if (File.Exists(tempZip)) File.Delete(tempZip); } catch { }
+                try { if (File.Exists(tempUvZip)) File.Delete(tempUvZip); } catch { }
+                try { if (Directory.Exists(stagingDir)) Directory.Delete(stagingDir, true); } catch { }
+                lock (dlLock)
+                {
+                    isDownloading = false;
+                    if (activeCts == cts) activeCts = null;
+                }
+                try { cts.Dispose(); } catch { }
+            }
+        }
+
         public static Dictionary<string, object> CheckEngineDir(string dir)
         {
             bool exists = false;
@@ -198,6 +673,82 @@ namespace LlamaPulseNative
             }
         }
 
+        private static readonly HashSet<string> EngineBackupExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ".exe", ".dll", ".pdb", ".txt", ".md", ".json", ".bin"
+        };
+
+        private static void BackupExistingEngineFiles(string dstDir, string backupDir, List<string> backedUpEntries)
+        {
+            if (!Directory.Exists(dstDir)) return;
+            string[] existingFiles = Directory.GetFiles(dstDir, "*", SearchOption.TopDirectoryOnly);
+            foreach (string existing in existingFiles)
+            {
+                string name = Path.GetFileName(existing);
+                if (string.IsNullOrEmpty(name)) continue;
+                if (name.StartsWith(".staging_", StringComparison.OrdinalIgnoreCase) ||
+                    name.StartsWith(".bak_", StringComparison.OrdinalIgnoreCase)) continue;
+                string ext = Path.GetExtension(name);
+                if (string.Equals(ext, ".zip", StringComparison.OrdinalIgnoreCase)) continue;
+                if (!EngineBackupExts.Contains(ext)) continue;
+
+                string bakFile = Path.Combine(backupDir, name);
+                if (File.Exists(bakFile)) File.Delete(bakFile);
+                File.Move(existing, bakFile);
+                if (!backedUpEntries.Contains(name)) backedUpEntries.Add(name);
+            }
+        }
+
+        private static bool VerifyEngineSmokeTest(string exePath, out string detail)
+        {
+            detail = "";
+            if (!File.Exists(exePath))
+            {
+                detail = "未找到 llama-server.exe";
+                return false;
+            }
+            try
+            {
+                var psi = new ProcessStartInfo
+                {
+                    FileName = exePath,
+                    Arguments = "--version",
+                    WorkingDirectory = Path.GetDirectoryName(exePath),
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+                using (var proc = Process.Start(psi))
+                {
+                    if (proc == null)
+                    {
+                        detail = "无法启动进程进行验证";
+                        return false;
+                    }
+                    var outTask = Task.Run(() => { try { return proc.StandardOutput.ReadToEnd(); } catch { return ""; } });
+                    var errTask = Task.Run(() => { try { return proc.StandardError.ReadToEnd(); } catch { return ""; } });
+                    if (!proc.WaitForExit(6000))
+                    {
+                        try { proc.Kill(); } catch { }
+                        detail = "引擎 --version 响应超时";
+                        return false;
+                    }
+                    Task.WaitAll(new Task[] { outTask, errTask }, 1000);
+                    if (proc.ExitCode == 0) return true;
+                    string combined = ((errTask.IsCompleted ? errTask.Result : "") + " " + (outTask.IsCompleted ? outTask.Result : "")).Trim();
+                    if (combined.Length > 180) combined = combined.Substring(0, 180) + "...";
+                    detail = string.Format("退出码 {0}{1}", proc.ExitCode, string.IsNullOrEmpty(combined) ? "" : (": " + combined));
+                    return false;
+                }
+            }
+            catch (Exception ex)
+            {
+                detail = ex.Message;
+                return false;
+            }
+        }
+
         private static void MoveDirectoryContents(string srcDir, string dstDir, string backupDir, List<string> movedEntries, List<string> backedUpEntries)
         {
             Directory.CreateDirectory(dstDir);
@@ -256,20 +807,28 @@ namespace LlamaPulseNative
 
         public async Task StartDownloadAsync(string requestedDir, string backend)
         {
-            CancellationTokenSource cts;
-            lock (dlLock)
+            string chosenBackendPre = string.IsNullOrEmpty(backend) ? "cuda13" : backend.Trim().ToLowerInvariant();
+            if (chosenBackendPre == "basalt")
             {
-                if (isDownloading) throw new Exception("已有引擎下载任务正在进行中");
-                isDownloading = true;
-                activeCts = new CancellationTokenSource();
-                cts = activeCts;
+                await StartBasaltDownloadAsync(requestedDir).ConfigureAwait(false);
+                return;
             }
-
             string targetDir = (requestedDir ?? "").Trim();
             if (string.IsNullOrEmpty(targetDir))
             {
                 targetDir = Path.Combine(appDir, "llama-cpp");
             }
+            targetDir = ValidateEngineTargetDir(targetDir);
+
+            CancellationTokenSource cts;
+            lock (dlLock)
+            {
+                if (isDownloading) return;
+                isDownloading = true;
+                activeCts = new CancellationTokenSource();
+                cts = activeCts;
+            }
+
             string chosenBackend = string.IsNullOrEmpty(backend) ? "cuda13" : backend.Trim().ToLowerInvariant();
             var tempZips = new List<string>();
             string runId = Guid.NewGuid().ToString("N").Substring(0, 8);
@@ -487,7 +1046,15 @@ namespace LlamaPulseNative
                 var backedUpEntries = new List<string>();
                 try
                 {
+                    BackupExistingEngineFiles(targetDir, backupDir, backedUpEntries);
                     MoveDirectoryContents(stagingContentDir, targetDir, backupDir, movedEntries, backedUpEntries);
+
+                    string swappedExe = Path.Combine(targetDir, "llama-server.exe");
+                    string smokeDetail;
+                    if (!VerifyEngineSmokeTest(swappedExe, out smokeDetail))
+                    {
+                        throw new Exception("新版引擎冒烟验证失败（已自动回滚至原引擎）: " + smokeDetail);
+                    }
                 }
                 catch
                 {

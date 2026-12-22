@@ -4,7 +4,7 @@
 
 **A lightweight, native, zero-dependency local LLM workstation and real-time telemetry dashboard for Windows**
 
-Built with **Native C# (.NET) + WebView2 + llama.cpp** · No Node.js / Python required · Double-click to install
+Built with **Native C# (.NET) + WebView2 + llama.cpp / Basalt** · No Node.js / Python required · Double-click to install
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0ea5e9?style=flat-square)](https://github.com/liuzhen2001/LlamaPulse-Studio)
 [![Engine](https://img.shields.io/badge/Backend-llama.cpp-6366f1?style=flat-square)](https://github.com/ggml-org/llama.cpp)
@@ -35,6 +35,15 @@ Running local LLMs on Windows usually means terminal commands, environment setup
 ### Deep reasoning, live SVG preview & full telemetry
 ![Chat and real-time telemetry](docs/images/02-chat-light.png)
 
+### Model Hub: GGUF / Basalt search, filtering & management
+![Model Hub](docs/images/13-model-hub-filter.gif)
+
+### Model Compare Lab: side-by-side A/B benchmark & report card
+![Model Compare Lab](docs/images/12-model-compare-live.gif)
+
+### One-click compare report card
+![Compare report card](docs/images/10-compare-report-card.png)
+
 ### 14 themes & customizable layout
 ![Themes and customizable layout demo](docs/images/07-layout-themes-demo.gif)
 
@@ -51,20 +60,23 @@ Running local LLMs on Windows usually means terminal commands, environment setup
 
 ## 🌟 Features
 
-- **Tiny native app & ready to use**: Pure C# + built-in WebView2, ~0.7 MB installer, no Node.js or Python needed, with built-in `llama.cpp` download and one-click in-app updates.
+- **Tiny native app & ready to use**: Pure C# + built-in WebView2, ~0.7 MB installer, no Node.js or Python needed, with built-in engine download and one-click in-app updates.
+- **Basalt speed engine for RTX 50-series**: Detects Blackwell GPUs, recommends and installs Basalt in one click, and runs native `.basalt` NVFP4 models at several times the speed of GGUF; GGUF and Basalt switch seamlessly in the same UI.
+- **Model Compare Lab**: Run one prompt on two models side by side (different quants / GGUF vs Basalt / a remote node) with speed, TTFT, VRAM and power recorded, then export a shareable report card.
 - **Zero-VRAM standby & long-chat continuity**: Uses no VRAM at startup, loads on demand with idle auto-sleep; auto-compacts near the context limit and supports one-click continue when output is truncated.
-- **Built-in Model Hub & VRAM recommendations**: Search GGUF models from ModelScope, HF-Mirror, or Hugging Face with automatic quantization recommendations for your GPU and resumable downloads.
-- **All-in-one local monitor & export**: Live GPU VRAM/temp/power, gen & prefill speed, TTFT, KV cache hit rate, MTP acceptance, and token analytics dashboard — exportable as CSV or JSON.
+- **Built-in Model Hub & VRAM recommendations**: Search GGUF / Basalt models from ModelScope, HF-Mirror, or Hugging Face (filter by type) with automatic recommendations for your GPU; multi-threaded chunked downloads, resume, a download queue, and one-click cleanup under Installed Models.
+- **All-in-one local monitor & export**: Live GPU VRAM/temp/power, gen & prefill speed, TTFT, KV cache hit rate, MTP acceptance, per-turn energy estimate and token analytics — with history curves, benchmark report cards and CSV / JSON export.
 - **Per-model settings & deep tuning**: Auto-detects model metadata to suggest optimal defaults and remembers settings per model; supports 64K–1M+ custom context, K/V cache quantization, and MoE offloading.
-- **Local OpenAI-compatible API**: Optional persistent API key bound to `127.0.0.1` for Chatbox, Cherry Studio, Cursor, or Python scripts.
+- **OpenAI-compatible API & remote node**: Turn on an external API in one click (optional LAN access) with ready-made curl / Python / Cherry Studio / VS Code snippets; or use an inference server on another PC as a "remote node".
+- **Role presets & VRAM budget**: Switch system-prompt roles in one click (import/export supported) and see a live weights / KV / buffer VRAM estimate when picking a model.
 - **Web search & multimodal tools**: Built-in web search with clickable sources (works with or without a proxy), image vision, document/project uploads, collapsible code blocks, and live SVG / HTML preview.
 - **14 themes, custom layout & bilingual UI**: 8 classic palettes plus 6 signature style themes (Aurora Glass, Cyber Terminal, Neo-Brutalism, Editorial Print, Liquid Frost, Blueprint CAD), customizable panel positions, item visibility and telemetry card order, plus instant Chinese / English switching.
 
 ## 🚀 Quick Start
 
 1. **Install** — Download `LlamaPulse-Setup.exe` from [Releases](https://github.com/liuzhen2001/LlamaPulse-Studio/releases/latest) and run the wizard (~3 seconds). *(If Windows SmartScreen warns "Unknown publisher", click **More info → Run anyway** — this is an unsigned open-source build with SHA-256 checksums.)*
-2. **Get the engine** — Open LlamaPulse Studio, go to **Settings → Models & Engine**, and click **Download / Update** to fetch the `llama-server.exe` build for your GPU.
-3. **Add a model** — Search and download GGUF models right from the built-in **Model Hub**, or drop `.gguf` files into your model folder, pick one in the input box, and start chatting.
+2. **Get the engine** — Open LlamaPulse Studio, go to **Settings → Models & Engine**, and click **Download / Update** to fetch the engine for your GPU (Basalt is recommended on RTX 50-series, `llama-server.exe` otherwise).
+3. **Add a model** — Search and download models right from the built-in **Model Hub** (versions are recommended for your VRAM), or drop `.gguf` / `.basalt` files into your model folder, pick one in the input box, and start chatting.
 
 ## 🛠️ Build from Source
 
