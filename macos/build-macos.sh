@@ -132,7 +132,7 @@ echo "    Backend ready on 127.0.0.1:${PORT}"
 
 # Probe API endpoints using session cookie
 COOKIE_JAR="${STAGE_DIR}/cookies.txt"
-curl -sfS -c "${COOKIE_JAR}" -o /dev/null "http://127.0.0.1:${PORT}/?token=${TOKEN}"
+curl -sfSL -b "${COOKIE_JAR}" -c "${COOKIE_JAR}" -o /dev/null "http://127.0.0.1:${PORT}/auth?token=${TOKEN}"
 STATE_JSON="$(curl -sfS -b "${COOKIE_JAR}" "http://127.0.0.1:${PORT}/api/state")"
 curl -sfS -b "${COOKIE_JAR}" "http://127.0.0.1:${PORT}/api/chats" >/dev/null
 curl -sfS -b "${COOKIE_JAR}" "http://127.0.0.1:${PORT}/api/app/version" >/dev/null

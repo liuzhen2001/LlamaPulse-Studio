@@ -190,7 +190,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         webView.autoresizingMask = [.width, .height]
         window.contentView = webView
 
-        if let url = URL(string: "http://127.0.0.1:\(port)/?token=\(token)") {
+        if let url = URL(string: "http://127.0.0.1:\(port)/auth?token=\(token)") {
             webView.load(URLRequest(url: url))
         }
 
