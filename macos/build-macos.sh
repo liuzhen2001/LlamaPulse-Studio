@@ -45,7 +45,9 @@ SWIFT_ARCH="${ARCH}"
 if [[ "${ARCH}" == "x64" ]]; then
   SWIFT_ARCH="x86_64"
 fi
+SDK_PATH="$(xcrun --show-sdk-path)"
 swiftc -O \
+  -sdk "${SDK_PATH}" \
   -target "${SWIFT_ARCH}-apple-macos13.0" \
   -framework Cocoa \
   -framework WebKit \
@@ -63,14 +65,38 @@ cp "${REPO_ROOT}/public/index.html" \
 
 # 5. Ad-hoc codesign bundle
 codesign --force --deep --sign - "${APP_DIR}"
+EXPECTED_MACHO="arm64"
+if [[ "${ARCH}" == "x64" ]]; then
+  EXPECTED_MACHO="x86_64"
+fi
+for bin in "${APP_DIR}/Contents/MacOS/LlamaPulse" "${APP_DIR}/Contents/MacOS/llamapulse-backend"; do
+  BIN_INFO="$(file "${bin}")"
+  echo "    ${BIN_INFO}"
+  if [[ "${BIN_INFO}" != *"${EXPECTED_MACHO}"* ]]; then
+    echo "ERROR: expected ${EXPECTED_MACHO} Mach-O binary for ${bin}, got: ${BIN_INFO}" >&2
+    exit 1
+  fi
+done
+codesign --verify --deep --strict "${APP_DIR}"
 
 # 6. Live macOS backend smoke test
 echo "==> Running live macOS backend smoke test..."
+SMOKE_BIN="${APP_DIR}/Contents/MacOS/llamapulse-backend"
+if [[ "$(uname -m)" == "x86_64" && "${ARCH}" == "arm64" ]]; then
+  echo "    (Cross-building arm64 on x86_64 host: publishing host x64 backend for live macOS smoke test)"
+  dotnet publish "${SCRIPT_DIR}/LlamaPulse.MacBackend.csproj" \
+    -c Release \
+    -r "osx-x64" \
+    --self-contained true \
+    -o "${STAGE_DIR}/smoke_backend"
+  SMOKE_BIN="${STAGE_DIR}/smoke_backend/llamapulse-backend"
+  chmod +x "${SMOKE_BIN}"
+fi
 SMOKE_OUT="${STAGE_DIR}/smoke_out.txt"
 SMOKE_ERR="${STAGE_DIR}/smoke_err.txt"
 SMOKE_FIFO="${STAGE_DIR}/smoke_stdin"
 mkfifo "${SMOKE_FIFO}"
-"${APP_DIR}/Contents/MacOS/llamapulse-backend" --public-dir "${APP_DIR}/Contents/Resources/public" < "${SMOKE_FIFO}" > "${SMOKE_OUT}" 2> "${SMOKE_ERR}" &
+"${SMOKE_BIN}" --public-dir "${APP_DIR}/Contents/Resources/public" < "${SMOKE_FIFO}" > "${SMOKE_OUT}" 2> "${SMOKE_ERR}" &
 BACKEND_PID=$!
 exec 3>"${SMOKE_FIFO}"
 
