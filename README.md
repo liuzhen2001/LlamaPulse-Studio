@@ -2,11 +2,11 @@
 
 # ⚡ LlamaPulse Studio
 
-**轻量、原生、零依赖的 Windows 本地大模型工作台与实时遥测面板**
+**轻量、原生、零依赖的 Windows / macOS 本地大模型工作台与实时遥测面板**
 
-基于 **Native C# (.NET) + WebView2 + llama.cpp / Basalt** 构建 · 无需安装 Node.js / Python · 双击安装即用
+基于 **Native C# (.NET) + WebView2 / WKWebView + llama.cpp / Basalt** 构建 · 无需安装 Node.js / Python · 开箱即用
 
-[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0ea5e9?style=flat-square)](https://github.com)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20macOS%2013%2B-0ea5e9?style=flat-square)](https://github.com/liuzhen2001/LlamaPulse-Studio/releases/latest)
 [![Engine](https://img.shields.io/badge/Backend-llama.cpp-6366f1?style=flat-square)](https://github.com/ggml-org/llama.cpp)
 [![Release](https://img.shields.io/github/v/release/liuzhen2001/LlamaPulse-Studio?style=flat-square)](https://github.com/liuzhen2001/LlamaPulse-Studio/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/liuzhen2001/LlamaPulse-Studio/total?style=flat-square)](https://github.com/liuzhen2001/LlamaPulse-Studio/releases)
@@ -87,9 +87,11 @@
 ## 🚀 三步快速上手
 
 1. **安装软件**  
-   前往本仓库 **Releases** 页面下载 `LlamaPulse-Setup.exe`，双击运行按向导完成安装（约 3 秒）。（首次运行如出现 Windows「已保护你的电脑」提示，系个人开源项目暂未签名，点击「更多信息 → 仍要运行」即可，所有源码公开并附 SHA-256 校验）
+   - **Windows**：前往 **Releases** 下载 `LlamaPulse-Setup.exe`，双击运行按向导安装（若出现 SmartScreen 提示，点击「更多信息 → 仍要运行」）。  
+   - **macOS (Apple Silicon)**：前往 **Releases**（或 GitHub Actions 产物）下载 `LlamaPulse-Studio-macos-arm64.dmg`，拖入「应用程序」；首次打开未签名应用若被 Gatekeeper 拦截，在终端执行一次：  
+     `xattr -cr "/Applications/LlamaPulse Studio.app"`
 2. **一键获取推理引擎**  
-   打开 LlamaPulse Studio，点击引导卡片或进入 **设置 → 模型与引擎**，点击 **「⬇ 一键下载 / 更新」**，自动下载适配你显卡的引擎（RTX 50 系会优先推荐 Basalt，其他显卡为 `llama-server.exe`）。
+   打开 LlamaPulse Studio，点击引导卡片或进入 **设置 → 模型与引擎**，点击 **「⬇ 一键下载 / 更新」**（RTX 50 系推荐 Basalt，其他 Windows 显卡为 `llama-server.exe`，macOS 自动下载 Metal 加速版 `llama-server`）。
 3. **添加大模型即可对话**  
    在左侧 **「模型中心」** 直接搜索并下载模型（自动按显存推荐版本，支持断点续传）；也可手动把 `.gguf` / `.basalt` 文件放入模型目录，选好模型发消息即可自动加载。
 

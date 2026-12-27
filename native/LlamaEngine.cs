@@ -33,6 +33,13 @@ namespace LlamaPulseNative
 
     internal sealed class LlamaEngine : IDisposable
     {
+#if MACOS
+        public const string PlatformName = "macos";
+        public const string LlamaServerExeName = "llama-server";
+#else
+        public const string PlatformName = "windows";
+        public const string LlamaServerExeName = "llama-server.exe";
+#endif
         private readonly AppStore store;
         private readonly JobObjectManager jobManager;
         private readonly Action<string, object> broadcastFn;
@@ -97,6 +104,7 @@ namespace LlamaPulseNative
 
             lastHwStats = new Dictionary<string, object>(StringComparer.Ordinal)
             {
+                { "platform", PlatformName },
                 { "gpuName", "检测中..." },
                 { "gpuShortName", "GPU" },
                 { "cpuName", cpuName },
@@ -306,7 +314,7 @@ namespace LlamaPulseNative
                 string mmprojPath = JsonHelper.GetStr(cfg, "mmprojPath");
                 bool enableVision = JsonHelper.GetBool(cfg, "enableVision", true) && !string.IsNullOrEmpty(mmprojPath) && File.Exists(mmprojPath);
                 string llamaDir = JsonHelper.GetStr(cfg, "llamaDir");
-                bool llamaInstalled = isRemote || (!string.IsNullOrEmpty(llamaDir) && File.Exists(Path.Combine(llamaDir, "llama-server.exe")));
+                bool llamaInstalled = isRemote || (!string.IsNullOrEmpty(llamaDir) && File.Exists(Path.Combine(llamaDir, LlamaServerExeName)));
                 string basaltDir = JsonHelper.GetStr(cfg, "basaltDir");
                 string basaltExe = ResolveBasaltExe(basaltDir);
                 bool basaltExeFound = !string.IsNullOrEmpty(basaltExe);
@@ -320,6 +328,7 @@ namespace LlamaPulseNative
 
                 return new Dictionary<string, object>(StringComparer.Ordinal)
                 {
+                    { "platform", PlatformName },
                     { "state", effState },
                     { "error", isRemote ? "" : engineError },
                     { "pid", (!isRemote && llamaProc != null) ? (object)llamaProc.Id : null },
@@ -849,10 +858,10 @@ namespace LlamaPulseNative
                 else
                 {
                     string llamaDir = JsonHelper.GetStr(cfg, "llamaDir");
-                    string exePath = Path.Combine(llamaDir, "llama-server.exe");
+                    string exePath = Path.Combine(llamaDir, LlamaServerExeName);
                     if (!File.Exists(exePath))
                     {
-                        string msg = "未找到 llama-server.exe: " + exePath;
+                        string msg = "未找到 " + LlamaServerExeName + ": " + exePath;
                         SetEngineState("error", msg);
                         throw new Exception(msg);
                     }
@@ -1091,6 +1100,10 @@ namespace LlamaPulseNative
                     {
                         if (!child.HasExited)
                         {
+#if MACOS
+                            try { child.Kill(true); } catch { }
+                            try { child.WaitForExit(4000); } catch { }
+#else
                             using (var kp = Process.Start(new ProcessStartInfo("taskkill", "/PID " + child.Id + " /T /F")
                             {
                                 CreateNoWindow = true,
@@ -1104,6 +1117,7 @@ namespace LlamaPulseNative
                                 try { child.Kill(); } catch { }
                                 try { child.WaitForExit(3000); } catch { }
                             }
+#endif
                         }
                     }
                     catch
@@ -1211,7 +1225,7 @@ namespace LlamaPulseNative
         private async Task<AttemptResult> TrySpawnAndWaitAsync(Dictionary<string, object> cfg, bool enableMtp, bool flashAttn, string cacheTypeV, string label, bool enableVision, CancellationToken startToken)
         {
             string llamaDir = JsonHelper.GetStr(cfg, "llamaDir");
-            string exePath = Path.Combine(llamaDir, "llama-server.exe");
+            string exePath = Path.Combine(llamaDir, LlamaServerExeName);
             string modelPath = JsonHelper.GetStr(cfg, "modelPath");
             string modelAlias = JsonHelper.GetStr(cfg, "modelAlias", "local-model");
             int llamaPort = JsonHelper.GetInt(cfg, "llamaPort", 8088);
@@ -1225,7 +1239,7 @@ namespace LlamaPulseNative
                 if (i > 0 && args[i - 1] == "--api-key") masked.Add("***");
                 else masked.Add(QuoteArg(args[i]));
             }
-            PushLog(string.Format("[LlamaPulse] 启动引擎{0}: llama-server.exe {1}", string.IsNullOrEmpty(label) ? "" : " (" + label + ")", string.Join(" ", masked)), "stdout");
+            PushLog(string.Format("[LlamaPulse] 启动引擎{0}: {1} {2}", string.IsNullOrEmpty(label) ? "" : " (" + label + ")", LlamaServerExeName, string.Join(" ", masked)), "stdout");
 
             var argStrBuilder = new StringBuilder();
             for (int i = 0; i < args.Count; i++)
@@ -1249,6 +1263,13 @@ namespace LlamaPulseNative
             };
             // Pass API key via environment variable instead of CLI args
             psi.EnvironmentVariables["LLAMA_API_KEY"] = desiredKey;
+#if MACOS
+            if (!string.IsNullOrEmpty(llamaDir))
+            {
+                string prevDyld = psi.EnvironmentVariables.ContainsKey("DYLD_LIBRARY_PATH") ? psi.EnvironmentVariables["DYLD_LIBRARY_PATH"] : "";
+                psi.EnvironmentVariables["DYLD_LIBRARY_PATH"] = string.IsNullOrEmpty(prevDyld) ? llamaDir : (llamaDir + ":" + prevDyld);
+            }
+#endif
 
             return await SpawnAndWaitProcessAsync(psi, modelPath, modelAlias, llamaPort, "llama-server", 90000, startToken).ConfigureAwait(false);
         }
@@ -1293,6 +1314,10 @@ namespace LlamaPulseNative
                     {
                         if (!proc.HasExited)
                         {
+#if MACOS
+                            try { proc.Kill(true); } catch { }
+                            try { proc.WaitForExit(4000); } catch { }
+#else
                             using (var kp = Process.Start(new ProcessStartInfo("taskkill", "/PID " + proc.Id + " /T /F")
                             {
                                 CreateNoWindow = true,
@@ -1306,6 +1331,7 @@ namespace LlamaPulseNative
                                 try { proc.Kill(); } catch { }
                                 try { proc.WaitForExit(4000); } catch { }
                             }
+#endif
                         }
                     }
                     catch

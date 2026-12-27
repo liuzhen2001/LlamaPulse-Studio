@@ -4,7 +4,9 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.IO.Compression;
+#if !MACOS
 using System.Management;
+#endif
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
@@ -12,12 +14,51 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Xml;
+#if !MACOS
 using Microsoft.Win32;
+#endif
 
 namespace LlamaPulseNative
 {
     internal sealed class JobObjectManager : IDisposable
     {
+#if MACOS
+        private readonly object listLock = new object();
+        private readonly List<Process> tracked = new List<Process>();
+
+        public void Assign(Process proc)
+        {
+            if (proc == null) return;
+            lock (listLock)
+            {
+                tracked.RemoveAll(p =>
+                {
+                    try { return p.HasExited; }
+                    catch { return true; }
+                });
+                tracked.Add(proc);
+            }
+        }
+
+        public void Dispose()
+        {
+            List<Process> snapshot;
+            lock (listLock)
+            {
+                snapshot = new List<Process>(tracked);
+                tracked.Clear();
+            }
+            foreach (var p in snapshot)
+            {
+                try
+                {
+                    if (!p.HasExited) p.Kill(true);
+                }
+                catch { }
+                try { p.Dispose(); } catch { }
+            }
+        }
+#else
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
         private static extern IntPtr CreateJobObject(IntPtr lpJobAttributes, string lpName);
 
@@ -109,10 +150,40 @@ namespace LlamaPulseNative
                 jobHandle = IntPtr.Zero;
             }
         }
+#endif
     }
 
     internal static class SystemAndFiles
     {
+#if MACOS
+        private static string cachedMacGpuName = null;
+        private static double cachedMacVramTotalMiB = 0;
+
+        private static string RunMacCmd(string fileName, string args, int timeoutMs = 2000)
+        {
+            try
+            {
+                var psi = new ProcessStartInfo
+                {
+                    FileName = fileName,
+                    Arguments = args,
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true
+                };
+                using (var p = Process.Start(psi))
+                {
+                    if (p == null) return "";
+                    var readTask = p.StandardOutput.ReadToEndAsync();
+                    if (!p.WaitForExit(timeoutMs)) { try { p.Kill(true); } catch { } return ""; }
+                    if (!readTask.Wait(500)) return "";
+                    return p.ExitCode == 0 ? (readTask.Result ?? "").Trim() : "";
+                }
+            }
+            catch { return ""; }
+        }
+#else
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
         private class MEMORYSTATUSEX
         {
@@ -131,6 +202,7 @@ namespace LlamaPulseNative
         [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool GlobalMemoryStatusEx([In, Out] MEMORYSTATUSEX lpBuffer);
+#endif
 
         private static readonly HashSet<string> ProjectIgnoreDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
@@ -171,6 +243,32 @@ namespace LlamaPulseNative
         {
             usedGB = 0;
             totalGB = 0;
+#if MACOS
+            try
+            {
+                string totStr = RunMacCmd("/usr/sbin/sysctl", "-n hw.memsize");
+                long totBytes;
+                if (long.TryParse(totStr, out totBytes) && totBytes > 0)
+                {
+                    double tot = totBytes / 1073741824.0;
+                    totalGB = Math.Round(tot * 10.0) / 10.0;
+                    string vm = RunMacCmd("/usr/bin/vm_stat", "");
+                    long pageSize = 16384;
+                    var psMatch = Regex.Match(vm, @"page size of (\d+) bytes");
+                    if (psMatch.Success) long.TryParse(psMatch.Groups[1].Value, out pageSize);
+                    long active = 0, wired = 0, compressed = 0;
+                    var mAct = Regex.Match(vm, @"Pages active:\s+(\d+)");
+                    var mWire = Regex.Match(vm, @"Pages wired down:\s+(\d+)");
+                    var mComp = Regex.Match(vm, @"Pages occupied by compressor:\s+(\d+)");
+                    if (mAct.Success) long.TryParse(mAct.Groups[1].Value, out active);
+                    if (mWire.Success) long.TryParse(mWire.Groups[1].Value, out wired);
+                    if (mComp.Success) long.TryParse(mComp.Groups[1].Value, out compressed);
+                    double used = ((active + wired + compressed) * (double)pageSize) / 1073741824.0;
+                    usedGB = Math.Round(Math.Min(tot, Math.Max(0, used)) * 10.0) / 10.0;
+                }
+            }
+            catch { }
+#else
             try
             {
                 var mem = new MEMORYSTATUSEX();
@@ -183,6 +281,7 @@ namespace LlamaPulseNative
                 }
             }
             catch { }
+#endif
         }
 
         public static string GetLocalLanIpv4()
@@ -193,7 +292,8 @@ namespace LlamaPulseNative
                 string[] skipTokens = new[]
                 {
                     "virtual", "vmware", "hyper-v", "vbox", "docker", "wsl",
-                    "tailscale", "tap-", "wintun", "meta", "clash", "mihomo", "zerotier"
+                    "tailscale", "tap-", "wintun", "meta", "clash", "mihomo", "zerotier",
+                    "utun", "awdl", "llw", "bridge", "lo0"
                 };
                 NetworkInterface[] nics = NetworkInterface.GetAllNetworkInterfaces();
                 for (int i = 0; i < nics.Length; i++)
@@ -231,6 +331,17 @@ namespace LlamaPulseNative
             logicalCores = Environment.ProcessorCount;
             physicalCores = Math.Max(1, logicalCores / 2);
 
+#if MACOS
+            try
+            {
+                string brand = RunMacCmd("/usr/sbin/sysctl", "-n machdep.cpu.brand_string");
+                if (!string.IsNullOrWhiteSpace(brand)) cpuName = brand.Trim();
+                int pCores, lCores;
+                if (int.TryParse(RunMacCmd("/usr/sbin/sysctl", "-n hw.physicalcpu"), out pCores) && pCores > 0) physicalCores = pCores;
+                if (int.TryParse(RunMacCmd("/usr/sbin/sysctl", "-n hw.logicalcpu"), out lCores) && lCores > 0) logicalCores = lCores;
+            }
+            catch { }
+#else
             try
             {
                 using (var key = Registry.LocalMachine.OpenSubKey(@"HARDWARE\DESCRIPTION\System\CentralProcessor\0"))
@@ -257,6 +368,7 @@ namespace LlamaPulseNative
                 }
             }
             catch { }
+#endif
 
             cpuShortName = Regex.Replace(cpuName, @"\b\d+-Core Processor\b|\(R\)|\(TM\)|CPU\s*@.*", "", RegexOptions.IgnoreCase);
             cpuShortName = Regex.Replace(cpuShortName, @"\s+", " ").Trim();
@@ -294,6 +406,9 @@ namespace LlamaPulseNative
 
         public static Dictionary<string, object> QueryNvidiaSmi()
         {
+#if MACOS
+            return QueryMacGpuStats();
+#else
             try
             {
                 var psi = new ProcessStartInfo
@@ -365,7 +480,81 @@ namespace LlamaPulseNative
             {
                 return null;
             }
+#endif
         }
+
+#if MACOS
+        private static Dictionary<string, object> QueryMacGpuStats()
+        {
+            try
+            {
+                if (cachedMacGpuName == null)
+                {
+                    string brand = RunMacCmd("/usr/sbin/sysctl", "-n machdep.cpu.brand_string");
+                    cachedMacGpuName = !string.IsNullOrWhiteSpace(brand)
+                        ? (brand.Trim() + " (Metal)")
+                        : "Apple Silicon GPU (Metal)";
+                }
+                if (cachedMacVramTotalMiB <= 0)
+                {
+                    long wiredMb;
+                    if (long.TryParse(RunMacCmd("/usr/sbin/sysctl", "-n iogpu.wired_limit_mb"), out wiredMb) && wiredMb > 0)
+                    {
+                        cachedMacVramTotalMiB = wiredMb;
+                    }
+                    else
+                    {
+                        long memBytes;
+                        if (long.TryParse(RunMacCmd("/usr/sbin/sysctl", "-n hw.memsize"), out memBytes) && memBytes > 0)
+                        {
+                            cachedMacVramTotalMiB = Math.Round((memBytes / 1048576.0) * 0.75);
+                        }
+                    }
+                }
+
+                double gUtil = 0;
+                double vUsed = 0;
+                string io = RunMacCmd("/usr/sbin/ioreg", "-r -d 1 -w 0 -c IOAccelerator");
+                if (!string.IsNullOrEmpty(io))
+                {
+                    var uMatch = Regex.Match(io, "\"Device Utilization %\"\\s*=\\s*(\\d+)");
+                    if (uMatch.Success) double.TryParse(uMatch.Groups[1].Value, NumberStyles.Any, CultureInfo.InvariantCulture, out gUtil);
+                    var mInUse = Regex.Match(io, "\"In use system memory\"\\s*=\\s*(\\d+)");
+                    var mAlloc = Regex.Match(io, "\"Alloc system memory\"\\s*=\\s*(\\d+)");
+                    double usedBytes = 0;
+                    if (mInUse.Success) double.TryParse(mInUse.Groups[1].Value, NumberStyles.Any, CultureInfo.InvariantCulture, out usedBytes);
+                    else if (mAlloc.Success) double.TryParse(mAlloc.Groups[1].Value, NumberStyles.Any, CultureInfo.InvariantCulture, out usedBytes);
+                    if (usedBytes > 0) vUsed = Math.Round(usedBytes / 1048576.0);
+                }
+
+                string shortName = cachedMacGpuName.Replace("Apple ", "").Replace(" (Metal)", "").Trim();
+                if (string.IsNullOrEmpty(shortName)) shortName = "Metal GPU";
+
+                return new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    { "platform", "macos" },
+                    { "unifiedMemory", true },
+                    { "gpuName", cachedMacGpuName },
+                    { "gpuShortName", shortName },
+                    { "vramUsedMiB", vUsed },
+                    { "vramTotalMiB", cachedMacVramTotalMiB },
+                    { "gpuUtil", gUtil },
+                    { "gpuTemp", 0 },
+                    { "powerDrawW", 0 },
+                    { "powerLimitW", 0 },
+                    { "computeCap", 0.0 },
+                    { "supportsBasalt", false },
+                    { "supportsNvfp4", false },
+                    { "recommendedEngine", "metal" },
+                    { "engineRecommendReason", "检测到 Apple Silicon (Metal 统一内存加速)：推荐一键下载官方 macOS ARM64 Metal 版 llama.cpp。" }
+                };
+            }
+            catch
+            {
+                return null;
+            }
+        }
+#endif
 
         private static bool IsReparsePoint(FileSystemInfo fsi)
         {
@@ -413,7 +602,11 @@ namespace LlamaPulseNative
                         var fi = entry as FileInfo;
                         if (fi == null) continue;
                         bool isGguf = fi.Name.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase);
+#if MACOS
+                        bool isBasalt = false;
+#else
                         bool isBasalt = fi.Name.EndsWith(".basalt", StringComparison.OrdinalIgnoreCase);
+#endif
                         if (!isGguf && !isBasalt) continue;
                         if (isGguf && Regex.IsMatch(fi.Name, @"^(mmproj|dflash-|dspark-|eagle-|draft-|mtp-|.*imatrix|.*engram)", RegexOptions.IgnoreCase)) continue;
 

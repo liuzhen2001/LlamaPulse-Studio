@@ -1,0 +1,39 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <AssemblyName>llamapulse-backend</AssemblyName>
+    <RootNamespace>LlamaPulseNative</RootNamespace>
+    <Version>1.8.1</Version>
+    <FileVersion>1.8.1.0</FileVersion>
+    <AssemblyVersion>1.8.1.0</AssemblyVersion>
+    <InformationalVersion>1.8.1</InformationalVersion>
+    <DefineConstants>$(DefineConstants);MACOS</DefineConstants>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <PublishSingleFile>true</PublishSingleFile>
+    <SelfContained>true</SelfContained>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <InvariantGlobalization>false</InvariantGlobalization>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="MacProgram.cs" />
+    <Compile Include="..\native\ModelsAndStore.cs" />
+    <Compile Include="..\native\SystemAndFiles.cs" />
+    <Compile Include="..\native\LlamaEngine.cs" />
+    <Compile Include="..\native\EngineDownloader.cs" />
+    <Compile Include="..\native\ModelHubService.cs" />
+    <Compile Include="..\native\AppUpdater.cs" />
+    <Compile Include="..\native\WebSearchService.cs" />
+    <Compile Include="..\native\BackendServer.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="..\public\index.html" LogicalName="index.html" />
+    <EmbeddedResource Include="..\public\styles.css" LogicalName="styles.css" />
+    <EmbeddedResource Include="..\public\i18n.js" LogicalName="i18n.js" />
+    <EmbeddedResource Include="..\public\app.js" LogicalName="app.js" />
+  </ItemGroup>
+</Project>

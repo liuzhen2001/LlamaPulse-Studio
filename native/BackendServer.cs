@@ -11,7 +11,9 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+#if !MACOS
 using System.Windows.Forms;
+#endif
 
 namespace LlamaPulseNative
 {
@@ -27,7 +29,11 @@ namespace LlamaPulseNative
         private readonly ModelHubService modelHub;
         private readonly AppUpdater appUpdater;
         private readonly Action onShutdownRequested;
+#if MACOS
+        private readonly Func<bool, string, string> pickFolderHandler;
+#else
         private readonly Func<Form> getOwnerForm;
+#endif
 
         private readonly HttpListener listener = new HttpListener();
         private readonly HttpClient chatHttp;
@@ -55,6 +61,19 @@ namespace LlamaPulseNative
             { ".ico", "image/x-icon" }
         };
 
+#if MACOS
+        public BackendServer(string appDir, int appPort, string authToken, AppStore store, JobObjectManager jobManager, Action onShutdownRequested, Func<bool, string, string> pickFolderHandler, string publicDirOverride = null)
+        {
+            this.appDir = appDir;
+            this.resolvedPublicDir = !string.IsNullOrEmpty(publicDirOverride)
+                ? Path.GetFullPath(publicDirOverride)
+                : Path.GetFullPath(Path.Combine(appDir, "public"));
+            this.appPort = appPort;
+            this.authToken = authToken;
+            this.store = store;
+            this.onShutdownRequested = onShutdownRequested;
+            this.pickFolderHandler = pickFolderHandler;
+#else
         public BackendServer(string appDir, int appPort, string authToken, AppStore store, JobObjectManager jobManager, Action onShutdownRequested, Func<Form> getOwnerForm)
         {
             this.appDir = appDir;
@@ -64,6 +83,7 @@ namespace LlamaPulseNative
             this.store = store;
             this.onShutdownRequested = onShutdownRequested;
             this.getOwnerForm = getOwnerForm;
+#endif
 
             var handler = new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false };
             chatHttp = new HttpClient(handler);
@@ -1209,6 +1229,13 @@ namespace LlamaPulseNative
 
         private string PickFolderNative(bool isProject, string initialDir)
         {
+#if MACOS
+            try
+            {
+                return pickFolderHandler != null ? (pickFolderHandler(isProject, initialDir) ?? "") : "";
+            }
+            catch { return ""; }
+#else
             string picked = "";
             var owner = getOwnerForm != null ? getOwnerForm() : null;
             Func<string> showDlg = () =>
@@ -1235,6 +1262,7 @@ namespace LlamaPulseNative
                 t.Join();
             }
             return picked;
+#endif
         }
 
         private static string EngineKeySignature(Dictionary<string, object> cfg)

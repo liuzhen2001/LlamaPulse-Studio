@@ -3,6 +3,10 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
+#if NET
+using System.Formats.Tar;
+using System.Runtime.InteropServices;
+#endif
 using System.Net;
 using System.Net.Http;
 using System.Security.Cryptography;
@@ -201,6 +205,54 @@ namespace LlamaPulseNative
                 throw new Exception("引擎安装目录不能为空");
             }
             string full = Path.GetFullPath(targetDir.Trim());
+#if MACOS
+            char sep = Path.DirectorySeparatorChar;
+            string trimFull = full.TrimEnd(sep);
+            if (string.IsNullOrEmpty(trimFull) || trimFull == "/")
+            {
+                throw new Exception("禁止将根目录作为引擎安装目录，请选择独立子文件夹");
+            }
+            string normAppMac = Path.GetFullPath(appDir).TrimEnd(sep);
+            if (string.Equals(trimFull, normAppMac, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new Exception("禁止将软件主目录直接作为引擎覆盖目录，请选择 llama-cpp 子目录");
+            }
+            string homeMac = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            string[] blockedMacExact = new[]
+            {
+                "/System", "/Library", "/Applications", "/usr", "/bin", "/sbin", "/etc", "/var", "/Users",
+                homeMac,
+                !string.IsNullOrEmpty(homeMac) ? Path.Combine(homeMac, "Desktop") : "",
+                !string.IsNullOrEmpty(homeMac) ? Path.Combine(homeMac, "Documents") : "",
+                !string.IsNullOrEmpty(homeMac) ? Path.Combine(homeMac, "Downloads") : ""
+            };
+            for (int i = 0; i < blockedMacExact.Length; i++)
+            {
+                string bd = blockedMacExact[i];
+                if (string.IsNullOrWhiteSpace(bd)) continue;
+                string normBd = Path.GetFullPath(bd).TrimEnd(sep);
+                if (string.Equals(trimFull, normBd, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new Exception("为防止误删文件，禁止直接使用系统或用户主目录作为引擎目录: " + normBd);
+                }
+                if (i <= 7 && trimFull.StartsWith(normBd + sep, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new Exception("为保障系统安全，禁止将引擎下载到系统保护目录: " + normBd);
+                }
+            }
+            string curMac = trimFull;
+            while (!string.IsNullOrEmpty(curMac) && curMac != "/")
+            {
+                if (Directory.Exists(curMac) && (File.GetAttributes(curMac) & FileAttributes.ReparsePoint) != 0)
+                {
+                    throw new Exception("引擎安装目录路径包含符号链接，已拒绝写入");
+                }
+                string parent = Path.GetDirectoryName(curMac);
+                if (string.IsNullOrEmpty(parent) || string.Equals(parent, curMac, StringComparison.Ordinal)) break;
+                curMac = parent.TrimEnd(sep);
+            }
+            return full;
+#else
             string root = Path.GetPathRoot(full);
             if (!string.IsNullOrEmpty(root) && string.Equals(full.TrimEnd('\\'), root.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
             {
@@ -249,10 +301,14 @@ namespace LlamaPulseNative
                 cur = parent.TrimEnd('\\');
             }
             return full;
+#endif
         }
 
         private static void KillProcessTree(Process proc)
         {
+#if MACOS
+            try { if (!proc.HasExited) proc.Kill(true); } catch { }
+#else
             try
             {
                 if (proc.HasExited) return;
@@ -267,6 +323,7 @@ namespace LlamaPulseNative
             }
             catch { }
             try { if (!proc.HasExited) proc.Kill(); } catch { }
+#endif
         }
 
         private async Task<bool> RunToolProcessAsync(string exePath, string args, string workDir, int timeoutMs, CancellationToken ct)
@@ -306,6 +363,11 @@ namespace LlamaPulseNative
 
         private async Task StartBasaltDownloadAsync(string requestedDir)
         {
+#if MACOS
+            EmitStatus("error", "Basalt NVFP4 引擎仅支持 Windows NVIDIA RTX 50 系显卡，macOS 请下载 Metal 版 llama.cpp", 0, "metal", "", 0, 0, "", 0, 0, 0, "");
+            await Task.CompletedTask.ConfigureAwait(false);
+            return;
+#else
             string targetDir = (requestedDir ?? "").Trim();
             if (string.IsNullOrEmpty(targetDir)) targetDir = Path.Combine(appDir, "basalt");
             targetDir = ValidateEngineTargetDir(targetDir);
@@ -657,6 +719,7 @@ namespace LlamaPulseNative
                 }
                 try { cts.Dispose(); } catch { }
             }
+#endif
         }
 
         public static Dictionary<string, object> CheckEngineDir(string dir)
@@ -664,6 +727,7 @@ namespace LlamaPulseNative
             bool exists = false;
             bool hasCuda = false;
             bool hasVulkan = false;
+            bool hasMetal = false;
             string exePath = "";
             string normalized = (dir ?? "").Trim();
 
@@ -671,12 +735,18 @@ namespace LlamaPulseNative
             {
                 try
                 {
-                    exePath = Path.Combine(normalized, "llama-server.exe");
+                    exePath = Path.Combine(normalized, LlamaEngine.LlamaServerExeName);
                     exists = File.Exists(exePath);
                     if (exists)
                     {
+#if MACOS
+                        hasMetal = File.Exists(Path.Combine(normalized, "libggml-metal.dylib")) ||
+                                   File.Exists(Path.Combine(normalized, "ggml-metal.metal")) ||
+                                   RuntimeInformation.ProcessArchitecture == Architecture.Arm64;
+#else
                         hasCuda = File.Exists(Path.Combine(normalized, "ggml-cuda.dll"));
                         hasVulkan = File.Exists(Path.Combine(normalized, "ggml-vulkan.dll"));
+#endif
                     }
                 }
                 catch { }
@@ -688,7 +758,8 @@ namespace LlamaPulseNative
                 { "exists", exists },
                 { "exePath", exists ? exePath : "" },
                 { "hasCuda", hasCuda },
-                { "hasVulkan", hasVulkan }
+                { "hasVulkan", hasVulkan },
+                { "hasMetal", hasMetal }
             };
         }
 
@@ -714,7 +785,12 @@ namespace LlamaPulseNative
                 long sz = JsonHelper.GetLong(ad, "size", 0);
                 string digest = JsonHelper.GetStr(ad, "digest", "").Trim();
                 if (!string.IsNullOrEmpty(name) && !string.IsNullOrEmpty(url) &&
-                    Regex.IsMatch(name, @"bin-win-.*-x64\.zip$", RegexOptions.IgnoreCase))
+#if MACOS
+                    Regex.IsMatch(name, @"bin-macos-(arm64|x64)\.(tar\.gz|zip)$", RegexOptions.IgnoreCase)
+#else
+                    Regex.IsMatch(name, @"bin-win-.*-x64\.zip$", RegexOptions.IgnoreCase)
+#endif
+                )
                 {
                     matched.Add(new ReleaseAsset { Name = name, Url = url, Size = sz, Digest = digest });
                 }
@@ -734,7 +810,7 @@ namespace LlamaPulseNative
 
         private static readonly HashSet<string> EngineBackupExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            ".exe", ".dll", ".pdb", ".txt", ".md", ".json", ".bin"
+            ".exe", ".dll", ".dylib", ".so", ".metal", ".pdb", ".txt", ".md", ".json", ".bin"
         };
 
         private static void BackupExistingEngineFiles(string dstDir, string backupDir, List<string> backedUpEntries)
@@ -748,8 +824,13 @@ namespace LlamaPulseNative
                 if (name.StartsWith(".staging_", StringComparison.OrdinalIgnoreCase) ||
                     name.StartsWith(".bak_", StringComparison.OrdinalIgnoreCase)) continue;
                 string ext = Path.GetExtension(name);
-                if (string.Equals(ext, ".zip", StringComparison.OrdinalIgnoreCase)) continue;
+                if (string.Equals(ext, ".zip", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(ext, ".gz", StringComparison.OrdinalIgnoreCase)) continue;
+#if MACOS
+                if (!EngineBackupExts.Contains(ext) && !name.StartsWith("llama-", StringComparison.OrdinalIgnoreCase)) continue;
+#else
                 if (!EngineBackupExts.Contains(ext)) continue;
+#endif
 
                 string bakFile = Path.Combine(backupDir, name);
                 if (File.Exists(bakFile)) File.Delete(bakFile);
@@ -763,21 +844,28 @@ namespace LlamaPulseNative
             detail = "";
             if (!File.Exists(exePath))
             {
-                detail = "未找到 llama-server.exe";
+                detail = "未找到 " + LlamaEngine.LlamaServerExeName;
                 return false;
             }
             try
             {
+                string workDir = Path.GetDirectoryName(exePath);
                 var psi = new ProcessStartInfo
                 {
                     FileName = exePath,
                     Arguments = "--version",
-                    WorkingDirectory = Path.GetDirectoryName(exePath),
+                    WorkingDirectory = workDir,
                     UseShellExecute = false,
                     CreateNoWindow = true,
                     RedirectStandardOutput = true,
                     RedirectStandardError = true
                 };
+#if MACOS
+                if (!string.IsNullOrEmpty(workDir))
+                {
+                    psi.EnvironmentVariables["DYLD_LIBRARY_PATH"] = workDir;
+                }
+#endif
                 using (var proc = Process.Start(psi))
                 {
                     if (proc == null)
@@ -866,6 +954,22 @@ namespace LlamaPulseNative
 
         public async Task StartDownloadAsync(string requestedDir, string backend)
         {
+#if MACOS
+            string defaultBackend = RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? "metal" : "macos-x64";
+            string chosenBackendPre = string.IsNullOrEmpty(backend) ? defaultBackend : backend.Trim().ToLowerInvariant();
+            if (chosenBackendPre == "basalt")
+            {
+                EmitStatus("error", "Basalt NVFP4 引擎仅支持 Windows NVIDIA RTX 50 系显卡，macOS 请下载 Metal 版 llama.cpp", 0, defaultBackend, "", 0, 0, "", 0, 0, 0, "");
+                return;
+            }
+            string targetDir = (requestedDir ?? "").Trim();
+            if (string.IsNullOrEmpty(targetDir))
+            {
+                targetDir = Path.Combine(AppStore.ResolveBaseDataDir(appDir), "llama-cpp");
+            }
+            targetDir = ValidateEngineTargetDir(targetDir);
+            string chosenBackend = chosenBackendPre;
+#else
             string chosenBackendPre = string.IsNullOrEmpty(backend) ? "cuda13" : backend.Trim().ToLowerInvariant();
             if (chosenBackendPre == "basalt")
             {
@@ -878,6 +982,8 @@ namespace LlamaPulseNative
                 targetDir = Path.Combine(appDir, "llama-cpp");
             }
             targetDir = ValidateEngineTargetDir(targetDir);
+            string chosenBackend = string.IsNullOrEmpty(backend) ? "cuda13" : backend.Trim().ToLowerInvariant();
+#endif
 
             CancellationTokenSource cts;
             lock (dlLock)
@@ -888,7 +994,6 @@ namespace LlamaPulseNative
                 cts = activeCts;
             }
 
-            string chosenBackend = string.IsNullOrEmpty(backend) ? "cuda13" : backend.Trim().ToLowerInvariant();
             var tempZips = new List<string>();
             string runId = Guid.NewGuid().ToString("N").Substring(0, 8);
             string stagingDir = Path.Combine(targetDir, ".staging_" + runId);
@@ -1050,8 +1155,64 @@ namespace LlamaPulseNative
                 for (int i = 0; i < tempZips.Count; i++)
                 {
                     cts.Token.ThrowIfCancellationRequested();
-                    EmitStatus("extracting", string.Format("正在安全解压 ({0}/{1}) {2}...", i + 1, tempZips.Count, downloadQueue[i].Name), 88 + (int)Math.Round(((i + 1.0) / tempZips.Count) * 7.0), chosenBackend, tag, i + 1, tempZips.Count, downloadQueue[i].Name, 0, 0, 0, targetDir);
+                    string pkgName = downloadQueue[i].Name;
+                    EmitStatus("extracting", string.Format("正在安全解压 ({0}/{1}) {2}...", i + 1, tempZips.Count, pkgName), 88 + (int)Math.Round(((i + 1.0) / tempZips.Count) * 7.0), chosenBackend, tag, i + 1, tempZips.Count, pkgName, 0, 0, 0, targetDir);
 
+#if MACOS
+                    if (pkgName.EndsWith(".tar.gz", StringComparison.OrdinalIgnoreCase))
+                    {
+                        // Pre-validate tar archive entries before extracting with /usr/bin/tar (preserves mode & dylib symlinks)
+                        using (var fsTar = File.OpenRead(tempZips[i]))
+                        using (var gz = new GZipStream(fsTar, CompressionMode.Decompress))
+                        using (var tr = new TarReader(gz))
+                        {
+                            TarEntry entry;
+                            while ((entry = tr.GetNextEntry(false)) != null)
+                            {
+                                cts.Token.ThrowIfCancellationRequested();
+                                totalEntries++;
+                                if (totalEntries > MaxZipEntries)
+                                    throw new Exception("压缩包条目数量异常超出上限");
+                                string entryName = (entry.Name ?? "").Replace('\\', '/');
+                                if (entryName.StartsWith("/") || entryName.Contains(".."))
+                                    throw new Exception("压缩包包含非法路径: " + entryName);
+                                if (entry.EntryType == TarEntryType.RegularFile)
+                                {
+                                    cumulativeExtracted += Math.Max(0, entry.Length);
+                                    if (cumulativeExtracted > MaxTotalExtractedBytes)
+                                        throw new Exception("解压总大小异常超出 4GB 上限");
+                                }
+                                else if (entry.EntryType == TarEntryType.SymbolicLink || entry.EntryType == TarEntryType.HardLink)
+                                {
+                                    string linkTarget = (entry.LinkName ?? "").Replace('\\', '/');
+                                    if (linkTarget.StartsWith("/"))
+                                        throw new Exception("压缩包包含绝对路径链接: " + entryName);
+                                    string entryDir = Path.GetDirectoryName(Path.GetFullPath(Path.Combine(resolvedStaging, entryName))) ?? resolvedStaging;
+                                    string resolvedLink = Path.GetFullPath(Path.Combine(entryDir, linkTarget));
+                                    if (!resolvedLink.StartsWith(stagingPrefix, StringComparison.Ordinal))
+                                        throw new Exception("压缩包包含越界链接: " + entryName);
+                                }
+                            }
+                        }
+
+                        var tarPsi = new ProcessStartInfo
+                        {
+                            FileName = "/usr/bin/tar",
+                            Arguments = "-xzf " + LlamaEngine.QuoteArg(tempZips[i]) + " -C " + LlamaEngine.QuoteArg(resolvedStaging),
+                            UseShellExecute = false,
+                            CreateNoWindow = true,
+                            RedirectStandardError = true
+                        };
+                        using (var tp = Process.Start(tarPsi))
+                        {
+                            if (tp == null || !tp.WaitForExit(120000) || tp.ExitCode != 0)
+                            {
+                                throw new Exception("解压 tar.gz 失败");
+                            }
+                        }
+                        continue;
+                    }
+#endif
                     using (var zip = ZipFile.OpenRead(tempZips[i]))
                     {
                         foreach (var entry in zip.Entries)
@@ -1082,18 +1243,28 @@ namespace LlamaPulseNative
                     }
                 }
 
-                // Locate llama-server.exe inside stagingDir (handles flat or nested archive layout)
+                // Locate llama-server binary inside stagingDir (handles flat or nested archive layout)
                 string stagingContentDir = stagingDir;
-                if (!File.Exists(Path.Combine(stagingDir, "llama-server.exe")))
+                if (!File.Exists(Path.Combine(stagingDir, LlamaEngine.LlamaServerExeName)))
                 {
-                    string[] found = Directory.GetFiles(stagingDir, "llama-server.exe", SearchOption.AllDirectories);
+                    string[] found = Directory.GetFiles(stagingDir, LlamaEngine.LlamaServerExeName, SearchOption.AllDirectories);
                     if (found.Length > 0) stagingContentDir = Path.GetDirectoryName(found[0]);
                 }
-                string stagedExe = Path.Combine(stagingContentDir, "llama-server.exe");
+                string stagedExe = Path.Combine(stagingContentDir, LlamaEngine.LlamaServerExeName);
                 if (!File.Exists(stagedExe) || new FileInfo(stagedExe).Length <= 0)
                 {
-                    throw new Exception("解压完成但未在压缩包中找到有效的 llama-server.exe");
+                    throw new Exception("解压完成但未在压缩包中找到有效的 " + LlamaEngine.LlamaServerExeName);
                 }
+#if MACOS
+                try
+                {
+                    using (var cp = Process.Start(new ProcessStartInfo("/bin/chmod", "+x " + LlamaEngine.QuoteArg(stagedExe)) { UseShellExecute = false, CreateNoWindow = true }))
+                    {
+                        if (cp != null) cp.WaitForExit(5000);
+                    }
+                }
+                catch { }
+#endif
 
                 // Only stop the currently running engine right before swapping verified files in
                 EmitStatus("extracting", "正在切换新版引擎文件...", 97, chosenBackend, tag, downloadQueue.Count, downloadQueue.Count, "", 0, 0, 0, targetDir);
@@ -1108,7 +1279,7 @@ namespace LlamaPulseNative
                     BackupExistingEngineFiles(targetDir, backupDir, backedUpEntries);
                     MoveDirectoryContents(stagingContentDir, targetDir, backupDir, movedEntries, backedUpEntries);
 
-                    string swappedExe = Path.Combine(targetDir, "llama-server.exe");
+                    string swappedExe = Path.Combine(targetDir, LlamaEngine.LlamaServerExeName);
                     string smokeDetail;
                     if (!VerifyEngineSmokeTest(swappedExe, out smokeDetail))
                     {
@@ -1126,9 +1297,9 @@ namespace LlamaPulseNative
                 }
 
                 string detectedDir = targetDir;
-                if (!File.Exists(Path.Combine(detectedDir, "llama-server.exe")))
+                if (!File.Exists(Path.Combine(detectedDir, LlamaEngine.LlamaServerExeName)))
                 {
-                    throw new Exception("引擎文件切换失败，未找到 llama-server.exe");
+                    throw new Exception("引擎文件切换失败，未找到 " + LlamaEngine.LlamaServerExeName);
                 }
 
                 store.SetConfigKey("llamaDir", detectedDir);
@@ -1168,6 +1339,31 @@ namespace LlamaPulseNative
         private static List<ReleaseAsset> SelectAssetsForBackend(List<ReleaseAsset> assets, string backend)
         {
             var result = new List<ReleaseAsset>();
+#if MACOS
+            string wantArch = (backend == "macos-x64") ? "x64" : "arm64";
+            foreach (var a in assets)
+            {
+                if (a.Name.StartsWith("llama-", StringComparison.OrdinalIgnoreCase) &&
+                    a.Name.IndexOf("-bin-macos-" + wantArch, StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    result.Add(a);
+                    break;
+                }
+            }
+            if (result.Count == 0)
+            {
+                foreach (var a in assets)
+                {
+                    if (a.Name.StartsWith("llama-", StringComparison.OrdinalIgnoreCase) &&
+                        a.Name.IndexOf("-bin-macos-", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        result.Add(a);
+                        break;
+                    }
+                }
+            }
+            return result;
+#else
             if (backend == "cuda13" || backend == "cuda12")
             {
                 string verPrefix = backend == "cuda13" ? "cuda-13" : "cuda-12";
@@ -1226,6 +1422,7 @@ namespace LlamaPulseNative
                 }
             }
             return result;
+#endif
         }
 
         public void Dispose()

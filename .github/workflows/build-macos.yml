@@ -1,0 +1,63 @@
+name: Build macOS App & DMG
+
+on:
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: 'Target architecture'
+        required: true
+        default: 'arm64'
+        type: choice
+        options:
+          - arm64
+          - x64
+      upload_release_tag:
+        description: 'Optional existing Release tag to attach the DMG (e.g. v1.8.1)'
+        required: false
+        default: ''
+        type: string
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Build .app, run live backend smoke test, and package .dmg
+        shell: bash
+        run: |
+          ARCH="${{ github.event.inputs.arch || 'arm64' }}"
+          bash macos/build-macos.sh "${ARCH}"
+
+      - name: Upload DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LlamaPulse-Studio-macos-${{ github.event.inputs.arch || 'arm64' }}
+          path: |
+            dist/*.dmg
+            dist/*.dmg.sha256
+
+      - name: Attach DMG to GitHub Release (if tag or input provided)
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event.inputs.upload_release_tag != '')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ github.event.inputs.upload_release_tag || github.ref_name }}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/*.dmg dist/*.dmg.sha256 --clobber
+          else
+            echo "Release ${TAG} does not exist yet — artifact uploaded to Actions run."
+          fi

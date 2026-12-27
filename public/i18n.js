@@ -519,6 +519,8 @@
     'NVIDIA CUDA 12.4 (llama.cpp · 旧版 N 卡)': 'NVIDIA CUDA 12.4 (llama.cpp · Older NVIDIA)',
     'Vulkan 通用 GPU 加速 (llama.cpp ~39MB)': 'Vulkan Universal GPU (llama.cpp ~39MB)',
     '纯 CPU 兼容版 (llama.cpp ~25MB)': 'CPU Compatible (llama.cpp ~25MB)',
+    'Apple Silicon Metal (llama.cpp · 推荐)': 'Apple Silicon Metal (llama.cpp · Rec.)',
+    'macOS Intel x64 (llama.cpp)': 'macOS Intel x64 (llama.cpp)',
     '⚡ Basalt 原生引擎专属参数 (Blackwell NVFP4)': '⚡ Basalt Native Engine Options (Blackwell NVFP4)',
     'KV 缓存精度 (--kv)': 'KV Cache Precision (--kv)',
     '视觉编码器 (--vision)': 'Vision Encoder (--vision)',

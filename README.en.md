@@ -2,11 +2,11 @@
 
 # ⚡ LlamaPulse Studio
 
-**A lightweight, native, zero-dependency local LLM workstation and real-time telemetry dashboard for Windows**
+**A lightweight, native, zero-dependency local LLM workstation and real-time telemetry dashboard for Windows & macOS**
 
-Built with **Native C# (.NET) + WebView2 + llama.cpp / Basalt** · No Node.js / Python required · Double-click to install
+Built with **Native C# (.NET) + WebView2 / WKWebView + llama.cpp / Basalt** · No Node.js / Python required
 
-[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0ea5e9?style=flat-square)](https://github.com/liuzhen2001/LlamaPulse-Studio)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20macOS%2013%2B-0ea5e9?style=flat-square)](https://github.com/liuzhen2001/LlamaPulse-Studio/releases/latest)
 [![Engine](https://img.shields.io/badge/Backend-llama.cpp-6366f1?style=flat-square)](https://github.com/ggml-org/llama.cpp)
 [![Release](https://img.shields.io/github/v/release/liuzhen2001/LlamaPulse-Studio?style=flat-square)](https://github.com/liuzhen2001/LlamaPulse-Studio/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/liuzhen2001/LlamaPulse-Studio/total?style=flat-square)](https://github.com/liuzhen2001/LlamaPulse-Studio/releases)
@@ -74,8 +74,10 @@ Running local LLMs on Windows usually means terminal commands, environment setup
 
 ## 🚀 Quick Start
 
-1. **Install** — Download `LlamaPulse-Setup.exe` from [Releases](https://github.com/liuzhen2001/LlamaPulse-Studio/releases/latest) and run the wizard (~3 seconds). *(If Windows SmartScreen warns "Unknown publisher", click **More info → Run anyway** — this is an unsigned open-source build with SHA-256 checksums.)*
-2. **Get the engine** — Open LlamaPulse Studio, go to **Settings → Models & Engine**, and click **Download / Update** to fetch the engine for your GPU (Basalt is recommended on RTX 50-series, `llama-server.exe` otherwise).
+1. **Install**
+   - **Windows**: Download `LlamaPulse-Setup.exe` from [Releases](https://github.com/liuzhen2001/LlamaPulse-Studio/releases/latest) and run the wizard (~3 seconds). *(If SmartScreen warns "Unknown publisher", click **More info → Run anyway**.)*
+   - **macOS (Apple Silicon)**: Download `LlamaPulse-Studio-macos-arm64.dmg` from Releases (or Actions artifacts) and drag it to **Applications**. On first launch of an unsigned build, run once in Terminal: `xattr -cr "/Applications/LlamaPulse Studio.app"`.
+2. **Get the engine** — Open LlamaPulse Studio, go to **Settings → Models & Engine**, and click **Download / Update** to fetch the engine for your GPU (Basalt on RTX 50-series, `llama-server.exe` on other Windows GPUs, Metal-accelerated `llama-server` on macOS).
 3. **Add a model** — Search and download models right from the built-in **Model Hub** (versions are recommended for your VRAM), or drop `.gguf` / `.basalt` files into your model folder, pick one in the input box, and start chatting.
 
 ## 🛠️ Build from Source

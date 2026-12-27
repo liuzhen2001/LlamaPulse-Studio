@@ -17,9 +17,17 @@ namespace LlamaPulseNative
         public const string ReleasesApiUrl = "https://api.github.com/repos/liuzhen2001/LlamaPulse-Studio/releases/latest";
         public const string ReleasesListUrl = "https://api.github.com/repos/liuzhen2001/LlamaPulse-Studio/releases?per_page=5";
         public const string ReleasesPageUrl = "https://github.com/liuzhen2001/LlamaPulse-Studio/releases";
+#if MACOS
+        private static readonly string SetupAssetName = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.Arm64
+            ? "LlamaPulse-Studio-macos-arm64.dmg"
+            : "LlamaPulse-Studio-macos-x64.dmg";
+        private static readonly string ShaAssetName = SetupAssetName + ".sha256";
+        private const long MaxInstallerBytes = 150L * 1024 * 1024;
+#else
         private const string SetupAssetName = "LlamaPulse-Setup.exe";
         private const string ShaAssetName = "LlamaPulse-Setup.exe.sha256";
         private const long MaxInstallerBytes = 50L * 1024 * 1024;
+#endif
         private const int MaxApiBytes = 2 * 1024 * 1024;
 
         private readonly string appDir;
@@ -423,8 +431,14 @@ namespace LlamaPulseNative
                 {
                     throw new Exception("更新临时目录存在不安全的链接点，已中止");
                 }
+#if MACOS
+                string extDmg = ".dmg";
+                tmpFile = Path.Combine(tempDir, "LlamaPulse-Studio-" + safeTag + extDmg + ".tmp");
+                finalFile = Path.Combine(tempDir, "LlamaPulse-Studio-" + safeTag + extDmg);
+#else
                 tmpFile = Path.Combine(tempDir, "LlamaPulse-Setup-" + safeTag + ".exe.tmp");
                 finalFile = Path.Combine(tempDir, "LlamaPulse-Setup-" + safeTag + ".exe");
+#endif
                 if (File.Exists(tmpFile)) { try { File.Delete(tmpFile); } catch { } }
                 if (File.Exists(finalFile)) { try { File.Delete(finalFile); } catch { } }
 
@@ -494,6 +508,28 @@ namespace LlamaPulseNative
 
                 File.Move(tmpFile, finalFile);
 
+#if MACOS
+                string openTarget = finalFile;
+                try
+                {
+                    string dlDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+                    if (Directory.Exists(dlDir))
+                    {
+                        string dlDest = Path.Combine(dlDir, "LlamaPulse-Studio-" + safeTag + ".dmg");
+                        if (File.Exists(dlDest)) File.Delete(dlDest);
+                        File.Move(finalFile, dlDest);
+                        openTarget = dlDest;
+                    }
+                }
+                catch { }
+                try
+                {
+                    Process.Start(new ProcessStartInfo("/usr/bin/open", LlamaEngine.QuoteArg(openTarget)) { UseShellExecute = false, CreateNoWindow = true });
+                }
+                catch { }
+                EmitStatus("done", "更新包已校验并在 Finder 中打开，请将 LlamaPulse Studio 拖入 Applications 替换完成更新", 100, safeTag, expectedSize, expectedSize, 0);
+                return;
+#else
                 EmitStatus("installing", "校验通过，正在自动安装并重启新版本...", 100, safeTag, expectedSize, expectedSize, 0);
                 await Task.Delay(350).ConfigureAwait(false);
 
@@ -518,6 +554,7 @@ namespace LlamaPulseNative
                 {
                     onShutdownRequested();
                 }
+#endif
             }
             catch (OperationCanceledException)
             {

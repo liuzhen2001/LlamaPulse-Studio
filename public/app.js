@@ -790,11 +790,17 @@
       const showMissing = isMissingCur;
       missingCard.classList.toggle('hidden', !showMissing);
       if (showMissing && $('heroMissingDirDesc')) {
-        if (activeEng === 'basalt') {
+        if (activeEng === 'basalt' && !isMacPlatform()) {
           const curDir = eng.basaltDir || appConfig?.basaltDir || L('默认目录', 'default directory');
           $('heroMissingDirDesc').textContent = L(
             `当前选中了 .basalt 原生 NVFP4 模型，但未在「${curDir}」检测到完整 Basalt 环境 (basalt.exe + .venv)。点击下方按钮一键安装或前往设置配置。`,
             `A .basalt NVFP4 model is selected, but Basalt (basalt.exe + .venv) was not found in "${curDir}". Click below to install.`
+          );
+        } else if (isMacPlatform()) {
+          const curDir = eng.llamaDir || appConfig?.llamaDir || L('默认目录', 'default directory');
+          $('heroMissingDirDesc').textContent = L(
+            `未在「${curDir}」找到 llama-server。你可以点击下方按钮一键下载官方 macOS Metal 构建版，或在设置中选择已有目录。`,
+            `llama-server was not found in "${curDir}". Click below to download the official macOS Metal build or pick an existing folder in Settings.`
           );
         } else {
           const curDir = eng.llamaDir || appConfig?.llamaDir || L('默认目录', 'default directory');
@@ -807,7 +813,9 @@
       if (showMissing && $('btnQuickDownloadEngine') && !$('btnQuickDownloadEngine').disabled) {
         const rec = getRecommendedEngineBackend();
         const qLbl = $('btnQuickDownloadEngine').querySelector('.btn-lbl') || $('btnQuickDownloadEngine');
-        if (activeEng === 'basalt' || rec === 'basalt') {
+        if (isMacPlatform()) {
+          qLbl.textContent = L('一键下载 llama-server (Metal)', 'Download llama-server (Metal)');
+        } else if (activeEng === 'basalt' || rec === 'basalt') {
           qLbl.textContent = L('⚡ 一键安装 Basalt (Blackwell NVFP4)', '⚡ Install Basalt (Blackwell NVFP4)');
         } else if (rec === 'cuda13') {
           qLbl.textContent = L('一键下载 llama-server.exe (CUDA 13)', 'Download llama-server.exe (CUDA 13)');
@@ -816,6 +824,7 @@
         }
       }
     }
+    applyPlatformUi();
 
     $('btnSleepEngine').classList.toggle('hidden', isRemoteMode || !(eng.state === 'running' || eng.state === 'loading'));
     const canClickLoad = isRemoteMode || (isMissingCur
@@ -950,8 +959,17 @@
     $('gpuPowerLegend').innerHTML = pwrLimit > 0
       ? `<i class="dot dot-amber"></i>${L(`功耗 (% of ${escapeHtml(String(Number(pwrLimit) || 0))}W)`, `Power (% of ${escapeHtml(String(Number(pwrLimit) || 0))}W)`)}`
       : `<i class="dot dot-amber"></i>${L('功耗 (%)', 'Power (%)')}`;
-    if ($('vramChip')) $('vramChip').title = L(`${gpuFull}\n专用显存实时占用`, `${gpuFull}\nDedicated VRAM usage`);
-    if ($('gpuCoreChip')) $('gpuCoreChip').title = L(`${gpuFull}\n核心温度 / 实时功耗 / 利用率`, `${gpuFull}\nTemp / Power / Utilization`);
+    const isMacUnified = hw.platform === 'macos' || Boolean(hw.unifiedMemory);
+    if ($('vramChip')) {
+      $('vramChip').title = isMacUnified
+        ? L(`${gpuFull}\nApple Silicon 统一内存可用显存池 (Metal)`, `${gpuFull}\nApple Silicon Unified Memory GPU pool (Metal)`)
+        : L(`${gpuFull}\n专用显存实时占用`, `${gpuFull}\nDedicated VRAM usage`);
+    }
+    if ($('gpuCoreChip')) {
+      $('gpuCoreChip').title = isMacUnified
+        ? L(`${gpuFull}\nMetal GPU 利用率（macOS 无 sudo 暂不提供温度与瓦数）`, `${gpuFull}\nMetal GPU utilization (temp/watts require sudo on macOS)`)
+        : L(`${gpuFull}\n核心温度 / 实时功耗 / 利用率`, `${gpuFull}\nTemp / Power / Utilization`);
+    }
     if ($('gpuChartTitle')) $('gpuChartTitle').title = L(`当前显卡型号：${gpuFull}`, `GPU: ${gpuFull}`);
 
     const vTotG = hw.vramTotalMiB > 0 ? (hw.vramTotalMiB / 1024).toFixed(1) : '--';
@@ -961,9 +979,13 @@
     $('vramBar').style.width = `${vPct}%`;
     $('vramBar').classList.toggle('fill-danger', vPct >= 97);
 
-    $('gpuCoreText').textContent = `${hw.gpuTemp}°C · ${hw.powerDrawW}W`;
+    $('gpuCoreText').textContent = isMacUnified
+      ? `${hw.gpuUtil}% Metal`
+      : `${hw.gpuTemp}°C · ${hw.powerDrawW}W`;
     $('gpuUtilBar').style.width = `${Math.min(100, hw.gpuUtil)}%`;
-    $('latestPowerBadge').textContent = `${hw.gpuUtil}% · ${hw.powerDrawW} W`;
+    $('latestPowerBadge').textContent = isMacUnified
+      ? `Metal ${hw.gpuUtil}%`
+      : `${hw.gpuUtil}% · ${hw.powerDrawW} W`;
 
     const rPct = Math.min(100, Math.round((hw.ramUsedGB / Math.max(1, hw.ramTotalGB)) * 100));
     $('ramText').textContent = `${hw.ramUsedGB} / ${hw.ramTotalGB}G`;
@@ -3249,13 +3271,17 @@
 
   function syncNativeTitlebarTheme(themeMeta) {
     try {
+      const payload = {
+        type: 'theme',
+        theme: themeMeta.id,
+        isDark: themeMeta.isDark,
+        titlebarBg: themeMeta.titlebar
+      };
       if (window.chrome && window.chrome.webview) {
-        window.chrome.webview.postMessage({
-          type: 'theme',
-          theme: themeMeta.id,
-          isDark: themeMeta.isDark,
-          titlebarBg: themeMeta.titlebar
-        });
+        window.chrome.webview.postMessage(payload);
+      }
+      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.lpTheme) {
+        window.webkit.messageHandlers.lpTheme.postMessage(payload);
       }
     } catch {}
   }
@@ -4183,7 +4209,30 @@
     }
   }
 
+  let macUiApplied = false;
+  function isMacPlatform() {
+    return engineStatus?.platform === 'macos' || latestHardware?.platform === 'macos';
+  }
+
+  function applyPlatformUi() {
+    if (!isMacPlatform() || macUiApplied) return;
+    macUiApplied = true;
+    $('basaltDirGroup')?.classList.add('hidden');
+    $('basaltEngineCard')?.classList.add('hidden');
+    document.querySelectorAll('#mhQuickChips .mh-chip-basalt').forEach((el) => el.classList.add('hidden'));
+    const sel = $('selEngineBackend');
+    if (sel) {
+      sel.innerHTML = [
+        `<option value="metal">${L('Apple Silicon Metal (llama.cpp · 推荐)', 'Apple Silicon Metal (llama.cpp · Rec.)')}</option>`,
+        `<option value="macos-x64">${L('macOS Intel x64 (llama.cpp)', 'macOS Intel x64 (llama.cpp)')}</option>`
+      ].join('');
+      sel.value = 'metal';
+      if (typeof syncAllCustomSelects === 'function') syncAllCustomSelects();
+    }
+  }
+
   function getRecommendedEngineBackend() {
+    if (isMacPlatform()) return 'metal';
     if (latestHardware && latestHardware.supportsBasalt) return 'basalt';
     const gName = String(latestHardware?.gpuName || '');
     if (/nvidia|geforce|rtx|gtx|quadro|tesla/i.test(gName)) return 'cuda13';
@@ -4229,12 +4278,15 @@
     }
     try {
       const r = await fetch(`/api/engine/check?dir=${encodeURIComponent(target)}`).then((x) => x.json());
+      const binName = isMacPlatform() ? 'llama-server' : 'llama-server.exe';
       if (r.exists) {
-        const accel = r.hasCuda ? L('CUDA GPU 加速', 'CUDA GPU') : (r.hasVulkan ? L('Vulkan 加速', 'Vulkan') : L('CPU 模式', 'CPU'));
-        el.textContent = L(`✓ 已检测到 llama-server.exe (${accel})`, `✓ Found llama-server.exe (${accel})`);
+        const accel = r.hasMetal
+          ? L('Metal GPU 加速', 'Metal GPU')
+          : (r.hasCuda ? L('CUDA GPU 加速', 'CUDA GPU') : (r.hasVulkan ? L('Vulkan 加速', 'Vulkan') : L('CPU 模式', 'CPU')));
+        el.textContent = L(`✓ 已检测到 ${binName} (${accel})`, `✓ Found ${binName} (${accel})`);
         el.className = 'scan-summary is-ok';
       } else {
-        el.textContent = L('⚠️ 未在该目录找到 llama-server.exe，可点击下方按钮自动下载', '⚠️ llama-server.exe not found here — click below to download');
+        el.textContent = L(`⚠️ 未在该目录找到 ${binName}，可点击下方按钮自动下载`, `⚠️ ${binName} not found here — click below to download`);
         el.className = 'scan-summary is-warn';
       }
     } catch {

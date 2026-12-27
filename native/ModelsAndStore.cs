@@ -5,12 +5,18 @@ using System.IO;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+#if !NET
 using System.Web.Script.Serialization;
+#else
+using System.Text.Encodings.Web;
+using System.Text.Json;
+#endif
 
 namespace LlamaPulseNative
 {
     internal static class JsonHelper
     {
+#if !NET
         public static JavaScriptSerializer CreateSerializer()
         {
             var jss = new JavaScriptSerializer();
@@ -29,6 +35,68 @@ namespace LlamaPulseNative
             if (string.IsNullOrWhiteSpace(json)) return null;
             return CreateSerializer().DeserializeObject(json);
         }
+#else
+        private static readonly JsonSerializerOptions SerializerOpts = new JsonSerializerOptions
+        {
+            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+            MaxDepth = 256
+        };
+
+        public static string Serialize(object obj)
+        {
+            return JsonSerializer.Serialize(obj, SerializerOpts);
+        }
+
+        public static object Deserialize(string json)
+        {
+            if (string.IsNullOrWhiteSpace(json)) return null;
+            using (var doc = JsonDocument.Parse(json, new JsonDocumentOptions { MaxDepth = 256 }))
+            {
+                return ConvertJsonElement(doc.RootElement);
+            }
+        }
+
+        private static object ConvertJsonElement(JsonElement el)
+        {
+            switch (el.ValueKind)
+            {
+                case JsonValueKind.Object:
+                    {
+                        var dict = new Dictionary<string, object>(StringComparer.Ordinal);
+                        foreach (var prop in el.EnumerateObject())
+                        {
+                            dict[prop.Name] = ConvertJsonElement(prop.Value);
+                        }
+                        return dict;
+                    }
+                case JsonValueKind.Array:
+                    {
+                        var list = new List<object>();
+                        foreach (var item in el.EnumerateArray())
+                        {
+                            list.Add(ConvertJsonElement(item));
+                        }
+                        return list.ToArray();
+                    }
+                case JsonValueKind.String:
+                    return el.GetString();
+                case JsonValueKind.Number:
+                    long lv;
+                    if (el.TryGetInt64(out lv))
+                    {
+                        if (lv >= int.MinValue && lv <= int.MaxValue) return (int)lv;
+                        return lv;
+                    }
+                    return el.GetDouble();
+                case JsonValueKind.True:
+                    return true;
+                case JsonValueKind.False:
+                    return false;
+                default:
+                    return null;
+            }
+        }
+#endif
 
         public static Dictionary<string, object> DeserializeDict(string json)
         {
@@ -159,9 +227,21 @@ namespace LlamaPulseNative
 
         public bool ConfigResetFromCorrupt { get; private set; }
 
+        public static string ResolveBaseDataDir(string appDir)
+        {
+#if MACOS
+            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (!string.IsNullOrEmpty(home))
+            {
+                return Path.Combine(home, "Library", "Application Support", "LlamaPulse");
+            }
+#endif
+            return appDir;
+        }
+
         public AppStore(string appDir)
         {
-            DataDir = Path.Combine(appDir, "data");
+            DataDir = Path.Combine(ResolveBaseDataDir(appDir), "data");
             Directory.CreateDirectory(DataDir);
             ConfigFile = Path.Combine(DataDir, "config.json");
             ChatsFile = Path.Combine(DataDir, "chats.json");
@@ -896,6 +976,19 @@ namespace LlamaPulseNative
             }
 
             // Fresh installation without pre-existing config.json: adapt paths to this PC cleanly
+#if MACOS
+            string macBase = ResolveBaseDataDir(appDir);
+            string macHome = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            defaults["llamaDir"] = Path.Combine(macBase, "llama-cpp");
+            defaults["basaltDir"] = "";
+            defaults["modelsRoot"] = !string.IsNullOrEmpty(macHome)
+                ? Path.Combine(macHome, "LlamaPulse", "models")
+                : Path.Combine(macBase, "models");
+            defaults["modelPath"] = "";
+            defaults["mmprojPath"] = "";
+            defaults["modelAlias"] = "未选择模型";
+            defaults["enableMtp"] = false;
+#else
             if (!File.Exists(@"D:\LLM\llama-cpp\llama-server.exe"))
             {
                 defaults["llamaDir"] = Path.Combine(appDir, "llama-cpp");
@@ -911,6 +1004,7 @@ namespace LlamaPulseNative
                 defaults["mmprojPath"] = "";
                 defaults["modelAlias"] = "未选择模型";
             }
+#endif
             return defaults;
         }
 
