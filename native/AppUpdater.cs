@@ -73,7 +73,7 @@ namespace LlamaPulseNative
                 }
             }
             catch { }
-            return "1.8.0";
+            return "1.8.1";
         }
 
         public bool IsUpdating

@@ -1523,7 +1523,7 @@ namespace LlamaPulseNative
             catch { return 0; }
         }
 
-        private static void SaveChunksState(string chunksPath, long fileSize, long chunkSize, string sha256, HashSet<int> done)
+        private static void SaveChunksState(string chunksPath, long fileSize, long chunkSize, string sha256, string etag, HashSet<int> done)
         {
             try
             {
@@ -1534,6 +1534,7 @@ namespace LlamaPulseNative
                     { "size", fileSize },
                     { "chunkSize", chunkSize },
                     { "sha256", sha256 ?? "" },
+                    { "etag", etag ?? "" },
                     { "done", doneArr }
                 };
                 string tmp = chunksPath + ".tmp";
@@ -1583,23 +1584,42 @@ namespace LlamaPulseNative
 
             // Probe Range support with a 1-byte GET
             bool supportsRange = false;
+            string probeEtag = "";
+            int probeFatalStatus = 0;
             try
             {
                 using (var probe = await SendValidatedAsync(client, src, HttpMethod.Get, dlUri, null, 0, 0, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false))
                 {
-                    if (probe.StatusCode == HttpStatusCode.PartialContent &&
-                        probe.Content.Headers.ContentRange != null &&
-                        probe.Content.Headers.ContentRange.HasLength &&
-                        probe.Content.Headers.ContentRange.Length.HasValue &&
-                        probe.Content.Headers.ContentRange.Length.Value == f.Size)
+                    int ps = (int)probe.StatusCode;
+                    if (ps == 401 || ps == 403 || ps == 404 || ps == 410 || ps == 429)
+                    {
+                        probeFatalStatus = ps;
+                    }
+                    else if (probe.StatusCode == HttpStatusCode.PartialContent &&
+                             probe.Content.Headers.ContentRange != null &&
+                             probe.Content.Headers.ContentRange.HasLength &&
+                             probe.Content.Headers.ContentRange.Length.HasValue &&
+                             probe.Content.Headers.ContentRange.Length.Value == f.Size)
                     {
                         supportsRange = true;
+                        if (probe.Headers.ETag != null && !string.IsNullOrEmpty(probe.Headers.ETag.Tag))
+                        {
+                            probeEtag = probe.Headers.ETag.Tag;
+                        }
+                        else if (probe.Content.Headers.LastModified.HasValue)
+                        {
+                            probeEtag = probe.Content.Headers.LastModified.Value.ToUniversalTime().ToString("o");
+                        }
                     }
                 }
             }
             catch (OperationCanceledException) { throw; }
             catch { return false; }
 
+            if (probeFatalStatus > 0)
+            {
+                throw new Exception(FormatHubHttpError(src, (HttpStatusCode)probeFatalStatus));
+            }
             if (!supportsRange) return false;
 
             int chunkCount = (int)((f.Size + ParallelChunkBytes - 1) / ParallelChunkBytes);
@@ -1613,9 +1633,20 @@ namespace LlamaPulseNative
                     long curPartLen = new FileInfo(partPath).Length;
                     var meta = JsonHelper.DeserializeDict(File.ReadAllText(chunksPath, Encoding.UTF8));
                     string savedSha = meta != null ? JsonHelper.GetStr(meta, "sha256", "").Trim() : "";
-                    bool shaMatch = string.IsNullOrEmpty(savedSha) || string.IsNullOrEmpty(f.Sha256) ||
-                                    string.Equals(savedSha, f.Sha256, StringComparison.OrdinalIgnoreCase);
-                    if (curPartLen == f.Size && meta != null && shaMatch &&
+                    string savedEtag = meta != null ? JsonHelper.GetStr(meta, "etag", "").Trim() : "";
+                    bool validatorMatch;
+                    if (!string.IsNullOrEmpty(f.Sha256))
+                    {
+                        validatorMatch = !string.IsNullOrEmpty(savedSha) &&
+                                         string.Equals(savedSha, f.Sha256, StringComparison.OrdinalIgnoreCase);
+                    }
+                    else
+                    {
+                        validatorMatch = !string.IsNullOrEmpty(savedEtag) &&
+                                         !string.IsNullOrEmpty(probeEtag) &&
+                                         string.Equals(savedEtag, probeEtag, StringComparison.Ordinal);
+                    }
+                    if (curPartLen == f.Size && meta != null && validatorMatch &&
                         JsonHelper.GetLong(meta, "size", 0) == f.Size &&
                         JsonHelper.GetLong(meta, "chunkSize", 0) == ParallelChunkBytes)
                     {
@@ -1644,7 +1675,7 @@ namespace LlamaPulseNative
                     fsInit.SetLength(f.Size);
                 }
                 done.Clear();
-                SaveChunksState(chunksPath, f.Size, ParallelChunkBytes, f.Sha256, done);
+                SaveChunksState(chunksPath, f.Size, ParallelChunkBytes, f.Sha256, probeEtag, done);
             }
 
             var pending = new Queue<int>();
@@ -1704,6 +1735,7 @@ namespace LlamaPulseNative
 
                         Exception lastErr = null;
                         bool chunkOk = false;
+                        bool nonRetryable = false;
                         for (int attempt = 0; attempt < 3; attempt++)
                         {
                             workerCts.Token.ThrowIfCancellationRequested();
@@ -1713,6 +1745,12 @@ namespace LlamaPulseNative
                             {
                                 using (var resp = await SendValidatedAsync(client, src, HttpMethod.Get, dlUri, null, start, end, HttpCompletionOption.ResponseHeadersRead, workerCts.Token).ConfigureAwait(false))
                                 {
+                                    int statusInt = (int)resp.StatusCode;
+                                    if (statusInt == 401 || statusInt == 403 || statusInt == 404 || statusInt == 410 || statusInt == 429)
+                                    {
+                                        nonRetryable = true;
+                                        throw new Exception(FormatHubHttpError(src, resp.StatusCode));
+                                    }
                                     if (resp.StatusCode != HttpStatusCode.PartialContent)
                                     {
                                         throw new IOException("远端未返回 206 Partial Content");
@@ -1729,7 +1767,15 @@ namespace LlamaPulseNative
                                         fs.Seek(start, SeekOrigin.Begin);
                                         while (true)
                                         {
-                                            int n = await netStream.ReadAsync(buf, 0, buf.Length, workerCts.Token).ConfigureAwait(false);
+                                            var readTask = netStream.ReadAsync(buf, 0, buf.Length, workerCts.Token);
+                                            var completed = await Task.WhenAny(readTask, Task.Delay(45000, workerCts.Token)).ConfigureAwait(false);
+                                            if (completed != readTask)
+                                            {
+                                                try { netStream.Dispose(); } catch { }
+                                                workerCts.Token.ThrowIfCancellationRequested();
+                                                throw new IOException("分片读取超时（45秒无数据）");
+                                            }
+                                            int n = await readTask.ConfigureAwait(false);
                                             if (n <= 0) break;
                                             if (attemptWritten + n > expectedLen)
                                             {
@@ -1768,10 +1814,11 @@ namespace LlamaPulseNative
                                                     totalRec, grandTotal, mbps, etaSec, targetDir);
                                             }
                                         }
-                                    }
-                                    if (attemptWritten != expectedLen)
-                                    {
-                                        throw new IOException(string.Format("分片未完整收满 ({0}/{1})", attemptWritten, expectedLen));
+                                        if (attemptWritten != expectedLen)
+                                        {
+                                            throw new IOException(string.Format("分片未完整收满 ({0}/{1})", attemptWritten, expectedLen));
+                                        }
+                                        fs.Flush(true);
                                     }
                                     chunkOk = true;
                                     break;
@@ -1786,6 +1833,7 @@ namespace LlamaPulseNative
                             {
                                 if (attemptWritten > 0) Interlocked.Add(ref receivedFileBytes, -attemptWritten);
                                 lastErr = ex;
+                                if (nonRetryable) break;
                                 if (attempt < 2) needRetryDelay = true;
                             }
                             if (needRetryDelay)
@@ -1796,7 +1844,9 @@ namespace LlamaPulseNative
 
                         if (!chunkOk)
                         {
-                            Exception workerErr = new Exception(string.Format("分片 #{0} 连续重试 3 次失败: {1}", chunkIdx, lastErr != null ? lastErr.Message : "未知错误"));
+                            Exception workerErr = nonRetryable
+                                ? (lastErr ?? new Exception("分片下载失败"))
+                                : new Exception(string.Format("分片 #{0} 连续重试 3 次失败: {1}", chunkIdx, lastErr != null ? lastErr.Message : "未知错误"));
                             Interlocked.CompareExchange(ref firstWorkerError, workerErr, null);
                             workerCts.Cancel();
                             throw workerErr;
@@ -1809,7 +1859,7 @@ namespace LlamaPulseNative
                             if (nowMs - lastSaveMs >= 1500 || done.Count == chunkCount)
                             {
                                 lastSaveMs = nowMs;
-                                SaveChunksState(chunksPath, f.Size, ParallelChunkBytes, f.Sha256, done);
+                                SaveChunksState(chunksPath, f.Size, ParallelChunkBytes, f.Sha256, probeEtag, done);
                             }
                         }
                     }
@@ -1824,7 +1874,7 @@ namespace LlamaPulseNative
                 }
                 catch
                 {
-                    lock (chunkLock) SaveChunksState(chunksPath, f.Size, ParallelChunkBytes, f.Sha256, done);
+                    lock (chunkLock) SaveChunksState(chunksPath, f.Size, ParallelChunkBytes, f.Sha256, probeEtag, done);
                     if (!ct.IsCancellationRequested && firstWorkerError != null)
                     {
                         throw firstWorkerError;

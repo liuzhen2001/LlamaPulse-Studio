@@ -54,6 +54,7 @@ namespace LlamaPulseNative
         private Process llamaProc = null;
         private string engineState = "stopped";
         private string loadedModelPath = "";
+        private string startingModelPath = "";
         private string engineError = "";
         private long loadStartMs = 0;
         private long lastActiveMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -466,7 +467,14 @@ namespace LlamaPulseNative
             "--rpc", "--path", "--ssl-key-file", "--ssl-cert-file",
             "--log-file", "-lf", "--slot-save-path", "--grammar-file", "--chat-template-file",
             "-hf", "--hf-repo", "--hf-file", "--hf-token",
-            "--config", "--web-host", "--web-port", "--media-path", "--models-dir", "--models-preset"
+            "--config", "--web-host", "--web-port", "--media-path", "--models-dir", "--models-preset",
+            "--tools", "--tools-runtime", "-ag", "--agent", "-no-ag", "--no-agent",
+            "--ui-mcp-proxy", "--webui-mcp-proxy", "--no-ui-mcp-proxy", "--no-webui-mcp-proxy",
+            "--ui", "--webui", "--no-ui", "--no-webui",
+            "--ui-config", "--webui-config", "--ui-config-file", "--webui-config-file",
+            "--cors-origins", "--cors-methods", "--cors-headers", "--cors-credentials", "--no-cors-credentials",
+            "-np", "--parallel", "--chat-template", "--chat-template-kwargs",
+            "--slots", "--no-slots", "--metrics"
         };
 
         public static List<string> FindBlockedExtraArgs(string raw)
@@ -615,13 +623,13 @@ namespace LlamaPulseNative
                 args.Add("--spec");
                 args.Add(specTokens.ToString(CultureInfo.InvariantCulture));
             }
-            string extraArgs = JsonHelper.GetStr(cfg, "extraArgs");
-            if (!string.IsNullOrWhiteSpace(extraArgs))
-            {
-                args.AddRange(StripBlockedExtraArgs(SplitExtraArgs(extraArgs)));
-            }
             string effectiveKey = !string.IsNullOrEmpty(apiKeyOverride) ? apiKeyOverride : LlamaApiKey;
             bool lanBind = JsonHelper.GetBool(cfg, "exposeLocalApi", false) && JsonHelper.GetBool(cfg, "exposeLanApi", false);
+            if (lanBind)
+            {
+                args.Add("--cors-origin");
+                args.Add("http://127.0.0.1");
+            }
             args.AddRange(new[]
             {
                 "--api-key", effectiveKey,
@@ -679,6 +687,7 @@ namespace LlamaPulseNative
                 args.Add(threadsBatch.ToString(CultureInfo.InvariantCulture));
             }
 
+            bool lanBind = JsonHelper.GetBool(cfg, "exposeLocalApi", false) && JsonHelper.GetBool(cfg, "exposeLanApi", false);
             args.AddRange(new[]
             {
                 "-b", batchSize.ToString(CultureInfo.InvariantCulture),
@@ -689,10 +698,13 @@ namespace LlamaPulseNative
                 "--temp", JsonHelper.GetDouble(samp, "temperature", 1.0).ToString(CultureInfo.InvariantCulture),
                 "--top-p", JsonHelper.GetDouble(samp, "topP", 0.95).ToString(CultureInfo.InvariantCulture),
                 "--top-k", JsonHelper.GetInt(samp, "topK", 20).ToString(CultureInfo.InvariantCulture),
-                "--min-p", JsonHelper.GetDouble(samp, "minP", 0.0).ToString(CultureInfo.InvariantCulture),
-                "--metrics",
-                "--slots"
+                "--min-p", JsonHelper.GetDouble(samp, "minP", 0.0).ToString(CultureInfo.InvariantCulture)
             });
+            if (!lanBind)
+            {
+                args.Add("--metrics");
+                args.Add("--slots");
+            }
 
             int nCpuMoe = JsonHelper.GetInt(cfg, "nCpuMoe", -1);
             if (nCpuMoe > 0)
@@ -734,12 +746,17 @@ namespace LlamaPulseNative
                 args.AddRange(StripBlockedExtraArgs(SplitExtraArgs(extraArgs)));
             }
 
-            // Security order defense: always bind host/port/api-key last so nothing can override them
-            string effectiveKey = !string.IsNullOrEmpty(apiKeyOverride) ? apiKeyOverride : LlamaApiKey;
-            bool lanBind = JsonHelper.GetBool(cfg, "exposeLocalApi", false) && JsonHelper.GetBool(cfg, "exposeLanApi", false);
+            // Security order defense: always bind host/port/LAN hardening last so nothing can override them
+            // Note: llama-server API key is passed via LLAMA_API_KEY env var in TrySpawnAndWaitAsync
+            if (lanBind)
+            {
+                args.Add("--no-webui");
+                args.Add("--no-slots");
+                args.Add("--cors-origins");
+                args.Add("http://127.0.0.1");
+            }
             args.AddRange(new[]
             {
-                "--api-key", effectiveKey,
                 "--host", lanBind ? "0.0.0.0" : "127.0.0.1",
                 "--port", JsonHelper.GetInt(cfg, "llamaPort", 8088).ToString(CultureInfo.InvariantCulture)
             });
@@ -762,6 +779,8 @@ namespace LlamaPulseNative
                 return Task.FromResult(false);
             }
             string wantModel = JsonHelper.GetStr(cfg, "modelPath");
+            CancellationTokenSource prevCtsToCancel = null;
+            Task<bool> newStartTask;
             lock (stateLock)
             {
                 if (engineState == "running" && llamaProc != null && !llamaProc.HasExited &&
@@ -769,16 +788,24 @@ namespace LlamaPulseNative
                 {
                     return Task.FromResult(true);
                 }
-                if (startTask != null && !startTask.IsCompleted && (startCts == null || !startCts.IsCancellationRequested))
+                if (startTask != null && !startTask.IsCompleted && startCts != null && !startCts.IsCancellationRequested &&
+                    string.Equals(startingModelPath, wantModel, StringComparison.OrdinalIgnoreCase))
                 {
                     return startTask;
                 }
+                prevCtsToCancel = startCts;
                 var myCts = new CancellationTokenSource();
                 var prevTask = startTask;
                 startCts = myCts;
+                startingModelPath = wantModel;
                 startTask = StartEngineCoreAsync(myCts, prevTask);
-                return startTask;
+                newStartTask = startTask;
             }
+            if (prevCtsToCancel != null)
+            {
+                try { prevCtsToCancel.Cancel(); } catch { }
+            }
+            return newStartTask;
         }
 
         private async Task<bool> StartEngineCoreAsync(CancellationTokenSource myCts, Task<bool> prevTask)
@@ -787,7 +814,7 @@ namespace LlamaPulseNative
             {
                 if (prevTask != null && !prevTask.IsCompleted)
                 {
-                    try { await Task.WhenAny(prevTask, Task.Delay(3000)).ConfigureAwait(false); } catch { }
+                    try { await Task.WhenAny(prevTask, Task.Delay(15000)).ConfigureAwait(false); } catch { }
                 }
                 if (myCts.IsCancellationRequested) return false;
 
@@ -916,6 +943,7 @@ namespace LlamaPulseNative
                     {
                         startCts = null;
                         startTask = null;
+                        startingModelPath = "";
                     }
                 }
                 try { myCts.Dispose(); } catch { }
@@ -1041,6 +1069,59 @@ namespace LlamaPulseNative
             child.BeginOutputReadLine();
             child.BeginErrorReadLine();
 
+            Action killChild = () =>
+            {
+                bool shouldKill = false;
+                lock (stateLock)
+                {
+                    if (llamaProc == child)
+                    {
+                        llamaProc = null;
+                        loadedModelPath = "";
+                        shouldKill = true;
+                    }
+                }
+                if (!shouldKill)
+                {
+                    try { if (!child.HasExited) shouldKill = true; } catch { }
+                }
+                if (shouldKill)
+                {
+                    try
+                    {
+                        if (!child.HasExited)
+                        {
+                            using (var kp = Process.Start(new ProcessStartInfo("taskkill", "/PID " + child.Id + " /T /F")
+                            {
+                                CreateNoWindow = true,
+                                UseShellExecute = false
+                            }))
+                            {
+                                if (kp != null) kp.WaitForExit(3000);
+                            }
+                            if (!child.HasExited)
+                            {
+                                try { child.Kill(); } catch { }
+                                try { child.WaitForExit(3000); } catch { }
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        try
+                        {
+                            if (!child.HasExited)
+                            {
+                                child.Kill();
+                                child.WaitForExit(3000);
+                            }
+                        }
+                        catch { }
+                    }
+                    try { child.Dispose(); } catch { }
+                }
+            };
+
             string healthUrl = "http://127.0.0.1:" + llamaPort + "/health";
             var sw = Stopwatch.StartNew();
 
@@ -1048,17 +1129,23 @@ namespace LlamaPulseNative
             {
                 if (startToken.IsCancellationRequested)
                 {
+                    killChild();
                     return new AttemptResult { Ok = false, EarlyExit = false, Error = "" };
                 }
+                bool isAlive = false;
+                try { isAlive = !child.HasExited; } catch { }
+                bool isCurrent;
                 lock (stateLock)
                 {
-                    if (llamaProc == null || llamaProc != child)
-                    {
-                        string baseErr = !string.IsNullOrEmpty(earlyExitMsg) ? earlyExitMsg : (!string.IsNullOrEmpty(engineError) ? engineError : "引擎启动意外中断");
-                        string tail = GetRecentErrorTail(3);
-                        string fullErr = string.IsNullOrEmpty(tail) ? baseErr : (baseErr + "：" + tail);
-                        return new AttemptResult { Ok = false, EarlyExit = true, Error = fullErr };
-                    }
+                    isCurrent = (llamaProc == child);
+                }
+                if (!isCurrent || !isAlive)
+                {
+                    killChild();
+                    string baseErr = !string.IsNullOrEmpty(earlyExitMsg) ? earlyExitMsg : (!string.IsNullOrEmpty(engineError) ? engineError : "引擎启动意外中断");
+                    string tail = GetRecentErrorTail(3);
+                    string fullErr = string.IsNullOrEmpty(tail) ? baseErr : (baseErr + "：" + tail);
+                    return new AttemptResult { Ok = false, EarlyExit = true, Error = fullErr };
                 }
 
                 try
@@ -1066,8 +1153,24 @@ namespace LlamaPulseNative
                     string body = await HttpGetStringWithAuthAsync(healthUrl, 1200).ConfigureAwait(false);
                     var d = JsonHelper.DeserializeDict(body);
                     bool ready = d != null && (JsonHelper.GetStr(d, "status") == "ok" || JsonHelper.GetBool(d, "loaded", false));
-                    if (ready && !startToken.IsCancellationRequested)
+                    if (ready)
                     {
+                        if (startToken.IsCancellationRequested)
+                        {
+                            killChild();
+                            return new AttemptResult { Ok = false, EarlyExit = false, Error = "" };
+                        }
+                        bool stillAlive = false;
+                        try { stillAlive = !child.HasExited; } catch { }
+                        bool stillCurrent;
+                        lock (stateLock) { stillCurrent = (llamaProc == child); }
+                        if (!stillCurrent || !stillAlive)
+                        {
+                            killChild();
+                            string baseErr = !string.IsNullOrEmpty(earlyExitMsg) ? earlyExitMsg : "引擎进程已退出，端口可能被旧进程占用";
+                            string tail = GetRecentErrorTail(3);
+                            return new AttemptResult { Ok = false, EarlyExit = true, Error = string.IsNullOrEmpty(tail) ? baseErr : (baseErr + "：" + tail) };
+                        }
                         long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                         double sec;
                         lock (stateLock)
@@ -1085,11 +1188,16 @@ namespace LlamaPulseNative
 
                 if (startToken.IsCancellationRequested)
                 {
+                    killChild();
                     return new AttemptResult { Ok = false, EarlyExit = false, Error = "" };
                 }
                 broadcastFn("engine", GetEngineStatus());
                 try { await Task.Delay(500, startToken).ConfigureAwait(false); }
-                catch (OperationCanceledException) { return new AttemptResult { Ok = false, EarlyExit = false, Error = "" }; }
+                catch (OperationCanceledException)
+                {
+                    killChild();
+                    return new AttemptResult { Ok = false, EarlyExit = false, Error = "" };
+                }
             }
 
             await StopEngineAsync("timeout", false, false).ConfigureAwait(false);
@@ -1139,6 +1247,8 @@ namespace LlamaPulseNative
                 CreateNoWindow = true,
                 WindowStyle = ProcessWindowStyle.Hidden
             };
+            // Pass API key via environment variable instead of CLI args
+            psi.EnvironmentVariables["LLAMA_API_KEY"] = desiredKey;
 
             return await SpawnAndWaitProcessAsync(psi, modelPath, modelAlias, llamaPort, "llama-server", 90000, startToken).ConfigureAwait(false);
         }
@@ -1189,12 +1299,12 @@ namespace LlamaPulseNative
                                 UseShellExecute = false
                             }))
                             {
-                                if (kp != null) kp.WaitForExit(2000);
+                                if (kp != null) kp.WaitForExit(4000);
                             }
                             if (!proc.HasExited)
                             {
                                 try { proc.Kill(); } catch { }
-                                try { proc.WaitForExit(3000); } catch { }
+                                try { proc.WaitForExit(4000); } catch { }
                             }
                         }
                     }
@@ -1205,7 +1315,7 @@ namespace LlamaPulseNative
                             if (!proc.HasExited)
                             {
                                 proc.Kill();
-                                proc.WaitForExit(3000);
+                                proc.WaitForExit(4000);
                             }
                         }
                         catch { }

@@ -324,6 +324,10 @@ namespace LlamaPulseNative
             string backupDir = Path.Combine(targetDir, ".bak_" + runId);
             string tempZip = Path.Combine(Path.GetTempPath(), "lp-basalt-" + runId + ".zip");
             string tempUvZip = Path.Combine(Path.GetTempPath(), "lp-uv-" + runId + ".zip");
+            bool swapDone = false;
+            bool installCommitted = false;
+            var moved = new List<string>();
+            var backed = new List<string>();
 
             try
             {
@@ -350,7 +354,7 @@ namespace LlamaPulseNative
                 foreach (var relObj in relArray)
                 {
                     var rd = relObj as Dictionary<string, object>;
-                    if (rd == null || JsonHelper.GetBool(rd, "draft", false)) continue;
+                    if (rd == null || JsonHelper.GetBool(rd, "draft", false) || JsonHelper.GetBool(rd, "prerelease", false)) continue;
                     var assets = JsonHelper.GetList(rd, "assets");
                     if (assets == null) continue;
                     foreach (var aObj in assets)
@@ -378,6 +382,27 @@ namespace LlamaPulseNative
                 {
                     throw new Exception("安全校验失败：官方发行版缺少 SHA-256 摘要");
                 }
+                const long maxBasaltZipBytes = 2L * 1024 * 1024 * 1024;
+                if (winAsset.Size > maxBasaltZipBytes)
+                {
+                    throw new Exception("Basalt 下载包体积超出安全上限 (2 GB)");
+                }
+                try
+                {
+                    string rootDrive = Path.GetPathRoot(Path.GetFullPath(targetDir));
+                    if (!string.IsNullOrEmpty(rootDrive))
+                    {
+                        var di = new DriveInfo(rootDrive);
+                        long minFree = Math.Max(winAsset.Size * 3, 2L * 1024 * 1024 * 1024);
+                        if (di.AvailableFreeSpace < minFree)
+                        {
+                            throw new Exception(string.Format("目标磁盘可用空间不足（需至少 {0:F1} GB，当前仅 {1:F1} GB）",
+                                minFree / 1073741824.0, di.AvailableFreeSpace / 1073741824.0));
+                        }
+                    }
+                }
+                catch (IOException) { }
+                catch (ArgumentException) { }
                 string expectedSha = winAsset.Digest.Substring(7).Trim().ToLowerInvariant();
 
                 EmitStatus("downloading", "正在下载 " + winAsset.Name + "...", 6, "basalt", tag, 1, 1, winAsset.Name, 0, winAsset.Size, 0, targetDir);
@@ -385,6 +410,10 @@ namespace LlamaPulseNative
                 {
                     resp.EnsureSuccessStatusCode();
                     long total = winAsset.Size > 0 ? winAsset.Size : (resp.Content.Headers.ContentLength ?? 0);
+                    if (total > maxBasaltZipBytes)
+                    {
+                        throw new Exception("Basalt 下载包响应体积超出安全上限 (2 GB)");
+                    }
                     long rec = 0;
                     var sw = Stopwatch.StartNew();
                     long lastUi = 0;
@@ -395,8 +424,12 @@ namespace LlamaPulseNative
                         int n;
                         while ((n = await net.ReadAsync(buf, 0, buf.Length, cts.Token).ConfigureAwait(false)) > 0)
                         {
-                            await fs.WriteAsync(buf, 0, n, cts.Token).ConfigureAwait(false);
                             rec += n;
+                            if (rec > maxBasaltZipBytes)
+                            {
+                                throw new Exception("Basalt 下载数据超出安全上限 (2 GB)");
+                            }
+                            await fs.WriteAsync(buf, 0, n, cts.Token).ConfigureAwait(false);
                             if (sw.ElapsedMilliseconds - lastUi >= 200)
                             {
                                 lastUi = sw.ElapsedMilliseconds;
@@ -454,21 +487,8 @@ namespace LlamaPulseNative
                 await Task.Delay(250).ConfigureAwait(false);
 
                 Directory.CreateDirectory(backupDir);
-                var moved = new List<string>();
-                var backed = new List<string>();
-                try
-                {
-                    MoveDirectoryContents(contentDir, targetDir, backupDir, moved, backed);
-                }
-                catch
-                {
-                    RollbackMove(targetDir, backupDir, moved, backed);
-                    throw;
-                }
-                finally
-                {
-                    try { if (Directory.Exists(backupDir)) Directory.Delete(backupDir, true); } catch { }
-                }
+                MoveDirectoryContents(contentDir, targetDir, backupDir, moved, backed);
+                swapDone = true;
 
                 // Auto-copy CUDA 13 cuBLAS DLLs from existing llama.cpp dir if missing in Basalt bin\
                 var curCfg = store.GetConfigSnapshot();
@@ -522,13 +542,29 @@ namespace LlamaPulseNative
                         {
                             throw new Exception("未能获取经校验的 uv Windows 下载包");
                         }
+                        const long maxUvZipBytes = 200L * 1024 * 1024;
                         using (var uResp = await SendWithValidatedRedirectsAsync(new Uri(uvUrl), HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false))
                         {
                             uResp.EnsureSuccessStatusCode();
+                            if ((uResp.Content.Headers.ContentLength ?? 0) > maxUvZipBytes)
+                            {
+                                throw new Exception("uv 下载包体积超出安全上限 (200 MB)");
+                            }
+                            long uvRec = 0;
                             using (var net = await uResp.Content.ReadAsStreamAsync().ConfigureAwait(false))
                             using (var fs = new FileStream(tempUvZip, FileMode.Create, FileAccess.Write, FileShare.None))
                             {
-                                await net.CopyToAsync(fs, 65536, cts.Token).ConfigureAwait(false);
+                                byte[] ubuf = new byte[65536];
+                                int un;
+                                while ((un = await net.ReadAsync(ubuf, 0, ubuf.Length, cts.Token).ConfigureAwait(false)) > 0)
+                                {
+                                    uvRec += un;
+                                    if (uvRec > maxUvZipBytes)
+                                    {
+                                        throw new Exception("uv 下载数据超出安全上限 (200 MB)");
+                                    }
+                                    await fs.WriteAsync(ubuf, 0, un, cts.Token).ConfigureAwait(false);
+                                }
                             }
                         }
                         string uvActual = ComputeFileSha256Hex(tempUvZip);
@@ -553,23 +589,37 @@ namespace LlamaPulseNative
                     }
                 }
 
-                if (!string.IsNullOrEmpty(uvExe) && File.Exists(Path.Combine(targetDir, "pyproject.toml")))
+                string pyprojectPath = Path.Combine(targetDir, "pyproject.toml");
+                if (string.IsNullOrEmpty(uvExe))
                 {
-                    EmitStatus("extracting", "正在初始化 Basalt 运行环境 (uv sync，首次约 20~60 秒)...", 88, "basalt", tag, 1, 1, ".venv", 0, 0, 0, targetDir);
-                    bool syncOk = await RunToolProcessAsync(uvExe, "sync", targetDir, 300000, cts.Token).ConfigureAwait(false);
-                    if (!syncOk)
-                    {
-                        throw new Exception("uv sync 配置 Basalt Python 环境失败，请查看右侧「底层日志」");
-                    }
+                    throw new Exception("未能找到或下载 uv 工具，已回滚旧版本");
+                }
+                if (!File.Exists(pyprojectPath))
+                {
+                    throw new Exception("Basalt 目录缺少 pyproject.toml，安装包不完整，已回滚旧版本");
+                }
+                bool hasUvLock = File.Exists(Path.Combine(targetDir, "uv.lock"));
+                string syncArgs = hasUvLock ? "sync --frozen" : "sync";
+                EmitStatus("extracting", "正在初始化 Basalt 运行环境 (uv " + syncArgs + "，首次约 20~60 秒)...", 88, "basalt", tag, 1, 1, ".venv", 0, 0, 0, targetDir);
+                bool syncOk = await RunToolProcessAsync(uvExe, syncArgs, targetDir, 300000, cts.Token).ConfigureAwait(false);
+                if (!syncOk)
+                {
+                    throw new Exception("uv " + syncArgs + " 配置 Basalt Python 环境失败，已回滚旧版本，请查看右侧「底层日志」");
                 }
 
                 string bExe = LlamaEngine.ResolveBasaltExe(targetDir);
-                if (!string.IsNullOrEmpty(bExe))
+                if (string.IsNullOrEmpty(bExe))
                 {
-                    EmitStatus("extracting", "正在运行 basalt.exe doctor 自检...", 96, "basalt", tag, 1, 1, "doctor", 0, 0, 0, targetDir);
-                    await RunToolProcessAsync(bExe, "doctor", targetDir, 20000, cts.Token).ConfigureAwait(false);
+                    throw new Exception("Basalt 安装包缺少 basalt.exe，已回滚旧版本");
+                }
+                EmitStatus("extracting", "正在运行 basalt.exe doctor 自检...", 96, "basalt", tag, 1, 1, "doctor", 0, 0, 0, targetDir);
+                bool doctorOk = await RunToolProcessAsync(bExe, "doctor", targetDir, 30000, cts.Token).ConfigureAwait(false);
+                if (!doctorOk)
+                {
+                    throw new Exception("Basalt 自检 (doctor) 未通过，已回滚旧版本，请查看右侧「底层日志」");
                 }
 
+                installCommitted = true;
                 store.SetConfigKey("basaltDir", targetDir);
                 var cfgNow = store.GetConfigSnapshot();
                 broadcastFn("config", new Dictionary<string, object> { { "config", cfgNow }, { "needsRestart", false } });
@@ -579,15 +629,24 @@ namespace LlamaPulseNative
             }
             catch (OperationCanceledException)
             {
+                if (swapDone && !installCommitted)
+                {
+                    try { RollbackMove(targetDir, backupDir, moved, backed); } catch { }
+                }
                 EmitStatus("cancelled", "已取消 Basalt 下载", 0, "basalt", "", 0, 0, "", 0, 0, 0, targetDir);
             }
             catch (Exception ex)
             {
+                if (swapDone && !installCommitted)
+                {
+                    try { RollbackMove(targetDir, backupDir, moved, backed); } catch { }
+                }
                 engine.PushLog("[LlamaPulse] 安装 Basalt 失败: " + ex.Message, "error");
                 EmitStatus("error", "Basalt 安装失败: " + ex.Message, 0, "basalt", "", 0, 0, "", 0, 0, 0, targetDir);
             }
             finally
             {
+                try { if (Directory.Exists(backupDir)) Directory.Delete(backupDir, true); } catch { }
                 try { if (File.Exists(tempZip)) File.Delete(tempZip); } catch { }
                 try { if (File.Exists(tempUvZip)) File.Delete(tempUvZip); } catch { }
                 try { if (Directory.Exists(stagingDir)) Directory.Delete(stagingDir, true); } catch { }

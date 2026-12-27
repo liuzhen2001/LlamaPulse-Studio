@@ -873,7 +873,7 @@ namespace LlamaPulseNative
         {
             if (nameLow == ".env" || nameLow.StartsWith(".env.")) return true;
             if (Regex.IsMatch(nameLow, @"\.(pem|key|p12|pfx|kdbx|crt|jks|keystore|secret|secrets|ovpn)$", RegexOptions.IgnoreCase)) return true;
-            if (Regex.IsMatch(nameLow, @"^(id_rsa|id_dsa|id_ed25519|id_ecdsa|\.npmrc|\.pypirc|\.netrc|\.htpasswd|\.git-credentials|\.dockerconfigjson|kubeconfig|credentials?|credentials\.json|auth\.json|auth\.ya?ml|aws_credentials|secrets?|secrets\.ya?ml|passwords?|passwd|chats\.json|\.tokens|appsettings\.json|appsettings\..*\.json)$", RegexOptions.IgnoreCase)) return true;
+            if (Regex.IsMatch(nameLow, @"^(id_rsa|id_dsa|id_ed25519|id_ecdsa|\.npmrc|\.pypirc|\.netrc|\.htpasswd|\.git-credentials|\.dockerconfigjson|kubeconfig|credentials?|credentials\.json|auth\.json|auth\.ya?ml|aws_credentials|secrets?|secrets\.ya?ml|passwords?|passwd|chats\.json|config\.json|settings\.json|\.tokens|appsettings\.json|appsettings\..*\.json)$", RegexOptions.IgnoreCase)) return true;
             if (Regex.IsMatch(nameLow, @"token.*\.(json|txt|cfg|ini|ya?ml)$", RegexOptions.IgnoreCase)) return true;
             return false;
         }

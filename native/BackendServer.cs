@@ -335,7 +335,8 @@ namespace LlamaPulseNative
                         { "engine", engine.GetEngineStatus() },
                         { "hardware", engine.GetHwStatsSnapshot() },
                         { "models", SystemAndFiles.ScanModels(JsonHelper.GetStr(cfg, "modelsRoot")) },
-                        { "activeModelMeta", BuildActiveModelMeta(cfg) }
+                        { "activeModelMeta", BuildActiveModelMeta(cfg) },
+                        { "configResetFromCorrupt", store.ConfigResetFromCorrupt }
                     });
                     return;
                 }
@@ -1300,13 +1301,24 @@ namespace LlamaPulseNative
         private static bool IsPrivateOrLocalHost(Uri uri)
         {
             if (uri == null) return true;
-            string host = (uri.DnsSafeHost ?? "").Trim().ToLowerInvariant();
-            if (host == "localhost" || host == "::1" || host.EndsWith(".local")) return true;
+            string host = (uri.DnsSafeHost ?? "").Trim().TrimEnd('.').ToLowerInvariant();
+            if (string.IsNullOrEmpty(host)) return true;
+            if (host == "localhost" || host == "::1" || host.EndsWith(".local") || host.EndsWith(".lan") || host.EndsWith(".home.arpa")) return true;
             IPAddress ip;
             if (IPAddress.TryParse(host, out ip))
             {
                 if (IPAddress.IsLoopback(ip)) return true;
                 byte[] b = ip.GetAddressBytes();
+                // Normalize IPv4-mapped IPv6 (::ffff:a.b.c.d) to IPv4 bytes
+                if (b.Length == 16)
+                {
+                    bool isMappedV4 = true;
+                    for (int i = 0; i < 10; i++) { if (b[i] != 0) { isMappedV4 = false; break; } }
+                    if (isMappedV4 && b[10] == 0xFF && b[11] == 0xFF)
+                    {
+                        b = new byte[] { b[12], b[13], b[14], b[15] };
+                    }
+                }
                 if (b.Length == 4)
                 {
                     if (b[0] == 10) return true;
@@ -1314,9 +1326,20 @@ namespace LlamaPulseNative
                     if (b[0] == 192 && b[1] == 168) return true;
                     if (b[0] == 172 && b[1] >= 16 && b[1] <= 31) return true;
                     if (b[0] == 169 && b[1] == 254) return true;
+                    // Tailscale / CGNAT 100.64.0.0/10
+                    if (b[0] == 100 && b[1] >= 64 && b[1] <= 127) return true;
+                    return false;
                 }
-                if (ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal) return true;
+                if (b.Length == 16)
+                {
+                    if (ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal) return true;
+                    // IPv6 Unique Local Address (fc00::/7)
+                    if ((b[0] & 0xFE) == 0xFC) return true;
+                    return false;
+                }
             }
+            // Single-label internal hostname (e.g. "desktop-gpu", "homelab")
+            if (host.IndexOf('.') < 0 && host.IndexOf(':') < 0) return true;
             return false;
         }
 
@@ -1816,7 +1839,7 @@ namespace LlamaPulseNative
                     { "estPromptTokens", estPromptBase }
                 });
 
-                Func<bool, bool, Task<HttpResponseMessage>> sendUpstream = (includeEffort, cleanOpenAiOnly) =>
+                Func<bool, bool, Task<HttpResponseMessage>> sendUpstream = async (includeEffort, cleanOpenAiOnly) =>
                 {
                     var m = new HttpRequestMessage(HttpMethod.Post, upstreamUrl);
                     if (!string.IsNullOrEmpty(upstreamApiKey))
@@ -1824,7 +1847,15 @@ namespace LlamaPulseNative
                         m.Headers.Authorization = new AuthenticationHeaderValue("Bearer", upstreamApiKey);
                     }
                     m.Content = new StringContent(buildPayload(includeEffort, cleanOpenAiOnly), Encoding.UTF8, "application/json");
-                    return upstreamClient.SendAsync(m, HttpCompletionOption.ResponseHeadersRead, reqAbort.Token);
+                    if (useRemote)
+                    {
+                        using (var hdrCts = CancellationTokenSource.CreateLinkedTokenSource(reqAbort.Token))
+                        {
+                            hdrCts.CancelAfter(60000);
+                            return await upstreamClient.SendAsync(m, HttpCompletionOption.ResponseHeadersRead, hdrCts.Token).ConfigureAwait(false);
+                        }
+                    }
+                    return await upstreamClient.SendAsync(m, HttpCompletionOption.ResponseHeadersRead, reqAbort.Token).ConfigureAwait(false);
                 };
 
                 HttpResponseMessage upstream = null;
@@ -1867,7 +1898,7 @@ namespace LlamaPulseNative
                     string errPreview;
                     using (upstream)
                     {
-                        errPreview = await upstream.Content.ReadAsStringAsync().ConfigureAwait(false);
+                        errPreview = await ReadStreamLimitedAsync(upstream.Content, 256 * 1024, reqAbort.Token).ConfigureAwait(false);
                     }
                     upstream = null;
                     if (Regex.IsMatch(errPreview, "reasoning_effort", RegexOptions.IgnoreCase))
@@ -1920,23 +1951,47 @@ namespace LlamaPulseNative
 
                 if (!upstream.IsSuccessStatusCode)
                 {
+                    int errStatus = (int)upstream.StatusCode;
                     string errTxt;
                     using (upstream)
                     {
-                        errTxt = await upstream.Content.ReadAsStringAsync().ConfigureAwait(false);
+                        errTxt = await ReadStreamLimitedAsync(upstream.Content, 256 * 1024, reqAbort.Token).ConfigureAwait(false);
                     }
                     upstream = null;
-                    throw new Exception(string.Format("引擎返回错误 ({0}): {1}", (int)upstream.StatusCode, errTxt));
+                    throw new Exception(string.Format("引擎返回错误 ({0}): {1}", errStatus, errTxt));
                 }
 
+                const int MaxRemoteSseLineChars = 2 * 1024 * 1024;
+                const int MaxRemoteTotalChars = 16 * 1024 * 1024;
                 using (upstream)
                 using (var stream = await upstream.Content.ReadAsStreamAsync().ConfigureAwait(false))
                 using (var reader = new StreamReader(stream, Encoding.UTF8))
                 using (reqAbort.Token.Register(() => { try { stream.Dispose(); } catch { } }))
                 {
                     string line;
-                    while (!reqAbort.IsCancellationRequested && (line = await reader.ReadLineAsync().ConfigureAwait(false)) != null)
+                    while (!reqAbort.IsCancellationRequested)
                     {
+                        if (useRemote)
+                        {
+                            var readTask = reader.ReadLineAsync();
+                            var doneTask = await Task.WhenAny(readTask, Task.Delay(90000, reqAbort.Token)).ConfigureAwait(false);
+                            if (doneTask != readTask)
+                            {
+                                try { stream.Dispose(); } catch { }
+                                reqAbort.Token.ThrowIfCancellationRequested();
+                                throw new Exception("远程节点响应超时（超过 90 秒无输出）");
+                            }
+                            line = await readTask.ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            line = await reader.ReadLineAsync().ConfigureAwait(false);
+                        }
+                        if (line == null) break;
+                        if (useRemote && line.Length > MaxRemoteSseLineChars)
+                        {
+                            throw new Exception("远程节点单行数据超出上限 (2 MB)");
+                        }
                         engine.TouchActive();
                         string trimmed = line.Trim();
                         if (!trimmed.StartsWith("data:")) continue;
@@ -2033,6 +2088,10 @@ namespace LlamaPulseNative
                                 dCont["content"] = cPiece;
                                 writeSse("delta", dCont);
                             }
+                        }
+                        if (useRemote && (fullContent.Length + fullReasoning.Length) > MaxRemoteTotalChars)
+                        {
+                            throw new Exception("远程节点返回内容超出安全上限 (16 MB)");
                         }
                     }
                 }

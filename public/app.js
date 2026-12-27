@@ -8,6 +8,7 @@
   let pendingImages = [];
   let pendingDocs = []; // { kind: 'file'|'project', name, text, estTokens, includedCount?, totalDiscovered?, truncated? }
   let isStreaming = false;
+  let isSendingLock = false;
   let logEntries = [];
   let logFilter = 'all';
   const foldOverrides = new Map(); // code block manual fold states
@@ -2464,7 +2465,11 @@
 
   // ================= Send & Stream =================
   async function sendMessage(overrideText = null) {
-    if (isStreaming) return;
+    if (isComparing) {
+      $('liveStreamHint').textContent = L('模型对比正在进行中，请等待完成或先停止对比', 'Model comparison is running — wait or stop it first');
+      return;
+    }
+    if (isStreaming || isSendingLock) return;
     if (!hasUsableModel()) {
       $('liveStreamHint').textContent = isRemoteEngineMode() ? '请先在设置中填写远程节点地址' : '请先在设置中配置模型目录并选择模型';
       openSettings('models');
@@ -2474,15 +2479,17 @@
     const text = (overrideText !== null ? overrideText : input.value).trim();
     if (!text && !pendingImages.length && !pendingDocs.length) return;
 
-    const defaultTitle = text || (pendingDocs[0]?.name ? `分析 ${pendingDocs[0].name}` : '图片分析');
-    let chat = getCurrentChat();
-    if (!chat) {
-      chat = { id: 'chat_' + Date.now(), title: defaultTitle.slice(0, 24), createdAt: Date.now(), messages: [] };
-      chats.unshift(chat);
-      currentChatId = chat.id;
-    }
+    isSendingLock = true;
+    try {
+      const defaultTitle = text || (pendingDocs[0]?.name ? `分析 ${pendingDocs[0].name}` : '图片分析');
+      let chat = getCurrentChat();
+      if (!chat) {
+        chat = { id: 'chat_' + Date.now(), title: defaultTitle.slice(0, 24), createdAt: Date.now(), messages: [] };
+        chats.unshift(chat);
+        currentChatId = chat.id;
+      }
 
-    await maybeAutoCompactBeforeSend(chat, text, pendingDocs, pendingImages);
+      await maybeAutoCompactBeforeSend(chat, text, pendingDocs, pendingImages);
 
     const fallbackPrompt = pendingDocs.length
       ? (pendingDocs[0].kind === 'project' ? '请梳理这个代码工程的架构、核心模块与关键问题' : '请分析并总结以上文件内容')
@@ -2703,10 +2710,14 @@
       }
     } finally {
       isStreaming = false;
+      isSendingLock = false;
       $('btnSend').classList.remove('hidden');
       $('btnStopGen').classList.add('hidden');
       updateModelDot();
       persistChats();
+    }
+    } finally {
+      isSendingLock = false;
     }
   }
 
@@ -7340,6 +7351,12 @@ models:
       currentChatId = null; // always open on a fresh draft conversation
       renderChatList();
       renderCurrentChat();
+      if (state.configResetFromCorrupt && $('liveStreamHint')) {
+        $('liveStreamHint').textContent = L(
+          '⚠️ 检测到旧配置文件损坏，已备份为 .corrupt 并恢复默认配置',
+          '⚠️ Corrupted config.json backed up as .corrupt and reset to defaults'
+        );
+      }
     } catch (e) {
       console.error('init failed', e);
     }
@@ -7755,25 +7772,26 @@ models:
 
     if (opt.kind === 'local') {
       if (statusEl) statusEl.textContent = L('正在切换模型…', 'Switching model…');
-      await postJson('/api/select-model', { modelPath: opt.path, modelAlias: opt.alias, mmprojPath: opt.mmprojPath || '' }).then((rSel) => {
-        if (rSel && rSel.activeModelMeta !== undefined) activeModelMeta = rSel.activeModelMeta;
-        if (rSel && rSel.config) {
-          appConfig = rSel.config;
-          applyComposerFromConfig();
-          updateQuotaUI();
-        }
-        if (rSel && rSel.engine) updateEngineUI(rSel.engine);
-      });
+      const rSel = await postJson('/api/select-model', { modelPath: opt.path, modelAlias: opt.alias, mmprojPath: opt.mmprojPath || '' });
+      if (!rSel || !rSel.ok || !rSel.config) {
+        throw new Error((rSel && rSel.error) || L('切换模型失败，已中止对比', 'Failed to switch model'));
+      }
+      if (rSel.activeModelMeta !== undefined) activeModelMeta = rSel.activeModelMeta;
+      appConfig = rSel.config;
+      applyComposerFromConfig();
+      updateQuotaUI();
+      if (rSel.engine) updateEngineUI(rSel.engine);
     }
     if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
     const cmpCtx = opt.kind === 'remote' ? (Number(appConfig?.remoteCtxSize) || 65536) : (Number(appConfig?.ctxSize) || 65536);
     const cmpBudget = computeDynamicThinkingBudgets(cmpCtx, appConfig?.sampling?.maxTokens)[thinkLvl];
 
-    let peakVramMiB = Number(latestHardware?.vramUsedMiB || 0);
+    let peakVramMiB = 0;
+    let samplingActive = false;
     let powerSum = 0;
     let powerCnt = 0;
     const hwTimer = setInterval(() => {
-      if (latestHardware) {
+      if (samplingActive && latestHardware) {
         const vu = Number(latestHardware.vramUsedMiB || 0);
         if (vu > peakVramMiB) peakVramMiB = vu;
         const pw = Number(latestHardware.powerDrawW || 0);
@@ -7824,8 +7842,10 @@ models:
           let p;
           try { p = JSON.parse(line.slice(5).trim()); } catch { continue; }
           if (ev === 'status') {
+            samplingActive = true;
             if (statusEl) statusEl.textContent = p.message || L('准备中…', 'Preparing…');
           } else if (ev === 'delta') {
+            samplingActive = true;
             if (p.reasoning) reasoning += p.reasoning;
             if (p.content) content += p.content;
             if (statusEl && p.liveTokPerSec) statusEl.textContent = `⚡ ${Number(p.liveTokPerSec).toFixed(1)} tok/s`;
@@ -7845,6 +7865,9 @@ models:
         }
       }
       renderCompareBody(side, reasoning, content, false);
+      if (peakVramMiB === 0 && latestHardware) {
+        peakVramMiB = Number(latestHardware.vramUsedMiB || 0);
+      }
       const resObj = {
         opt,
         reasoning,
@@ -7927,6 +7950,10 @@ models:
     $('btnCmpStop')?.classList.remove('hidden');
     if ($('cmpStatusB')) $('cmpStatusB').textContent = L('排队等待模型 A…', 'Waiting for Model A…');
 
+    const prevLocalModel = (appConfig?.modelPath)
+      ? { modelPath: appConfig.modelPath, modelAlias: appConfig.modelAlias || '', mmprojPath: appConfig.mmprojPath || '' }
+      : null;
+
     try {
       const resA = await runSingleCompareSide('A', optA, prompt, thinkLvl, coldStart, cmpAbortCtrl.signal);
       startedB = true;
@@ -7939,6 +7966,19 @@ models:
       if ($('cmpStatusB') && !startedB) $('cmpStatusB').textContent = isAbort ? L('已取消', 'Skipped') : L('未运行', 'Not run');
       else if ($('cmpStatusB') && !$('cmpStatusB').textContent.startsWith('✓')) $('cmpStatusB').textContent = msg;
     } finally {
+      if (prevLocalModel && appConfig?.modelPath && appConfig.modelPath.toLowerCase() !== prevLocalModel.modelPath.toLowerCase()) {
+        try {
+          const rRestore = await postJson('/api/select-model', prevLocalModel);
+          if (rRestore && rRestore.ok && rRestore.config) {
+            if (rRestore.activeModelMeta !== undefined) activeModelMeta = rRestore.activeModelMeta;
+            appConfig = rRestore.config;
+            applyComposerFromConfig();
+            populateModels(availableModels);
+            if (rRestore.engine) updateEngineUI(rRestore.engine);
+            updateQuotaUI();
+          }
+        } catch {}
+      }
       isComparing = false;
       cmpAbortCtrl = null;
       $('btnCmpRun')?.classList.remove('hidden');

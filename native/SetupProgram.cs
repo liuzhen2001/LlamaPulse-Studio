@@ -455,6 +455,30 @@ namespace LlamaPulseSetup
         private const string UninstallRegPath = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\LlamaPulseStudio";
         public const string InstallMarkerFile = ".llamapulse_install";
 
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint GetLongPathName(string shortPath, StringBuilder longPath, uint bufferLength);
+
+        private static string ResolveCanonicalLongPath(string rawPath)
+        {
+            string full = Path.GetFullPath(rawPath);
+            try
+            {
+                var sb = new StringBuilder(1024);
+                uint len = GetLongPathName(full, sb, (uint)sb.Capacity);
+                if (len > sb.Capacity)
+                {
+                    sb = new StringBuilder((int)len + 4);
+                    len = GetLongPathName(full, sb, (uint)sb.Capacity);
+                }
+                if (len > 0 && len < sb.Capacity)
+                {
+                    return sb.ToString();
+                }
+            }
+            catch { }
+            return full;
+        }
+
         public static string GetAppVersion()
         {
             try
@@ -463,7 +487,7 @@ namespace LlamaPulseSetup
                 if (v != null) return string.Format("{0}.{1}.{2}", v.Major, v.Minor, Math.Max(0, v.Build));
             }
             catch { }
-            return "1.8.0";
+            return "1.8.1";
         }
 
         private static void AddBlockedExactDir(List<string> list, string rawPath)
@@ -487,13 +511,26 @@ namespace LlamaPulseSetup
             }
 
             string resolved;
-            try { resolved = Path.GetFullPath(trimmed); }
+            try { resolved = ResolveCanonicalLongPath(trimmed); }
             catch { return "安装路径格式无效。"; }
 
             if (Regex.IsMatch(resolved, @"^[A-Za-z]:\\$"))
             {
                 return "不允许直接安装到磁盘根目录，请选择一个子文件夹。";
             }
+
+            try
+            {
+                if (Directory.Exists(resolved))
+                {
+                    FileAttributes topAttr = File.GetAttributes(resolved);
+                    if ((topAttr & FileAttributes.ReparsePoint) != 0)
+                    {
+                        return "不允许安装或卸载符号链接/联接点目录：\n" + resolved;
+                    }
+                }
+            }
+            catch { }
 
             string low = resolved.TrimEnd('\\').ToLowerInvariant();
             string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows).TrimEnd('\\').ToLowerInvariant();
@@ -652,7 +689,7 @@ namespace LlamaPulseSetup
                             {
                                 // Never touch user data, models or engine folders even if ever present
                                 string relLow = destCheck.Substring(rootPrefix.Length).ToLowerInvariant();
-                                if (relLow.StartsWith("data\\") || relLow.StartsWith("models\\") || relLow.StartsWith("llama-cpp\\")) continue;
+                                if (relLow.StartsWith("data\\") || relLow.StartsWith("models\\") || relLow.StartsWith("llama-cpp\\") || relLow.StartsWith("basalt\\")) continue;
                             }
 
                             string stagedPath = Path.GetFullPath(Path.Combine(stagingDir, entry.FullName));
@@ -719,6 +756,12 @@ namespace LlamaPulseSetup
                         int pct = 60 + (int)Math.Round(((i + 1) / (double)swapTotal) * 15.0);
                         report(pct, "正在写入: " + Path.GetFileName(dest));
                     }
+                }
+
+                // Verify main executable exists after swap before deleting backups
+                if (!File.Exists(Path.Combine(resolvedRoot, "LlamaPulse.exe")))
+                {
+                    throw new Exception("安装包缺少主程序 LlamaPulse.exe，已回滚");
                 }
 
                 // All swaps succeeded — remove .lp_bak backups and staging dir
@@ -920,7 +963,7 @@ namespace LlamaPulseSetup
             }
         }
 
-        private static int CountGgufFilesInDir(string root, int maxDepth, out long totalBytes)
+        private static int CountModelFilesInDir(string root, int maxDepth, out long totalBytes)
         {
             int count = 0;
             long bytes = 0;
@@ -942,11 +985,16 @@ namespace LlamaPulseSetup
 
                     try
                     {
-                        string[] files = Directory.GetFiles(dir, "*.gguf");
+                        string[] files = Directory.GetFiles(dir);
                         for (int i = 0; i < files.Length; i++)
                         {
-                            count++;
-                            try { bytes += new FileInfo(files[i]).Length; } catch { }
+                            string fn = files[i];
+                            if (fn.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase) ||
+                                fn.EndsWith(".basalt", StringComparison.OrdinalIgnoreCase))
+                            {
+                                count++;
+                                try { bytes += new FileInfo(fn).Length; } catch { }
+                            }
                         }
                     }
                     catch { }
@@ -1037,16 +1085,16 @@ namespace LlamaPulseSetup
 
             if (!quiet)
             {
-                long ggufBytes;
-                int ggufCount = CountGgufFilesInDir(installDir, 3, out ggufBytes);
+                long modelBytes;
+                int modelCount = CountModelFilesInDir(installDir, 6, out modelBytes);
                 DialogResult dlgRes;
-                if (ggufCount > 0)
+                if (modelCount > 0)
                 {
-                    double gb = ggufBytes / (1024.0 * 1024.0 * 1024.0);
+                    double gb = modelBytes / (1024.0 * 1024.0 * 1024.0);
                     dlgRes = MessageBox.Show(
                         string.Format(
-                            "检测到安装目录内包含 {0} 个 GGUF 模型文件（约 {1:F2} GB）！\n\n继续完全卸载将删除该目录下的所有文件（包括这些模型）：\n{2}\n\n建议先将模型文件移出该目录再卸载。确定仍要继续全部删除吗？",
-                            ggufCount, gb, installDir),
+                            "检测到安装目录内包含 {0} 个 GGUF / Basalt 模型文件（约 {1:F2} GB）！\n\n继续卸载将删除应用本身及其自有子目录（含 data/models/llama-cpp/basalt 等）：\n{2}\n\n建议先将模型文件移出该目录再卸载。目录内其他非程序文件将被保留。\n确定仍要继续吗？",
+                            modelCount, gb, installDir),
                         "卸载警告：发现模型文件",
                         MessageBoxButtons.YesNo,
                         MessageBoxIcon.Warning,
@@ -1056,7 +1104,7 @@ namespace LlamaPulseSetup
                 else
                 {
                     dlgRes = MessageBox.Show(
-                        "确定要完全卸载 LlamaPulse Studio 吗？\n\n将彻底移除安装目录及应用产生的所有文件与快捷方式：\n" + installDir + "\n\n（您在外部单独配置的模型文件夹不会被删除。）",
+                        "确定要卸载 LlamaPulse Studio 吗？\n\n将移除安装目录内的程序文件与自有子目录（data/models/llama-cpp/basalt/public），非程序文件将被保留：\n" + installDir + "\n\n（您在外部单独配置的模型文件夹不会被删除。）",
                         "卸载 LlamaPulse Studio",
                         MessageBoxButtons.YesNo,
                         MessageBoxIcon.Question
@@ -1068,66 +1116,179 @@ namespace LlamaPulseSetup
             StopRunningInstancesInDir(installDir);
             Thread.Sleep(450);
 
-            try
-            {
-                string deskLnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "LlamaPulse Studio.lnk");
-                if (File.Exists(deskLnk)) File.Delete(deskLnk);
-            }
-            catch { }
-
-            try
-            {
-                string smFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "LlamaPulse Studio");
-                if (Directory.Exists(smFolder)) Directory.Delete(smFolder, true);
-            }
-            catch { }
-
-            try { Registry.CurrentUser.DeleteSubKeyTree(UninstallRegPath, false); } catch { }
-
             CleanupUpdateTempDirs();
 
             string selfPath = Path.GetFullPath(Application.ExecutablePath);
-            // M-2: Delete contents inside installDir without following symlinks/junctions
+            var knownRootFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "LlamaPulse.exe",
+                "Microsoft.Web.WebView2.Core.dll",
+                "Microsoft.Web.WebView2.WinForms.dll",
+                "WebView2Loader.dll",
+                "app.ico",
+                "THIRD_PARTY.md",
+                "LICENSE",
+                "LlamaPulse-Setup.exe.sha256",
+                InstallMarkerFile
+            };
+            var knownOwnedDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "public", "data", "models", "llama-cpp", "basalt"
+            };
+
+            // H-4: Delete ONLY known app files & app-owned subdirectories (never wipe unknown user files)
+            bool ownedDeleteFailed = false;
             for (int attempt = 0; attempt < 5; attempt++)
             {
-                bool anyLeft = SafeDeleteDirContentsNoFollow(installDir, selfPath);
-                if (!anyLeft) break;
+                ownedDeleteFailed = false;
+                try
+                {
+                    string[] rootFiles = Directory.GetFiles(installDir);
+                    for (int i = 0; i < rootFiles.Length; i++)
+                    {
+                        string fp = Path.GetFullPath(rootFiles[i]);
+                        if (string.Equals(fp, selfPath, StringComparison.OrdinalIgnoreCase)) continue;
+                        string name = Path.GetFileName(fp);
+                        if (!knownRootFiles.Contains(name) && !name.EndsWith(".lp_bak", StringComparison.OrdinalIgnoreCase)) continue;
+                        try
+                        {
+                            FileAttributes attr = File.GetAttributes(fp);
+                            if ((attr & FileAttributes.ReparsePoint) == 0)
+                            {
+                                File.SetAttributes(fp, FileAttributes.Normal);
+                            }
+                            File.Delete(fp);
+                        }
+                        catch { ownedDeleteFailed = true; }
+                    }
+                    string[] rootDirs = Directory.GetDirectories(installDir);
+                    for (int i = 0; i < rootDirs.Length; i++)
+                    {
+                        string sub = rootDirs[i];
+                        string dName = Path.GetFileName(sub);
+                        bool isOwned = knownOwnedDirs.Contains(dName) ||
+                                       dName.StartsWith(".lp_update_staging_", StringComparison.OrdinalIgnoreCase) ||
+                                       dName.StartsWith(".staging_", StringComparison.OrdinalIgnoreCase) ||
+                                       dName.StartsWith(".bak_", StringComparison.OrdinalIgnoreCase);
+                        if (!isOwned) continue;
+                        try
+                        {
+                            FileAttributes attr = File.GetAttributes(sub);
+                            if ((attr & FileAttributes.ReparsePoint) != 0)
+                            {
+                                Directory.Delete(sub, false);
+                            }
+                            else
+                            {
+                                if (SafeDeleteDirContentsNoFollow(sub, selfPath)) ownedDeleteFailed = true;
+                                try { Directory.Delete(sub, false); }
+                                catch { ownedDeleteFailed = true; }
+                            }
+                        }
+                        catch { ownedDeleteFailed = true; }
+                    }
+                }
+                catch { ownedDeleteFailed = true; }
+
+                if (!ownedDeleteFailed) break;
                 Thread.Sleep(300);
+            }
+
+            // Count preserved non-app user files/folders (excluding Uninstall.exe itself)
+            int userLeftovers = 0;
+            try
+            {
+                string[] entries = Directory.GetFileSystemEntries(installDir);
+                for (int i = 0; i < entries.Length; i++)
+                {
+                    string ep = Path.GetFullPath(entries[i]);
+                    if (string.Equals(ep, selfPath, StringComparison.OrdinalIgnoreCase)) continue;
+                    string en = Path.GetFileName(ep);
+                    if (knownRootFiles.Contains(en) || en.EndsWith(".lp_bak", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (knownOwnedDirs.Contains(en) ||
+                        en.StartsWith(".lp_update_staging_", StringComparison.OrdinalIgnoreCase) ||
+                        en.StartsWith(".staging_", StringComparison.OrdinalIgnoreCase) ||
+                        en.StartsWith(".bak_", StringComparison.OrdinalIgnoreCase)) continue;
+                    userLeftovers++;
+                }
+            }
+            catch { }
+
+            bool mainExeRemoved = !File.Exists(Path.Combine(installDir, "LlamaPulse.exe"));
+            if (mainExeRemoved)
+            {
+                try
+                {
+                    string deskLnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "LlamaPulse Studio.lnk");
+                    if (File.Exists(deskLnk)) File.Delete(deskLnk);
+                }
+                catch { }
+                try
+                {
+                    string smFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "LlamaPulse Studio");
+                    if (Directory.Exists(smFolder)) Directory.Delete(smFolder, true);
+                }
+                catch { }
+                try { Registry.CurrentUser.DeleteSubKeyTree(UninstallRegPath, false); } catch { }
             }
 
             if (!quiet)
             {
-                // Show confirmation BEFORE spawning delayed self-delete so Uninstall.exe isn't locked while user reads the dialog
-                MessageBox.Show("LlamaPulse Studio 已完全卸载。", "卸载完成", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                if (ownedDeleteFailed)
+                {
+                    MessageBox.Show(
+                        "部分程序文件或数据目录未能删除（可能仍被进程占用），已保留卸载入口以便重试：\n" + installDir,
+                        "卸载未完全完成",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Warning
+                    );
+                }
+                else if (userLeftovers > 0)
+                {
+                    MessageBox.Show(
+                        string.Format("LlamaPulse Studio 已卸载。\n\n目录中保留了 {0} 个非程序文件/文件夹未删除：\n{1}", userLeftovers, installDir),
+                        "卸载完成（已保留用户文件）",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Information
+                    );
+                }
+                else
+                {
+                    MessageBox.Show("LlamaPulse Studio 已完全卸载。", "卸载完成", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                }
             }
 
-            // H6: Safe self-delete using delayed expansion & environment variables so literal % in paths is never expanded
-            try
+            if (mainExeRemoved)
             {
-                string batPath = Path.Combine(Path.GetTempPath(), "lp-uninst-" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".bat");
-                string batContent =
-                    "@echo off\r\n" +
-                    "setlocal EnableDelayedExpansion\r\n" +
-                    "for /L %%i in (1,1,12) do (\r\n" +
-                    "  del /f /q \"!LP_SELF_EXE!\" 2>nul\r\n" +
-                    "  rmdir /s /q \"!LP_INSTALL_DIR!\" 2>nul\r\n" +
-                    "  if not exist \"!LP_INSTALL_DIR!\" goto :done\r\n" +
-                    "  ping 127.0.0.1 -n 2 >nul\r\n" +
-                    ")\r\n" +
-                    ":done\r\n" +
-                    "del /f /q \"%~f0\" 2>nul\r\n";
-                File.WriteAllText(batPath, batContent, Encoding.Default);
-                var psi = new ProcessStartInfo("cmd.exe", "/c \"" + batPath + "\"")
+                // H6: Safe self-delete using delayed expansion & env vars; rmdir WITHOUT /s so preserved user files are never deleted
+                try
                 {
-                    WorkingDirectory = Path.GetTempPath(),
-                    CreateNoWindow = true,
-                    UseShellExecute = false
-                };
-                psi.EnvironmentVariables["LP_SELF_EXE"] = selfPath;
-                psi.EnvironmentVariables["LP_INSTALL_DIR"] = installDir;
-                Process.Start(psi);
+                    string batPath = Path.Combine(Path.GetTempPath(), "lp-uninst-" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".bat");
+                    string batContent =
+                        "@echo off\r\n" +
+                        "setlocal EnableDelayedExpansion\r\n" +
+                        "for /L %%i in (1,1,12) do (\r\n" +
+                        "  del /f /q \"!LP_SELF_EXE!\" 2>nul\r\n" +
+                        "  rmdir \"!LP_INSTALL_DIR!\" 2>nul\r\n" +
+                        "  if not exist \"!LP_SELF_EXE!\" goto :done\r\n" +
+                        "  ping 127.0.0.1 -n 2 >nul\r\n" +
+                        ")\r\n" +
+                        ":done\r\n" +
+                        "rmdir \"!LP_INSTALL_DIR!\" 2>nul\r\n" +
+                        "del /f /q \"%~f0\" 2>nul\r\n";
+                    File.WriteAllText(batPath, batContent, Encoding.Default);
+                    var psi = new ProcessStartInfo("cmd.exe", "/c \"" + batPath + "\"")
+                    {
+                        WorkingDirectory = Path.GetTempPath(),
+                        CreateNoWindow = true,
+                        UseShellExecute = false
+                    };
+                    psi.EnvironmentVariables["LP_SELF_EXE"] = selfPath;
+                    psi.EnvironmentVariables["LP_INSTALL_DIR"] = installDir;
+                    Process.Start(psi);
+                }
+                catch { }
             }
-            catch { }
         }
 
         public static int RunSilentUpdate(string targetDir, int waitPid, bool relaunch)

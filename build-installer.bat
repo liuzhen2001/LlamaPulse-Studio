@@ -54,7 +54,12 @@ if not "%RC%"=="0" (
 )
 
 echo Built installer: %DIR%\LlamaPulse-Setup.exe
-powershell -NoProfile -Command "$f = $env:DIR + '\LlamaPulse-Setup.exe'; $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $f).Hash.ToLower(); $s = (Get-Item -LiteralPath $f).Length; Write-Host ('Size: ' + $s + ' bytes  SHA256: ' + $h); ($h + '  LlamaPulse-Setup.exe') | Set-Content -LiteralPath ($f + '.sha256') -Encoding ASCII"
+if exist "%DIR%\LlamaPulse-Setup.exe.sha256" del /f /q "%DIR%\LlamaPulse-Setup.exe.sha256"
+powershell -NoProfile -Command "$f = $env:DIR + '\LlamaPulse-Setup.exe'; $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $f).Hash.ToLower(); if (-not $h) { exit 1 }; $s = (Get-Item -LiteralPath $f).Length; Write-Host ('Size: ' + $s + ' bytes  SHA256: ' + $h); ($h + '  LlamaPulse-Setup.exe') | Set-Content -LiteralPath ($f + '.sha256') -Encoding ASCII"
+if errorlevel 1 (
+  echo Failed to generate SHA-256 checksum!
+  exit /b 1
+)
 exit /b 0
 
 :copy_fail

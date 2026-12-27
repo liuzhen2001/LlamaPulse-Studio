@@ -157,6 +157,8 @@ namespace LlamaPulseNative
         public Dictionary<string, object> Config { get; private set; }
         public List<object> Chats { get; private set; }
 
+        public bool ConfigResetFromCorrupt { get; private set; }
+
         public AppStore(string appDir)
         {
             DataDir = Path.Combine(appDir, "data");
@@ -165,8 +167,32 @@ namespace LlamaPulseNative
             ChatsFile = Path.Combine(DataDir, "chats.json");
 
             bool recoveredFromBackup;
-            Config = LoadConfig(appDir, out recoveredFromBackup);
-            if (recoveredFromBackup)
+            bool resetFromCorrupt;
+            Config = LoadConfig(appDir, out recoveredFromBackup, out resetFromCorrupt);
+            if (resetFromCorrupt)
+            {
+                ConfigResetFromCorrupt = true;
+                string ts = DateTime.Now.ToString("yyyyMMddHHmmss");
+                try
+                {
+                    if (File.Exists(ConfigFile))
+                    {
+                        File.Move(ConfigFile, ConfigFile + ".corrupt." + ts);
+                    }
+                }
+                catch { }
+                try
+                {
+                    string bakFile = ConfigFile + ".bak";
+                    if (File.Exists(bakFile))
+                    {
+                        File.Move(bakFile, bakFile + ".corrupt." + ts);
+                    }
+                }
+                catch { }
+                SaveJsonWithoutOverwritingBak(ConfigFile, Config);
+            }
+            else if (recoveredFromBackup)
             {
                 // Preserve intact .bak file instead of overwriting it with the corrupt primary config
                 try
@@ -827,9 +853,11 @@ namespace LlamaPulseNative
             return JsonHelper.DeserializeDict(raw);
         }
 
-        private Dictionary<string, object> LoadConfig(string appDir, out bool recoveredFromBackup)
+        private Dictionary<string, object> LoadConfig(string appDir, out bool recoveredFromBackup, out bool resetFromCorrupt)
         {
             recoveredFromBackup = false;
+            resetFromCorrupt = false;
+            bool primaryExisted = File.Exists(ConfigFile);
             var defaults = CreateDefaultConfig();
             try
             {
@@ -861,6 +889,11 @@ namespace LlamaPulseNative
                 }
             }
             catch { }
+
+            if (primaryExisted)
+            {
+                resetFromCorrupt = true;
+            }
 
             // Fresh installation without pre-existing config.json: adapt paths to this PC cleanly
             if (!File.Exists(@"D:\LLM\llama-cpp\llama-server.exe"))
@@ -920,19 +953,37 @@ namespace LlamaPulseNative
         private static void SaveJsonWithoutOverwritingBak(string filePath, object data)
         {
             string json = JsonHelper.Serialize(data);
-            string tmp = filePath + ".tmp";
+            string tmp = filePath + "." + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tmp";
             var utf8NoBom = new UTF8Encoding(false);
             string dir = Path.GetDirectoryName(filePath);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            File.WriteAllText(tmp, json, utf8NoBom);
-            if (File.Exists(filePath)) File.Delete(filePath);
-            File.Move(tmp, filePath);
+            try
+            {
+                File.WriteAllText(tmp, json, utf8NoBom);
+                if (File.Exists(filePath))
+                {
+                    try { File.Replace(tmp, filePath, null, true); }
+                    catch
+                    {
+                        File.Delete(filePath);
+                        File.Move(tmp, filePath);
+                    }
+                }
+                else
+                {
+                    File.Move(tmp, filePath);
+                }
+            }
+            catch
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            }
         }
 
         public static void SaveJson(string filePath, object data)
         {
             string json = JsonHelper.Serialize(data);
-            string tmp = filePath + ".tmp";
+            string tmp = filePath + "." + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tmp";
             string bak = filePath + ".bak";
             var utf8NoBom = new UTF8Encoding(false);
             try
@@ -959,7 +1010,8 @@ namespace LlamaPulseNative
             }
             catch
             {
-                try { File.WriteAllText(filePath, json, utf8NoBom); } catch { }
+                // Never truncate/overwrite the intact primary file on write failure (e.g. disk full)
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
             }
         }
 

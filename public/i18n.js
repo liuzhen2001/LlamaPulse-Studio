@@ -565,7 +565,8 @@
     '包含 bin\\basalt.exe 与 .venv 的目录（运行 .basalt 原生 NVFP4 模型包）': 'Folder with bin\\basalt.exe and .venv (runs native .basalt NVFP4 packages)',
     'Basalt KV 缓存精度 (--kv)：int8 为官方推荐平衡点，nvfp4 最省显存': 'Basalt KV cache precision (--kv): int8 is the balanced default; nvfp4 saves the most VRAM',
     'dynamic 模式仅在识图瞬间将视觉塔载入显存，闲置零显存占用': 'dynamic mode loads the vision tower only while analyzing images; zero idle VRAM',
-    '投机解码验证窗口大小 (--spec)，自动模式将启用模型内置 DFlash 2 / dmtp 草稿器': 'Speculative verification window (--spec); auto enables the built-in DFlash 2 / dmtp drafter'
+    '投机解码验证窗口大小 (--spec)，自动模式将启用模型内置 DFlash 2 / dmtp 草稿器': 'Speculative verification window (--spec); auto enables the built-in DFlash 2 / dmtp drafter',
+    '局域网模式自动关闭 WebUI 与 /slots 并限制浏览器跨域；持有 API Key 的局域网设备可直接调用 /v1 推理，请勿公开泄露密钥。': 'LAN mode disables WebUI and /slots and restricts browser CORS. Any LAN device holding the API key can call /v1 inference — keep the key private.'
   };
 
   function readStoredLang() {
