@@ -4,10 +4,10 @@
     <TargetFramework>net8.0</TargetFramework>
     <AssemblyName>llamapulse-backend</AssemblyName>
     <RootNamespace>LlamaPulseNative</RootNamespace>
-    <Version>1.8.1</Version>
-    <FileVersion>1.8.1.0</FileVersion>
-    <AssemblyVersion>1.8.1.0</AssemblyVersion>
-    <InformationalVersion>1.8.1</InformationalVersion>
+    <Version>1.8.2</Version>
+    <FileVersion>1.8.2.0</FileVersion>
+    <AssemblyVersion>1.8.2.0</AssemblyVersion>
+    <InformationalVersion>1.8.2</InformationalVersion>
     <DefineConstants>$(DefineConstants);MACOS</DefineConstants>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <Nullable>disable</Nullable>

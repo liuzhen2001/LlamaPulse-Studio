@@ -487,7 +487,7 @@ namespace LlamaPulseSetup
                 if (v != null) return string.Format("{0}.{1}.{2}", v.Major, v.Minor, Math.Max(0, v.Build));
             }
             catch { }
-            return "1.8.1";
+            return "1.8.2";
         }
 
         private static void AddBlockedExactDir(List<string> list, string rawPath)
