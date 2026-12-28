@@ -1366,6 +1366,17 @@ namespace LlamaPulseNative
             };
         }
 
+        private static bool PatchTouchesPerModelConfig(Dictionary<string, object> sanitized)
+        {
+            if (sanitized == null) return false;
+            if (sanitized.ContainsKey("sampling") || sanitized.ContainsKey("modelPath")) return true;
+            for (int i = 0; i < PerModelEngineKeys.Length; i++)
+            {
+                if (sanitized.ContainsKey(PerModelEngineKeys[i])) return true;
+            }
+            return false;
+        }
+
         public void UpdateConfig(Dictionary<string, object> incoming)
         {
             var sanitized = SanitizeConfigPatch(incoming);
@@ -1376,13 +1387,19 @@ namespace LlamaPulseNative
                 {
                     Config["localApiKey"] = GenerateLocalApiKey();
                 }
-                string curKey = NormalizeModelKey(JsonHelper.GetStr(Config, "modelPath"));
-                if (!string.IsNullOrEmpty(curKey))
+                if (PatchTouchesPerModelConfig(sanitized))
                 {
-                    var profiles = EnsureModelProfilesDict(Config);
-                    profiles[curKey] = SnapshotPerModelConfig(Config);
+                    string curKey = NormalizeModelKey(JsonHelper.GetStr(Config, "modelPath"));
+                    if (!string.IsNullOrEmpty(curKey))
+                    {
+                        var profiles = EnsureModelProfilesDict(Config);
+                        profiles[curKey] = SnapshotPerModelConfig(Config);
+                    }
                 }
                 SaveJson(ConfigFile, Config);
+#if MACOS
+                try { File.SetUnixFileMode(ConfigFile, UnixFileMode.UserRead | UnixFileMode.UserWrite); } catch { }
+#endif
             }
         }
 

@@ -102,7 +102,7 @@ namespace LlamaPulseNative
 
             string host = (uri.DnsSafeHost ?? "").Trim().TrimEnd('.').ToLowerInvariant();
             if (string.IsNullOrEmpty(host)) return false;
-            if (host == "localhost" || host.EndsWith(".localhost") || host.EndsWith(".local") || host.EndsWith(".internal"))
+            if (host == "localhost" || IsBlockedInternalDomainSuffix(host))
                 return false;
 
             IPAddress literal;
@@ -126,21 +126,86 @@ namespace LlamaPulseNative
                 try
                 {
                     var proxy = WebRequest.DefaultWebProxy;
-                    if (proxy != null && !proxy.IsBypassed(uri)) return true;
+                    if (proxy != null && !proxy.IsBypassed(uri))
+                    {
+                        return IsSafeProxyFallbackUri(uri, host);
+                    }
                 }
                 catch { }
                 return false;
             }
         }
 
+        private static readonly TimeSpan HtmlRegexTimeout = TimeSpan.FromMilliseconds(200);
+
+        private static bool IsBlockedInternalDomainSuffix(string host)
+        {
+            if (string.IsNullOrEmpty(host)) return true;
+            return host.EndsWith(".localhost", StringComparison.Ordinal) ||
+                   host.EndsWith(".local", StringComparison.Ordinal) ||
+                   host.EndsWith(".internal", StringComparison.Ordinal) ||
+                   host.EndsWith(".lan", StringComparison.Ordinal) ||
+                   host.EndsWith(".home", StringComparison.Ordinal) ||
+                   host.EndsWith(".corp", StringComparison.Ordinal) ||
+                   host.EndsWith(".arpa", StringComparison.Ordinal) ||
+                   host.EndsWith(".intranet", StringComparison.Ordinal) ||
+                   host.EndsWith(".localdomain", StringComparison.Ordinal) ||
+                   host.EndsWith(".home.arpa", StringComparison.Ordinal);
+        }
+
+        private static bool IsSafeProxyFallbackUri(Uri uri, string host)
+        {
+            if (uri == null || string.IsNullOrEmpty(host)) return false;
+            if (uri.Port != 80 && uri.Port != 443) return false;
+            if (host.IndexOf('.') < 0) return false;
+            if (IsBlockedInternalDomainSuffix(host)) return false;
+            int lastDot = host.LastIndexOf('.');
+            string tld = host.Substring(lastDot + 1);
+            if (tld.Length < 2) return false;
+            for (int i = 0; i < tld.Length; i++)
+            {
+                char ch = tld[i];
+                if (ch < 'a' || ch > 'z') return false;
+            }
+            return true;
+        }
+
+        public static bool ContainsSensitiveOrPrivateText(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return false;
+            try
+            {
+                if (Regex.IsMatch(text, @"```|###\s*附件|【代码工程目录|【附加文件|###\s*文件:|\b(def|function|class|SELECT|INSERT|DELETE|UPDATE|Bearer|api[_-]?key|password|secret|private[_-]?key)\b", RegexOptions.IgnoreCase, HtmlRegexTimeout))
+                    return true;
+                if (Regex.IsMatch(text, @"\b(sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{16,}|gho_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})\b", RegexOptions.None, HtmlRegexTimeout))
+                    return true;
+                if (Regex.IsMatch(text, @"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|(?<!\d)1[3-9]\d{9}(?!\d)|(?<!\d)\d{17}[\dXx](?!\d)", RegexOptions.None, HtmlRegexTimeout))
+                    return true;
+                if (Regex.IsMatch(text, @"密码|密钥|私钥|令牌|身份证|银行卡|手机号|合同|薪资|工资|病历|内部资料|机密|保密", RegexOptions.None, HtmlRegexTimeout))
+                    return true;
+                return false;
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                return true;
+            }
+        }
+
         private static string DecodeXmlEntities(string str)
         {
             if (string.IsNullOrEmpty(str)) return "";
-            string s = Regex.Replace(str, @"<!\[CDATA\[([\s\S]*?)\]\]>", "$1", RegexOptions.IgnoreCase);
-            s = WebUtility.HtmlDecode(s);
-            s = Regex.Replace(s, "<[^>]+>", " ");
-            s = Regex.Replace(s, @"\s+", " ").Trim();
-            return s;
+            try
+            {
+                string s = Regex.Replace(str, @"<!\[CDATA\[([\s\S]*?)\]\]>", "$1", RegexOptions.IgnoreCase, HtmlRegexTimeout);
+                s = WebUtility.HtmlDecode(s);
+                s = Regex.Replace(s, "<[^>]+>", " ", RegexOptions.None, HtmlRegexTimeout);
+                s = Regex.Replace(s, @"\s+", " ", RegexOptions.None, HtmlRegexTimeout).Trim();
+                return s;
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                return "";
+            }
         }
 
         public sealed class SearchPlan
@@ -168,13 +233,28 @@ namespace LlamaPulseNative
             return asciiLetters > 0 && cjk == 0;
         }
 
-        public static async Task<SearchPlan> PlanSearchQueriesAsync(string userText, int llamaPort, string modelAlias, string llamaApiKey, CancellationToken ct)
+        public static Task<SearchPlan> PlanSearchQueriesAsync(string userText, int llamaPort, string modelAlias, string llamaApiKey, CancellationToken ct)
+        {
+            return PlanSearchQueriesForEndpointAsync(
+                userText,
+                "http://127.0.0.1:" + llamaPort + "/v1/chat/completions",
+                modelAlias,
+                llamaApiKey,
+                directHttp,
+                false,
+                ct
+            );
+        }
+
+        public static async Task<SearchPlan> PlanSearchQueriesForEndpointAsync(string userText, string chatCompletionsUrl, string modelName, string apiKey, HttpClient client, bool isRemote, CancellationToken ct)
         {
             DateTime now = DateTime.Now;
             string dateStr = string.Format("{0}年{1}月{2}日", now.Year, now.Month, now.Day);
             string cleanQ = (userText ?? "").Trim();
             if (cleanQ.Length > 320) cleanQ = cleanQ.Substring(0, 320);
             if (string.IsNullOrEmpty(cleanQ)) return new SearchPlan { Search = false };
+            if (isRemote && (cleanQ.Length < 4 || Regex.IsMatch(cleanQ, @"^(你好|您好|hi|hello|hey|谢谢|thanks|ok|好的|在吗)[!！。.\s]*$", RegexOptions.IgnoreCase)))
+                return new SearchPlan { Search = false };
 
             bool heuristicNews = LooksLikeNewsIntent(cleanQ);
 
@@ -188,19 +268,17 @@ namespace LlamaPulseNative
                     "1. 只要用户问“今日/今天/最新/近期/新闻/动态/热点/发布会”，isNews 必须为 true，且绝对不要在关键词里写“2026年12月14日”这类具体日期。\n" +
                     "2. 若用户点名了多个具体品牌或对象（如 Gemini、ChatGPT、Claude），必须**为每个对象各生成 1 条独立短关键词**，不要浪费名额生成泛泛的 \"AI news today\"，最多 4 条。国际科技/AI 品牌优先简洁英文词（如 [\"Google Gemini AI\",\"OpenAI ChatGPT\",\"Anthropic Claude\"]）。\n" +
                     "3. 国内新闻/政策/人物用简洁中文词。\n" +
+                    "4. 隐私红线：绝对禁止把任何密码、API Key、令牌、邮箱、手机号、身份证号、银行卡号、私人合同/薪资/病历或源代码放进 queries。\n" +
                     "严禁输出 JSON 以外的任何文字。",
                     dateStr
                 );
 
                 var reqBody = new Dictionary<string, object>(StringComparer.Ordinal)
                 {
-                    { "model", string.IsNullOrEmpty(modelAlias) ? "local-model" : modelAlias },
+                    { "model", string.IsNullOrEmpty(modelName) ? "local-model" : modelName },
                     { "stream", false },
                     { "temperature", 0.1 },
                     { "max_tokens", 140 },
-                    { "reasoning_budget", 0 },
-                    { "thinking_budget_tokens", 0 },
-                    { "chat_template_kwargs", new Dictionary<string, object> { { "enable_thinking", false } } },
                     {
                         "messages", new object[]
                         {
@@ -209,15 +287,25 @@ namespace LlamaPulseNative
                         }
                     }
                 };
+                if (!isRemote)
+                {
+                    reqBody["reasoning_budget"] = 0;
+                    reqBody["thinking_budget_tokens"] = 0;
+                    reqBody["chat_template_kwargs"] = new Dictionary<string, object> { { "enable_thinking", false } };
+                }
 
+                HttpClient useClient = client != null ? client : directHttp;
                 using (var cts = CancellationTokenSource.CreateLinkedTokenSource(ct))
                 {
                     cts.CancelAfter(8000);
-                    using (var req = new HttpRequestMessage(HttpMethod.Post, "http://127.0.0.1:" + llamaPort + "/v1/chat/completions"))
+                    using (var req = new HttpRequestMessage(HttpMethod.Post, chatCompletionsUrl))
                     {
-                        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", llamaApiKey);
+                        if (!string.IsNullOrEmpty(apiKey))
+                        {
+                            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+                        }
                         req.Content = new StringContent(JsonHelper.Serialize(reqBody), Encoding.UTF8, "application/json");
-                        using (var resp = await directHttp.SendAsync(req, cts.Token).ConfigureAwait(false))
+                        using (var resp = await useClient.SendAsync(req, cts.Token).ConfigureAwait(false))
                         {
                             if (resp.IsSuccessStatusCode)
                             {
@@ -229,7 +317,7 @@ namespace LlamaPulseNative
                                     var c0 = choices[0] as Dictionary<string, object>;
                                     var msg = JsonHelper.GetDict(c0, "message");
                                     string raw = JsonHelper.GetStr(msg, "content").Trim();
-                                    var jm = Regex.Match(raw, @"\{[\s\S]*\}");
+                                    var jm = Regex.Match(raw, @"\{[\s\S]*\}", RegexOptions.None, HtmlRegexTimeout);
                                     if (jm.Success)
                                     {
                                         var obj = JsonHelper.DeserializeDict(jm.Value);
@@ -253,15 +341,20 @@ namespace LlamaPulseNative
                                                         qsClean = Regex.Replace(qsClean, @"20\d{2}年\d{1,2}月\d{1,2}日", "").Trim();
                                                         qsClean = Regex.Replace(qsClean, @"\s+", " ").Trim();
                                                     }
-                                                    if (!string.IsNullOrEmpty(qsClean) && !outQ.Contains(qsClean)) outQ.Add(qsClean);
+                                                    if (!string.IsNullOrEmpty(qsClean) && !ContainsSensitiveOrPrivateText(qsClean) && !outQ.Contains(qsClean))
+                                                        outQ.Add(qsClean);
                                                     if (outQ.Count >= 4) break;
                                                 }
                                                 bool finalIsNews = heuristicNews || modelNews || anyQNews;
-                                                EnsureMentionedEntities(cleanQ, outQ, finalIsNews);
+                                                if (!ContainsSensitiveOrPrivateText(cleanQ))
+                                                {
+                                                    EnsureMentionedEntities(cleanQ, outQ, finalIsNews);
+                                                }
                                                 if (outQ.Count > 0)
                                                 {
                                                     return new SearchPlan { Search = true, IsNews = finalIsNews, Queries = outQ };
                                                 }
+                                                return new SearchPlan { Search = false };
                                             }
                                         }
                                     }
@@ -273,15 +366,14 @@ namespace LlamaPulseNative
             }
             catch { }
 
-            // Privacy gate: if LLM query planning failed, only fall back when input is a short, clean query without code or attachments
+            // Privacy gate: if LLM query planning failed, only fall back when input is a short, clean query without code, PII, or attachments
             bool safeFallback = !string.IsNullOrWhiteSpace(cleanQ) &&
+                                cleanQ.Length >= 4 &&
                                 cleanQ.Length <= 80 &&
-                                cleanQ.IndexOf("```", StringComparison.Ordinal) < 0 &&
                                 cleanQ.IndexOf('\n') < 0 &&
                                 cleanQ.IndexOf('\r') < 0 &&
-                                cleanQ.IndexOf("【代码工程目录", StringComparison.Ordinal) < 0 &&
-                                cleanQ.IndexOf("【附加文件", StringComparison.Ordinal) < 0 &&
-                                cleanQ.IndexOf("### 文件:", StringComparison.Ordinal) < 0;
+                                !ContainsSensitiveOrPrivateText(cleanQ) &&
+                                !Regex.IsMatch(cleanQ, @"^(你好|您好|hi|hello|hey|谢谢|thanks|ok|好的|在吗)[!！。.\s]*$", RegexOptions.IgnoreCase);
             if (!safeFallback)
             {
                 return new SearchPlan
@@ -766,41 +858,48 @@ namespace LlamaPulseNative
 
                         // Prefer <article> or <main> subtree if present to skip site menus
                         string scope = html;
-                        var artM = Regex.Match(html, @"<article\b[^>]*>([\s\S]{200,80000}?)</article>", RegexOptions.IgnoreCase);
-                        if (artM.Success) scope = artM.Groups[1].Value;
-                        else
+                        try
                         {
-                            var mainM = Regex.Match(html, @"<main\b[^>]*>([\s\S]{200,80000}?)</main>", RegexOptions.IgnoreCase);
-                            if (mainM.Success) scope = mainM.Groups[1].Value;
-                        }
+                            var artM = Regex.Match(html, @"<article\b[^>]*>([\s\S]{200,80000}?)</article>", RegexOptions.IgnoreCase, HtmlRegexTimeout);
+                            if (artM.Success) scope = artM.Groups[1].Value;
+                            else
+                            {
+                                var mainM = Regex.Match(html, @"<main\b[^>]*>([\s\S]{200,80000}?)</main>", RegexOptions.IgnoreCase, HtmlRegexTimeout);
+                                if (mainM.Success) scope = mainM.Groups[1].Value;
+                            }
 
-                        scope = Regex.Replace(scope, @"<(script|style|noscript|svg|nav|header|footer|aside|form)[\s\S]*?</\1>", " ", RegexOptions.IgnoreCase);
+                            scope = Regex.Replace(scope, @"<(script|style|noscript|svg|nav|header|footer|aside|form)[\s\S]*?</\1>", " ", RegexOptions.IgnoreCase, HtmlRegexTimeout);
 
-                        // Extract meaningful paragraphs first
-                        var pMatches = Regex.Matches(scope, @"<p\b[^>]*>([\s\S]*?)</p>", RegexOptions.IgnoreCase);
-                        var pParts = new List<string>();
-                        int pTotal = 0;
-                        foreach (Match pm in pMatches)
-                        {
-                            string pt = Regex.Replace(WebUtility.HtmlDecode(Regex.Replace(pm.Groups[1].Value, "<[^>]+>", " ")), @"\s+", " ").Trim();
-                            if (pt.Length < 25) continue;
-                            pParts.Add(pt);
-                            pTotal += pt.Length;
-                            if (pTotal >= maxChars + 200) break;
-                        }
+                            // Extract meaningful paragraphs first
+                            var pMatches = Regex.Matches(scope, @"<p\b[^>]*>([\s\S]*?)</p>", RegexOptions.IgnoreCase, HtmlRegexTimeout);
+                            var pParts = new List<string>();
+                            int pTotal = 0;
+                            foreach (Match pm in pMatches)
+                            {
+                                string pt = Regex.Replace(WebUtility.HtmlDecode(Regex.Replace(pm.Groups[1].Value, "<[^>]+>", " ", RegexOptions.None, HtmlRegexTimeout)), @"\s+", " ", RegexOptions.None, HtmlRegexTimeout).Trim();
+                                if (pt.Length < 25) continue;
+                                pParts.Add(pt);
+                                pTotal += pt.Length;
+                                if (pTotal >= maxChars + 200) break;
+                            }
 
-                        string cleaned;
-                        if (pTotal >= 180)
-                        {
-                            cleaned = string.Join(" ", pParts);
+                            string cleaned;
+                            if (pTotal >= 180)
+                            {
+                                cleaned = string.Join(" ", pParts);
+                            }
+                            else
+                            {
+                                cleaned = Regex.Replace(scope, "<[^>]+>", " ", RegexOptions.None, HtmlRegexTimeout);
+                                cleaned = WebUtility.HtmlDecode(cleaned);
+                                cleaned = Regex.Replace(cleaned, @"\s+", " ", RegexOptions.None, HtmlRegexTimeout).Trim();
+                            }
+                            return cleaned.Length > maxChars ? cleaned.Substring(0, maxChars) : cleaned;
                         }
-                        else
+                        catch (RegexMatchTimeoutException)
                         {
-                            cleaned = Regex.Replace(scope, "<[^>]+>", " ");
-                            cleaned = WebUtility.HtmlDecode(cleaned);
-                            cleaned = Regex.Replace(cleaned, @"\s+", " ").Trim();
+                            return "";
                         }
-                        return cleaned.Length > maxChars ? cleaned.Substring(0, maxChars) : cleaned;
                     }
                     finally
                     {

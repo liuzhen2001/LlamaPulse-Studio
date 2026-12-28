@@ -59,6 +59,8 @@ namespace LlamaPulseNative
         private const int MaxLogs = 600;
 
         private Process llamaProc = null;
+        private readonly SemaphoreSlim lifecycleGate = new SemaphoreSlim(1, 1);
+        private long lifecycleGeneration = 0;
         private string engineState = "stopped";
         private string loadedModelPath = "";
         private string startingModelPath = "";
@@ -471,26 +473,73 @@ namespace LlamaPulseNative
         private static readonly HashSet<string> BlockedExtraArgFlags = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "--host", "--port", "--api-key", "--api-key-file", "-m", "--model", "--mmproj",
-            "--model-url", "-mu", "--mmproj-url", "--lora", "--lora-scaled",
+            "-md", "--model-draft", "--model-url", "-mu", "--mmproj-url", "--lora", "--lora-scaled",
+            "--lora-init-without-apply",
             "--control-vector", "--control-vector-scaled",
             "--rpc", "--path", "--ssl-key-file", "--ssl-cert-file",
-            "--log-file", "-lf", "--slot-save-path", "--grammar-file", "--chat-template-file",
+            "--log-file", "-lf", "--log-dir", "--slot-save-path", "--grammar-file", "--chat-template-file",
             "-hf", "--hf-repo", "--hf-file", "--hf-token",
             "--config", "--web-host", "--web-port", "--media-path", "--models-dir", "--models-preset",
+            "--api-prefix",
             "--tools", "--tools-runtime", "-ag", "--agent", "-no-ag", "--no-agent",
             "--ui-mcp-proxy", "--webui-mcp-proxy", "--no-ui-mcp-proxy", "--no-webui-mcp-proxy",
             "--ui", "--webui", "--no-ui", "--no-webui",
             "--ui-config", "--webui-config", "--ui-config-file", "--webui-config-file",
             "--cors-origins", "--cors-methods", "--cors-headers", "--cors-credentials", "--no-cors-credentials",
             "-np", "--parallel", "--chat-template", "--chat-template-kwargs",
-            "--slots", "--no-slots", "--metrics"
+            "--slots", "--no-slots", "--metrics",
+            "--endpoint-slots", "--endpoint-props", "--endpoint-metrics",
+            "--embedding", "--embeddings", "--reranking", "--rerank"
         };
+
+        private static readonly HashSet<string> BlockedBooleanFlags = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "-ag", "--agent", "-no-ag", "--no-agent",
+            "--ui-mcp-proxy", "--webui-mcp-proxy", "--no-ui-mcp-proxy", "--no-webui-mcp-proxy",
+            "--ui", "--webui", "--no-ui", "--no-webui",
+            "--cors-credentials", "--no-cors-credentials",
+            "--slots", "--no-slots", "--metrics",
+            "--endpoint-slots", "--endpoint-props", "--endpoint-metrics",
+            "--lora-init-without-apply",
+            "--embedding", "--embeddings", "--reranking", "--rerank"
+        };
+
+        public static bool ValidateExtraArgs(string raw, out string errorMsg)
+        {
+            errorMsg = "";
+            if (string.IsNullOrWhiteSpace(raw)) return true;
+            bool unclosedQuote;
+            var tokens = SplitExtraArgs(raw, out unclosedQuote);
+            if (unclosedQuote)
+            {
+                errorMsg = "自定义启动参数包含未闭合的引号，请检查配对后再保存";
+                return false;
+            }
+            var blocked = new List<string>();
+            for (int i = 0; i < tokens.Count; i++)
+            {
+                string t = tokens[i];
+                int eqIdx = t.IndexOf('=');
+                string flag = eqIdx > 0 ? t.Substring(0, eqIdx) : t;
+                if (BlockedExtraArgFlags.Contains(flag))
+                {
+                    if (!blocked.Contains(flag)) blocked.Add(flag);
+                }
+            }
+            if (blocked.Count > 0)
+            {
+                errorMsg = "出于安全限制，自定义启动参数禁止覆盖以下参数: " + string.Join(", ", blocked.ToArray());
+                return false;
+            }
+            return true;
+        }
 
         public static List<string> FindBlockedExtraArgs(string raw)
         {
             var blocked = new List<string>();
             if (string.IsNullOrWhiteSpace(raw)) return blocked;
-            var tokens = SplitExtraArgs(raw);
+            bool unclosedQuote;
+            var tokens = SplitExtraArgs(raw, out unclosedQuote);
             for (int i = 0; i < tokens.Count; i++)
             {
                 string t = tokens[i];
@@ -515,8 +564,8 @@ namespace LlamaPulseNative
                 string flag = eqIdx > 0 ? t.Substring(0, eqIdx) : t;
                 if (BlockedExtraArgFlags.Contains(flag))
                 {
-                    // Also skip its separate value token when written as "--flag value"
-                    if (eqIdx < 0 && i + 1 < parsedArgs.Count && !parsedArgs[i + 1].StartsWith("-", StringComparison.Ordinal))
+                    // Skip the following value token unconditionally for non-boolean flags written as "--flag value"
+                    if (eqIdx < 0 && !BlockedBooleanFlags.Contains(flag) && i + 1 < parsedArgs.Count)
                     {
                         i++;
                     }
@@ -565,6 +614,13 @@ namespace LlamaPulseNative
 
         private static List<string> SplitExtraArgs(string raw)
         {
+            bool unclosed;
+            return SplitExtraArgs(raw, out unclosed);
+        }
+
+        private static List<string> SplitExtraArgs(string raw, out bool unclosedQuote)
+        {
+            unclosedQuote = false;
             var res = new List<string>();
             if (string.IsNullOrWhiteSpace(raw)) return res;
             var cur = new StringBuilder();
@@ -589,6 +645,10 @@ namespace LlamaPulseNative
                 {
                     cur.Append(ch);
                 }
+            }
+            if (quote != '\0')
+            {
+                unclosedQuote = true;
             }
             if (cur.Length > 0) res.Add(cur.ToString());
             return res;
@@ -752,7 +812,16 @@ namespace LlamaPulseNative
             string extraArgs = JsonHelper.GetStr(cfg, "extraArgs");
             if (!string.IsNullOrWhiteSpace(extraArgs))
             {
-                args.AddRange(StripBlockedExtraArgs(SplitExtraArgs(extraArgs)));
+                bool unclosedExtra;
+                var parsedExtra = SplitExtraArgs(extraArgs, out unclosedExtra);
+                if (unclosedExtra)
+                {
+                    PushLog("[LlamaPulse] 已忽略包含未闭合引号的自定义启动参数", "stderr");
+                }
+                else
+                {
+                    args.AddRange(StripBlockedExtraArgs(parsedExtra));
+                }
             }
 
             // Security order defense: always bind host/port/LAN hardening last so nothing can override them
@@ -803,11 +872,11 @@ namespace LlamaPulseNative
                     return startTask;
                 }
                 prevCtsToCancel = startCts;
+                long myGen = Interlocked.Increment(ref lifecycleGeneration);
                 var myCts = new CancellationTokenSource();
-                var prevTask = startTask;
                 startCts = myCts;
                 startingModelPath = wantModel;
-                startTask = StartEngineCoreAsync(myCts, prevTask);
+                startTask = StartEngineCoreAsync(myCts, myGen, allowInRemoteMode, false, "restart");
                 newStartTask = startTask;
             }
             if (prevCtsToCancel != null)
@@ -817,17 +886,57 @@ namespace LlamaPulseNative
             return newStartTask;
         }
 
-        private async Task<bool> StartEngineCoreAsync(CancellationTokenSource myCts, Task<bool> prevTask)
+        public Task<bool> RestartEngineAsync(string reason = "restart")
         {
+            var cfg = store.GetConfigSnapshot();
+            string wantModel = JsonHelper.GetStr(cfg, "modelPath");
+            CancellationTokenSource prevCtsToCancel = null;
+            Task<bool> newRestartTask;
+            lock (stateLock)
+            {
+                prevCtsToCancel = startCts;
+                long myGen = Interlocked.Increment(ref lifecycleGeneration);
+                var myCts = new CancellationTokenSource();
+                startCts = myCts;
+                startingModelPath = wantModel;
+                startTask = StartEngineCoreAsync(myCts, myGen, false, true, reason);
+                newRestartTask = startTask;
+            }
+            if (prevCtsToCancel != null)
+            {
+                try { prevCtsToCancel.Cancel(); } catch { }
+            }
+            return newRestartTask;
+        }
+
+        private async Task<bool> StartEngineCoreAsync(CancellationTokenSource myCts, long myGen, bool allowInRemoteMode, bool forceRestartStop, string stopReason)
+        {
+            bool gateAcquired = false;
             try
             {
-                if (prevTask != null && !prevTask.IsCompleted)
+                await lifecycleGate.WaitAsync().ConfigureAwait(false);
+                gateAcquired = true;
+
+                if (Interlocked.Read(ref lifecycleGeneration) != myGen || myCts.IsCancellationRequested)
                 {
-                    try { await Task.WhenAny(prevTask, Task.Delay(15000)).ConfigureAwait(false); } catch { }
+                    return false;
                 }
-                if (myCts.IsCancellationRequested) return false;
+
+                if (forceRestartStop)
+                {
+                    await StopEngineUnlockedAsync(stopReason, true).ConfigureAwait(false);
+                    if (Interlocked.Read(ref lifecycleGeneration) != myGen || myCts.IsCancellationRequested)
+                    {
+                        return false;
+                    }
+                }
 
                 var cfg = store.GetConfigSnapshot();
+                if (!allowInRemoteMode && string.Equals(JsonHelper.GetStr(cfg, "engineMode", "local"), "remote", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+
                 string modelPath = JsonHelper.GetStr(cfg, "modelPath");
                 bool useBasalt = IsBasaltModelPath(modelPath);
 
@@ -869,9 +978,9 @@ namespace LlamaPulseNative
 
                 if (llamaProc != null)
                 {
-                    await StopEngineAsync("restart", false, false).ConfigureAwait(false);
+                    await StopEngineUnlockedAsync("restart", false).ConfigureAwait(false);
                 }
-                if (myCts.IsCancellationRequested) return false;
+                if (Interlocked.Read(ref lifecycleGeneration) != myGen || myCts.IsCancellationRequested) return false;
 
                 lock (stateLock)
                 {
@@ -946,6 +1055,10 @@ namespace LlamaPulseNative
             }
             finally
             {
+                if (gateAcquired)
+                {
+                    lifecycleGate.Release();
+                }
                 lock (stateLock)
                 {
                     if (ReferenceEquals(startCts, myCts))
@@ -1214,7 +1327,7 @@ namespace LlamaPulseNative
                 }
             }
 
-            await StopEngineAsync("timeout", false, false).ConfigureAwait(false);
+            await StopEngineUnlockedAsync("timeout", false).ConfigureAwait(false);
             string timeoutTail = GetRecentErrorTail(3);
             string timeoutErr = string.IsNullOrEmpty(timeoutTail)
                 ? string.Format("{0} 引擎启动超时 (超过 {1} 秒)", engineLabel, timeoutMs / 1000)
@@ -1241,6 +1354,24 @@ namespace LlamaPulseNative
             }
             PushLog(string.Format("[LlamaPulse] 启动引擎{0}: {1} {2}", string.IsNullOrEmpty(label) ? "" : " (" + label + ")", LlamaServerExeName, string.Join(" ", masked)), "stdout");
 
+#if MACOS
+            var psi = new ProcessStartInfo
+            {
+                FileName = exePath,
+                WorkingDirectory = llamaDir,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8,
+                CreateNoWindow = true,
+                WindowStyle = ProcessWindowStyle.Hidden
+            };
+            for (int i = 0; i < args.Count; i++)
+            {
+                psi.ArgumentList.Add(args[i]);
+            }
+#else
             var argStrBuilder = new StringBuilder();
             for (int i = 0; i < args.Count; i++)
             {
@@ -1261,6 +1392,7 @@ namespace LlamaPulseNative
                 CreateNoWindow = true,
                 WindowStyle = ProcessWindowStyle.Hidden
             };
+#endif
             // Pass API key via environment variable instead of CLI args
             psi.EnvironmentVariables["LLAMA_API_KEY"] = desiredKey;
 #if MACOS
@@ -1274,17 +1406,57 @@ namespace LlamaPulseNative
             return await SpawnAndWaitProcessAsync(psi, modelPath, modelAlias, llamaPort, "llama-server", 90000, startToken).ConfigureAwait(false);
         }
 
-        public async Task StopEngineAsync(string reason = "manual", bool abortActiveChat = true, bool cancelPendingStart = true)
+        private static void KillProcessTreeSync(Process proc, int waitMs)
         {
-            if (abortActiveChat)
+            if (proc == null) return;
+            try
             {
-                AbortActiveChat();
+                if (!proc.HasExited)
+                {
+#if MACOS
+                    try { proc.Kill(true); } catch { }
+                    try { proc.WaitForExit(waitMs); } catch { }
+#else
+                    using (var kp = Process.Start(new ProcessStartInfo("taskkill", "/PID " + proc.Id + " /T /F")
+                    {
+                        CreateNoWindow = true,
+                        UseShellExecute = false
+                    }))
+                    {
+                        if (kp != null) kp.WaitForExit(waitMs);
+                    }
+                    if (!proc.HasExited)
+                    {
+                        try { proc.Kill(); } catch { }
+                        try { proc.WaitForExit(waitMs); } catch { }
+                    }
+#endif
+                }
             }
+            catch
+            {
+                try
+                {
+                    if (!proc.HasExited)
+                    {
+                        proc.Kill();
+                        proc.WaitForExit(waitMs);
+                    }
+                }
+                catch { }
+            }
+            try { proc.Dispose(); } catch { }
+        }
+
+        public void ForceStopSync(string reason = "exit")
+        {
             CancellationTokenSource pendingStartCts = null;
             Process proc;
+            AbortActiveChat();
             lock (stateLock)
             {
-                if (cancelPendingStart) pendingStartCts = startCts;
+                Interlocked.Increment(ref lifecycleGeneration);
+                pendingStartCts = startCts;
                 proc = llamaProc;
                 llamaProc = null;
                 loadedModelPath = "";
@@ -1292,6 +1464,50 @@ namespace LlamaPulseNative
             if (pendingStartCts != null)
             {
                 try { pendingStartCts.Cancel(); } catch { }
+            }
+            SetEngineState("stopped");
+            KillProcessTreeSync(proc, 2500);
+        }
+
+        public async Task StopEngineAsync(string reason = "manual", bool abortActiveChat = true, bool cancelPendingStart = true)
+        {
+            CancellationTokenSource pendingStartCts = null;
+            if (cancelPendingStart)
+            {
+                lock (stateLock)
+                {
+                    Interlocked.Increment(ref lifecycleGeneration);
+                    pendingStartCts = startCts;
+                }
+                if (pendingStartCts != null)
+                {
+                    try { pendingStartCts.Cancel(); } catch { }
+                }
+            }
+
+            await lifecycleGate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                await StopEngineUnlockedAsync(reason, abortActiveChat).ConfigureAwait(false);
+            }
+            finally
+            {
+                lifecycleGate.Release();
+            }
+        }
+
+        private async Task StopEngineUnlockedAsync(string reason, bool abortActiveChat)
+        {
+            if (abortActiveChat)
+            {
+                AbortActiveChat();
+            }
+            Process proc;
+            lock (stateLock)
+            {
+                proc = llamaProc;
+                llamaProc = null;
+                loadedModelPath = "";
             }
 
             string targetState = reason == "idle" ? "sleeping" : "stopped";
@@ -1308,46 +1524,7 @@ namespace LlamaPulseNative
                     "stdout"
                 );
 
-                await Task.Run(() =>
-                {
-                    try
-                    {
-                        if (!proc.HasExited)
-                        {
-#if MACOS
-                            try { proc.Kill(true); } catch { }
-                            try { proc.WaitForExit(4000); } catch { }
-#else
-                            using (var kp = Process.Start(new ProcessStartInfo("taskkill", "/PID " + proc.Id + " /T /F")
-                            {
-                                CreateNoWindow = true,
-                                UseShellExecute = false
-                            }))
-                            {
-                                if (kp != null) kp.WaitForExit(4000);
-                            }
-                            if (!proc.HasExited)
-                            {
-                                try { proc.Kill(); } catch { }
-                                try { proc.WaitForExit(4000); } catch { }
-                            }
-#endif
-                        }
-                    }
-                    catch
-                    {
-                        try
-                        {
-                            if (!proc.HasExited)
-                            {
-                                proc.Kill();
-                                proc.WaitForExit(4000);
-                            }
-                        }
-                        catch { }
-                    }
-                    try { proc.Dispose(); } catch { }
-                }).ConfigureAwait(false);
+                await Task.Run(() => KillProcessTreeSync(proc, 4000)).ConfigureAwait(false);
             }
         }
 

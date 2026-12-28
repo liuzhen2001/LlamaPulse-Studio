@@ -1198,14 +1198,24 @@ namespace LlamaPulseNative
                         var tarPsi = new ProcessStartInfo
                         {
                             FileName = "/usr/bin/tar",
-                            Arguments = "-xzf " + LlamaEngine.QuoteArg(tempZips[i]) + " -C " + LlamaEngine.QuoteArg(resolvedStaging),
                             UseShellExecute = false,
                             CreateNoWindow = true,
                             RedirectStandardError = true
                         };
+                        tarPsi.ArgumentList.Add("-xzf");
+                        tarPsi.ArgumentList.Add(tempZips[i]);
+                        tarPsi.ArgumentList.Add("-C");
+                        tarPsi.ArgumentList.Add(resolvedStaging);
                         using (var tp = Process.Start(tarPsi))
                         {
-                            if (tp == null || !tp.WaitForExit(120000) || tp.ExitCode != 0)
+                            if (tp == null) throw new Exception("无法启动 /usr/bin/tar");
+                            if (!tp.WaitForExit(120000))
+                            {
+                                try { tp.Kill(true); } catch { try { tp.Kill(); } catch { } }
+                                try { tp.WaitForExit(3000); } catch { }
+                                throw new Exception("解压 tar.gz 超时");
+                            }
+                            if (tp.ExitCode != 0)
                             {
                                 throw new Exception("解压 tar.gz 失败");
                             }
@@ -1258,7 +1268,10 @@ namespace LlamaPulseNative
 #if MACOS
                 try
                 {
-                    using (var cp = Process.Start(new ProcessStartInfo("/bin/chmod", "+x " + LlamaEngine.QuoteArg(stagedExe)) { UseShellExecute = false, CreateNoWindow = true }))
+                    var chmodPsi = new ProcessStartInfo("/bin/chmod") { UseShellExecute = false, CreateNoWindow = true };
+                    chmodPsi.ArgumentList.Add("+x");
+                    chmodPsi.ArgumentList.Add(stagedExe);
+                    using (var cp = Process.Start(chmodPsi))
                     {
                         if (cp != null) cp.WaitForExit(5000);
                     }

@@ -860,6 +860,10 @@ namespace LlamaPulseNative
                         anyMainLeft = true;
                         break;
                     }
+                    if (!anyMainLeft && Directory.GetFiles(dir, "*.basalt").Length > 0)
+                    {
+                        anyMainLeft = true;
+                    }
                 }
                 catch { anyMainLeft = true; }
 
@@ -974,6 +978,45 @@ namespace LlamaPulseNative
             }
         }
 
+        private static void ExtractDocxNodeText(XmlNode node, StringBuilder sb)
+        {
+            if (node == null) return;
+            string local = node.LocalName ?? node.Name ?? "";
+            if (local == "t")
+            {
+                sb.Append(node.InnerText);
+                return;
+            }
+            if (local == "tab")
+            {
+                sb.Append('\t');
+                return;
+            }
+            if (local == "br" || local == "cr")
+            {
+                sb.Append('\n');
+                return;
+            }
+            foreach (XmlNode child in node.ChildNodes)
+            {
+                ExtractDocxNodeText(child, sb);
+            }
+            if (local == "tc")
+            {
+                sb.Append('\t');
+            }
+            else if (local == "p" || local == "tr")
+            {
+                sb.Append('\n');
+            }
+        }
+
+        private sealed class XlsxSheetItem
+        {
+            public int Number;
+            public ZipArchiveEntry Entry;
+        }
+
         public static string ExtractOfficeXmlNative(byte[] bytes, string ext)
         {
             try
@@ -993,10 +1036,10 @@ namespace LlamaPulseNative
                         {
                             xmlBytes = ReadStreamWithLimit(s, MaxOfficeEntryBytes, ref totalExtracted, MaxOfficeTotalBytes);
                         }
-                        string xml = Encoding.UTF8.GetString(xmlBytes);
-                        string txt = xml.Replace("</w:p>", "\n").Replace("<w:tab/>", "\t");
-                        txt = Regex.Replace(txt, "<[^>]+>", "");
-                        return WebUtility.HtmlDecode(txt).Trim();
+                        var doc = LoadXmlSafe(xmlBytes);
+                        var sb = new StringBuilder();
+                        ExtractDocxNodeText(doc.DocumentElement, sb);
+                        return sb.ToString().Trim();
                     }
                     else if (ext == ".xlsx")
                     {
@@ -1014,11 +1057,81 @@ namespace LlamaPulseNative
                             foreach (XmlNode si in sis) sharedStrings.Add(si.InnerText ?? "");
                         }
 
-                        var sb = new StringBuilder();
+                        // Resolve real worksheet display names from xl/workbook.xml + xl/_rels/workbook.xml.rels
+                        var sheetNamesByPath = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                        try
+                        {
+                            var relTargets = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                            var relsEntry = zip.GetEntry("xl/_rels/workbook.xml.rels");
+                            if (relsEntry != null)
+                            {
+                                byte[] relsBytes;
+                                using (var rs = relsEntry.Open())
+                                {
+                                    relsBytes = ReadStreamWithLimit(rs, MaxOfficeEntryBytes, ref totalExtracted, MaxOfficeTotalBytes);
+                                }
+                                var rdoc = LoadXmlSafe(relsBytes);
+                                foreach (XmlNode rn in rdoc.GetElementsByTagName("Relationship"))
+                                {
+                                    if (rn.Attributes == null) continue;
+                                    var idAttr = rn.Attributes["Id"];
+                                    var tgtAttr = rn.Attributes["Target"];
+                                    if (idAttr == null || tgtAttr == null) continue;
+                                    string t = tgtAttr.Value.Replace('\\', '/').TrimStart('/');
+                                    if (!t.StartsWith("xl/", StringComparison.OrdinalIgnoreCase)) t = "xl/" + t;
+                                    relTargets[idAttr.Value] = t;
+                                }
+                            }
+                            var wbEntry = zip.GetEntry("xl/workbook.xml");
+                            if (wbEntry != null)
+                            {
+                                byte[] wbBytes;
+                                using (var ws = wbEntry.Open())
+                                {
+                                    wbBytes = ReadStreamWithLimit(ws, MaxOfficeEntryBytes, ref totalExtracted, MaxOfficeTotalBytes);
+                                }
+                                var wbDoc = LoadXmlSafe(wbBytes);
+                                foreach (XmlNode sn in wbDoc.GetElementsByTagName("sheet"))
+                                {
+                                    if (sn.Attributes == null) continue;
+                                    var nameAttr = sn.Attributes["name"];
+                                    XmlAttribute ridAttr = null;
+                                    foreach (XmlAttribute a in sn.Attributes)
+                                    {
+                                        if (a.LocalName == "id") { ridAttr = a; break; }
+                                    }
+                                    if (nameAttr == null || ridAttr == null) continue;
+                                    string targetPath;
+                                    if (relTargets.TryGetValue(ridAttr.Value, out targetPath))
+                                    {
+                                        sheetNamesByPath[targetPath] = nameAttr.Value;
+                                    }
+                                }
+                            }
+                        }
+                        catch { }
+
+                        var sheetItems = new List<XlsxSheetItem>();
                         foreach (var ent in zip.Entries)
                         {
-                            if (!Regex.IsMatch(ent.FullName, @"^xl/worksheets/sheet\d+\.xml$", RegexOptions.IgnoreCase)) continue;
-                            sb.AppendLine("--- " + ent.Name + " ---");
+                            var sm = Regex.Match(ent.FullName, @"^xl/worksheets/sheet(\d+)\.xml$", RegexOptions.IgnoreCase);
+                            if (!sm.Success) continue;
+                            int sNum;
+                            if (!int.TryParse(sm.Groups[1].Value, out sNum)) continue;
+                            sheetItems.Add(new XlsxSheetItem { Number = sNum, Entry = ent });
+                        }
+                        sheetItems.Sort((a, b) => a.Number.CompareTo(b.Number));
+
+                        var sb = new StringBuilder();
+                        foreach (var item in sheetItems)
+                        {
+                            var ent = item.Entry;
+                            string displayName;
+                            if (!sheetNamesByPath.TryGetValue(ent.FullName.Replace('\\', '/'), out displayName) || string.IsNullOrEmpty(displayName))
+                            {
+                                displayName = ent.Name;
+                            }
+                            sb.AppendLine("--- " + displayName + " ---");
                             byte[] wsBytes;
                             using (var s = ent.Open())
                             {

@@ -230,12 +230,21 @@ namespace LlamaPulseNative
             return false;
         }
 
+        private static void ApplySecurityHeaders(HttpListenerResponse resp)
+        {
+            if (resp == null) return;
+            resp.Headers["X-Content-Type-Options"] = "nosniff";
+            resp.Headers["X-Frame-Options"] = "DENY";
+            resp.Headers["Referrer-Policy"] = "no-referrer";
+        }
+
         private static void SendJson(HttpListenerResponse resp, int status, object obj)
         {
             byte[] data = Encoding.UTF8.GetBytes(JsonHelper.Serialize(obj));
             resp.StatusCode = status;
             resp.ContentType = "application/json; charset=utf-8";
             resp.Headers["Cache-Control"] = "no-store";
+            ApplySecurityHeaders(resp);
             resp.ContentLength64 = data.Length;
             resp.OutputStream.Write(data, 0, data.Length);
             resp.Close();
@@ -246,23 +255,26 @@ namespace LlamaPulseNative
             byte[] data = Encoding.UTF8.GetBytes(text ?? "");
             resp.StatusCode = status;
             resp.ContentType = "text/plain; charset=utf-8";
+            ApplySecurityHeaders(resp);
             resp.ContentLength64 = data.Length;
             resp.OutputStream.Write(data, 0, data.Length);
             resp.Close();
         }
 
-        private static Dictionary<string, object> ReadJsonBody(HttpListenerRequest req, int maxBytes = 35 * 1024 * 1024)
+        private static async Task<Dictionary<string, object>> ReadJsonBodyAsync(HttpListenerRequest req, int maxBytes = 1 * 1024 * 1024, CancellationToken ct = default(CancellationToken))
         {
             using (var ms = new MemoryStream())
             {
                 byte[] buf = new byte[16384];
                 int read;
-                while ((read = req.InputStream.Read(buf, 0, buf.Length)) > 0)
+                while ((read = await req.InputStream.ReadAsync(buf, 0, buf.Length, ct).ConfigureAwait(false)) > 0)
                 {
                     if (ms.Length + read > maxBytes) throw new Exception("Payload too large");
                     ms.Write(buf, 0, read);
                 }
-                string raw = Encoding.UTF8.GetString(ms.ToArray());
+                int len = (int)ms.Length;
+                if (len <= 0) return new Dictionary<string, object>(StringComparer.Ordinal);
+                string raw = Encoding.UTF8.GetString(ms.GetBuffer(), 0, len);
                 return string.IsNullOrWhiteSpace(raw)
                     ? new Dictionary<string, object>(StringComparer.Ordinal)
                     : (JsonHelper.DeserializeDict(raw) ?? new Dictionary<string, object>(StringComparer.Ordinal));
@@ -295,6 +307,7 @@ namespace LlamaPulseNative
                     resp.StatusCode = 302;
                     resp.Headers["Set-Cookie"] = "lp_sid=" + authToken + "; HttpOnly; SameSite=Strict; Path=/";
                     resp.Headers["Cache-Control"] = "no-store";
+                    ApplySecurityHeaders(resp);
                     resp.Headers["Location"] = "/";
                     resp.Close();
                     return;
@@ -320,23 +333,32 @@ namespace LlamaPulseNative
                     resp.StatusCode = 200;
                     resp.ContentType = "text/event-stream; charset=utf-8";
                     resp.Headers["Cache-Control"] = "no-cache, no-transform";
+                    ApplySecurityHeaders(resp);
                     resp.SendChunked = true;
 
                     var cli = new SseClient { Response = resp };
                     lock (sseLock) sseClients.Add(cli);
 
-                    var initPayload = new Dictionary<string, object>(StringComparer.Ordinal)
+                    try
                     {
-                        { "config", store.GetConfigSnapshot() },
-                        { "engine", engine.GetEngineStatus() },
-                        { "hardware", engine.GetHwStatsSnapshot() },
-                        { "logs", engine.GetLogsSnapshot(150) }
-                    };
-                    byte[] initBytes = Encoding.UTF8.GetBytes("event: init\ndata: " + JsonHelper.Serialize(initPayload) + "\n\n");
-                    lock (cli.WriteLock)
+                        var initPayload = new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            { "config", store.GetConfigSnapshot() },
+                            { "engine", engine.GetEngineStatus() },
+                            { "hardware", engine.GetHwStatsSnapshot() },
+                            { "logs", engine.GetLogsSnapshot(150) }
+                        };
+                        byte[] initBytes = Encoding.UTF8.GetBytes("event: init\ndata: " + JsonHelper.Serialize(initPayload) + "\n\n");
+                        lock (cli.WriteLock)
+                        {
+                            resp.OutputStream.Write(initBytes, 0, initBytes.Length);
+                            resp.OutputStream.Flush();
+                        }
+                    }
+                    catch
                     {
-                        resp.OutputStream.Write(initBytes, 0, initBytes.Length);
-                        resp.OutputStream.Flush();
+                        RemoveSseClient(cli);
+                        return;
                     }
 
                     using (serverCts.Token.Register(() => RemoveSseClient(cli)))
@@ -376,7 +398,7 @@ namespace LlamaPulseNative
 
                 if (method == "POST" && path == "/api/select-model")
                 {
-                    var body = ReadJsonBody(req);
+                    var body = await ReadJsonBodyAsync(req, 1 * 1024 * 1024, serverCts.Token).ConfigureAwait(false);
                     string mp = JsonHelper.GetStr(body, "modelPath");
                     bool createdDefault = false;
                     string profileSummary = "";
@@ -408,7 +430,7 @@ namespace LlamaPulseNative
 
                 if (method == "POST" && path == "/api/model/reset-profile")
                 {
-                    var body = ReadJsonBody(req);
+                    var body = await ReadJsonBodyAsync(req, 1 * 1024 * 1024, serverCts.Token).ConfigureAwait(false);
                     string scope = JsonHelper.GetStr(body, "scope", "all");
                     var prevCfg = store.GetConfigSnapshot();
                     string prevKeys = EngineKeySignature(prevCfg);
@@ -422,15 +444,7 @@ namespace LlamaPulseNative
                     bool needsRestart = prevKeys != nextKeys && (engine.State == "running" || engine.State == "loading");
                     if (needsRestart)
                     {
-                        var _rst = Task.Run(async () =>
-                        {
-                            try
-                            {
-                                await engine.StopEngineAsync("restart").ConfigureAwait(false);
-                                await engine.StartEngineAsync().ConfigureAwait(false);
-                            }
-                            catch { }
-                        });
+                        var _rst = engine.RestartEngineAsync("restart").ContinueWith(t => { var __ = t.Exception; });
                     }
                     BroadcastSse("config", new Dictionary<string, object> { { "config", nextCfg }, { "needsRestart", needsRestart } });
                     SendJson(resp, 200, new Dictionary<string, object>
@@ -445,7 +459,7 @@ namespace LlamaPulseNative
 
                 if (method == "POST" && path == "/api/browse-folder")
                 {
-                    var body = ReadJsonBody(req);
+                    var body = await ReadJsonBodyAsync(req, 1 * 1024 * 1024, serverCts.Token).ConfigureAwait(false);
                     bool isProject = JsonHelper.GetStr(body, "purpose") == "project";
                     var cfg = store.GetConfigSnapshot();
                     string initDir = JsonHelper.GetStr(body, "initialDir");
@@ -477,7 +491,7 @@ namespace LlamaPulseNative
 
                 if (method == "POST" && path == "/api/scan-project")
                 {
-                    var body = ReadJsonBody(req);
+                    var body = await ReadJsonBodyAsync(req, 1 * 1024 * 1024, serverCts.Token).ConfigureAwait(false);
                     var cfg = store.GetConfigSnapshot();
                     string fp = JsonHelper.GetStr(body, "folderPath");
                     var proj = SystemAndFiles.ScanCodeProject(fp, JsonHelper.GetInt(cfg, "ctxSize", 65536));
@@ -488,7 +502,7 @@ namespace LlamaPulseNative
 
                 if (method == "POST" && path == "/api/parse-file")
                 {
-                    var body = ReadJsonBody(req, 20 * 1024 * 1024);
+                    var body = await ReadJsonBodyAsync(req, 20 * 1024 * 1024, serverCts.Token).ConfigureAwait(false);
                     string fileName = JsonHelper.GetStr(body, "name", "file.txt");
                     string ext = Path.GetExtension(fileName).ToLowerInvariant();
                     byte[] rawBytes = Convert.FromBase64String(JsonHelper.GetStr(body, "base64"));
@@ -552,16 +566,16 @@ namespace LlamaPulseNative
 
                 if (method == "POST" && path == "/api/config")
                 {
-                    var body = ReadJsonBody(req);
+                    var body = await ReadJsonBodyAsync(req, 1 * 1024 * 1024, serverCts.Token).ConfigureAwait(false);
                     if (body.ContainsKey("extraArgs"))
                     {
-                        var blocked = LlamaEngine.FindBlockedExtraArgs(JsonHelper.GetStr(body, "extraArgs"));
-                        if (blocked.Count > 0)
+                        string extraErr;
+                        if (!LlamaEngine.ValidateExtraArgs(JsonHelper.GetStr(body, "extraArgs"), out extraErr))
                         {
                             SendJson(resp, 400, new Dictionary<string, object>
                             {
                                 { "ok", false },
-                                { "error", "出于安全限制，自定义启动参数禁止覆盖以下参数: " + string.Join(", ", blocked.ToArray()) }
+                                { "error", extraErr }
                             });
                             return;
                         }
@@ -589,15 +603,7 @@ namespace LlamaPulseNative
                         needsRestart = prevKeys != nextKeys && (engine.State == "running" || engine.State == "loading");
                         if (needsRestart)
                         {
-                            var _rst = Task.Run(async () =>
-                            {
-                                try
-                                {
-                                    await engine.StopEngineAsync("restart").ConfigureAwait(false);
-                                    await engine.StartEngineAsync().ConfigureAwait(false);
-                                }
-                                catch { }
-                            });
+                            var _rst = engine.RestartEngineAsync("restart").ContinueWith(t => { var __ = t.Exception; });
                         }
                         if (!string.Equals(prevMode, nextMode, StringComparison.OrdinalIgnoreCase))
                         {
@@ -611,7 +617,7 @@ namespace LlamaPulseNative
 
                 if (method == "POST" && path == "/api/remote/test")
                 {
-                    var body = ReadJsonBody(req);
+                    var body = await ReadJsonBodyAsync(req, 1 * 1024 * 1024, serverCts.Token).ConfigureAwait(false);
                     var cfg = store.GetConfigSnapshot();
                     string rawUrl = body.ContainsKey("baseUrl") ? JsonHelper.GetStr(body, "baseUrl") : JsonHelper.GetStr(cfg, "remoteBaseUrl");
                     string rawKey = body.ContainsKey("apiKey") ? JsonHelper.GetStr(body, "apiKey") : JsonHelper.GetStr(cfg, "remoteApiKey");
@@ -727,7 +733,7 @@ namespace LlamaPulseNative
 
                 if (method == "POST" && path == "/api/engine/download")
                 {
-                    var body = ReadJsonBody(req);
+                    var body = await ReadJsonBodyAsync(req, 1 * 1024 * 1024, serverCts.Token).ConfigureAwait(false);
                     var cfg = store.GetConfigSnapshot();
                     string backend = JsonHelper.GetStr(body, "backend", "cuda13");
                     string targetDir = JsonHelper.GetStr(body, "targetDir");
@@ -766,15 +772,7 @@ namespace LlamaPulseNative
                     bool needsRestart = JsonHelper.GetBool(nextCfg, "exposeLocalApi", false) && (engine.State == "running" || engine.State == "loading");
                     if (needsRestart)
                     {
-                        var _rst = Task.Run(async () =>
-                        {
-                            try
-                            {
-                                await engine.StopEngineAsync("restart").ConfigureAwait(false);
-                                await engine.StartEngineAsync().ConfigureAwait(false);
-                            }
-                            catch { }
-                        });
+                        var _rst = engine.RestartEngineAsync("restart").ContinueWith(t => { var __ = t.Exception; });
                     }
                     BroadcastSse("config", new Dictionary<string, object> { { "config", nextCfg }, { "needsRestart", needsRestart } });
                     SendJson(resp, 200, new Dictionary<string, object>
@@ -837,7 +835,7 @@ namespace LlamaPulseNative
 
                 if (method == "POST" && path == "/api/hub/download")
                 {
-                    var body = ReadJsonBody(req);
+                    var body = await ReadJsonBodyAsync(req, 1 * 1024 * 1024, serverCts.Token).ConfigureAwait(false);
                     string source = JsonHelper.GetStr(body, "source", "modelscope");
                     string repoId = JsonHelper.GetStr(body, "repoId", "");
                     string quantName = JsonHelper.GetStr(body, "quantName", "");
@@ -897,7 +895,7 @@ namespace LlamaPulseNative
 
                 if (method == "POST" && path == "/api/hub/queue/remove")
                 {
-                    var body = ReadJsonBody(req);
+                    var body = await ReadJsonBodyAsync(req, 1 * 1024 * 1024, serverCts.Token).ConfigureAwait(false);
                     string qId = JsonHelper.GetStr(body, "id", "");
                     var res = modelHub.RemoveFromQueue(qId);
                     SendJson(resp, 200, res);
@@ -941,7 +939,7 @@ namespace LlamaPulseNative
 
                 if (method == "POST" && path == "/api/hub/download/discard")
                 {
-                    var body = ReadJsonBody(req);
+                    var body = await ReadJsonBodyAsync(req, 1 * 1024 * 1024, serverCts.Token).ConfigureAwait(false);
                     string partPath = JsonHelper.GetStr(body, "path", "");
                     var cfg = store.GetConfigSnapshot();
                     string modelsRoot = JsonHelper.GetStr(cfg, "modelsRoot");
@@ -1003,7 +1001,7 @@ namespace LlamaPulseNative
                         SendJson(resp, 409, new Dictionary<string, object> { { "ok", false }, { "error", "当前正在下载模型，请先暂停下载后再删除本地模型" } });
                         return;
                     }
-                    var body = ReadJsonBody(req);
+                    var body = await ReadJsonBodyAsync(req, 1 * 1024 * 1024, serverCts.Token).ConfigureAwait(false);
                     string targetPath = JsonHelper.GetStr(body, "path", "").Trim();
                     bool deleteMmproj = JsonHelper.GetBool(body, "deleteMmproj", true);
                     var cfg = store.GetConfigSnapshot();
@@ -1151,7 +1149,7 @@ namespace LlamaPulseNative
 
                 if (method == "POST" && path == "/api/engine/stop")
                 {
-                    var body = ReadJsonBody(req);
+                    var body = await ReadJsonBodyAsync(req, 1 * 1024 * 1024, serverCts.Token).ConfigureAwait(false);
                     string reason = JsonHelper.GetStr(body, "reason", "manual");
                     await engine.StopEngineAsync(reason).ConfigureAwait(false);
                     SendJson(resp, 200, new Dictionary<string, object> { { "ok", true }, { "engine", engine.GetEngineStatus() } });
@@ -1160,8 +1158,7 @@ namespace LlamaPulseNative
 
                 if (method == "POST" && path == "/api/engine/restart")
                 {
-                    await engine.StopEngineAsync("restart").ConfigureAwait(false);
-                    var _ = engine.StartEngineAsync().ContinueWith(t => { var __ = t.Exception; });
+                    var _ = engine.RestartEngineAsync("restart").ContinueWith(t => { var __ = t.Exception; });
                     SendJson(resp, 200, new Dictionary<string, object> { { "ok", true }, { "engine", engine.GetEngineStatus() } });
                     return;
                 }
@@ -1193,7 +1190,7 @@ namespace LlamaPulseNative
 
                 if (method == "POST" && path == "/api/chats")
                 {
-                    var body = ReadJsonBody(req);
+                    var body = await ReadJsonBodyAsync(req, 35 * 1024 * 1024, serverCts.Token).ConfigureAwait(false);
                     var list = JsonHelper.GetList(body, "chats");
                     if (list != null) store.ReplaceChats(list);
                     SendJson(resp, 200, new Dictionary<string, object> { { "ok", true } });
@@ -1404,6 +1401,7 @@ namespace LlamaPulseNative
                         resp.StatusCode = 200;
                         resp.ContentType = contentType;
                         resp.Headers["Cache-Control"] = "no-cache";
+                        ApplySecurityHeaders(resp);
                         resp.ContentLength64 = diskBytes.Length;
                         resp.OutputStream.Write(diskBytes, 0, diskBytes.Length);
                         resp.Close();
@@ -1427,6 +1425,7 @@ namespace LlamaPulseNative
                         resp.StatusCode = 200;
                         resp.ContentType = contentType;
                         resp.Headers["Cache-Control"] = "no-cache";
+                        ApplySecurityHeaders(resp);
                         resp.ContentLength64 = resBytes.Length;
                         resp.OutputStream.Write(resBytes, 0, resBytes.Length);
                         resp.Close();
@@ -1479,7 +1478,7 @@ namespace LlamaPulseNative
         private async Task HandleChatStreamAsync(HttpListenerRequest req, HttpListenerResponse resp)
         {
             Dictionary<string, object> payload;
-            try { payload = ReadJsonBody(req); }
+            try { payload = await ReadJsonBodyAsync(req, 35 * 1024 * 1024, serverCts.Token).ConfigureAwait(false); }
             catch (Exception ex)
             {
                 engine.PushLog("[Chat] 请求体解析失败: " + ex.Message, "stderr");
@@ -1491,6 +1490,7 @@ namespace LlamaPulseNative
             resp.ContentType = "text/event-stream; charset=utf-8";
             resp.Headers["Cache-Control"] = "no-cache, no-transform";
             resp.Headers["X-Accel-Buffering"] = "no";
+            ApplySecurityHeaders(resp);
             resp.SendChunked = true;
 
             var reqAbort = new CancellationTokenSource();
@@ -1657,17 +1657,11 @@ namespace LlamaPulseNative
                         bool doSearch = false;
                         if (useRemote)
                         {
-                            string qClean = userPlain.Trim();
-                            bool looksSensitiveOrGreeting = qClean.Length < 4 ||
-                                Regex.IsMatch(qClean, @"```|###\s*附件|\b(def|function|class|SELECT|INSERT|DELETE|UPDATE|Bearer|api[_-]?key|password|secret)\b", RegexOptions.IgnoreCase) ||
-                                Regex.IsMatch(qClean, @"^(你好|您好|hi|hello|hey|谢谢|thanks|ok|好的|在吗)[!！。.\s]*$", RegexOptions.IgnoreCase);
-                            if (!looksSensitiveOrGreeting)
-                            {
-                                if (qClean.Length > 80) qClean = qClean.Substring(0, 80);
-                                searchQueries = new List<string> { qClean };
-                                searchIsNews = Regex.IsMatch(qClean, @"新闻|最新|今天|今日|最近|news|latest|today", RegexOptions.IgnoreCase);
-                                doSearch = true;
-                            }
+                            writeSse("status", new Dictionary<string, object> { { "phase", "searching" }, { "message", "🌐 正在分析问题并提炼搜索关键词..." } });
+                            var plan = await WebSearchService.PlanSearchQueriesForEndpointAsync(userPlain, upstreamUrl, modelAlias, upstreamApiKey, upstreamClient, true, reqAbort.Token).ConfigureAwait(false);
+                            doSearch = plan.Search && plan.Queries.Count > 0;
+                            searchQueries = plan.Queries;
+                            searchIsNews = plan.IsNews;
                         }
                         else
                         {
@@ -1869,21 +1863,23 @@ namespace LlamaPulseNative
 
                 Func<bool, bool, Task<HttpResponseMessage>> sendUpstream = async (includeEffort, cleanOpenAiOnly) =>
                 {
-                    var m = new HttpRequestMessage(HttpMethod.Post, upstreamUrl);
-                    if (!string.IsNullOrEmpty(upstreamApiKey))
+                    using (var m = new HttpRequestMessage(HttpMethod.Post, upstreamUrl))
                     {
-                        m.Headers.Authorization = new AuthenticationHeaderValue("Bearer", upstreamApiKey);
-                    }
-                    m.Content = new StringContent(buildPayload(includeEffort, cleanOpenAiOnly), Encoding.UTF8, "application/json");
-                    if (useRemote)
-                    {
-                        using (var hdrCts = CancellationTokenSource.CreateLinkedTokenSource(reqAbort.Token))
+                        if (!string.IsNullOrEmpty(upstreamApiKey))
                         {
-                            hdrCts.CancelAfter(60000);
-                            return await upstreamClient.SendAsync(m, HttpCompletionOption.ResponseHeadersRead, hdrCts.Token).ConfigureAwait(false);
+                            m.Headers.Authorization = new AuthenticationHeaderValue("Bearer", upstreamApiKey);
                         }
+                        m.Content = new StringContent(buildPayload(includeEffort, cleanOpenAiOnly), Encoding.UTF8, "application/json");
+                        if (useRemote)
+                        {
+                            using (var hdrCts = CancellationTokenSource.CreateLinkedTokenSource(reqAbort.Token))
+                            {
+                                hdrCts.CancelAfter(60000);
+                                return await upstreamClient.SendAsync(m, HttpCompletionOption.ResponseHeadersRead, hdrCts.Token).ConfigureAwait(false);
+                            }
+                        }
+                        return await upstreamClient.SendAsync(m, HttpCompletionOption.ResponseHeadersRead, reqAbort.Token).ConfigureAwait(false);
                     }
-                    return await upstreamClient.SendAsync(m, HttpCompletionOption.ResponseHeadersRead, reqAbort.Token).ConfigureAwait(false);
                 };
 
                 HttpResponseMessage upstream = null;
@@ -2392,7 +2388,7 @@ namespace LlamaPulseNative
 
         private async Task HandleChatCompactAsync(HttpListenerRequest req, HttpListenerResponse resp)
         {
-            var payload = ReadJsonBody(req);
+            var payload = await ReadJsonBodyAsync(req, 35 * 1024 * 1024, serverCts.Token).ConfigureAwait(false);
             var msgList = JsonHelper.GetList(payload, "messages");
             string existingSummary = JsonHelper.GetStr(payload, "existingSummary").Trim();
             if (msgList == null || msgList.Count == 0)

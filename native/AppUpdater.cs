@@ -524,7 +524,9 @@ namespace LlamaPulseNative
                 catch { }
                 try
                 {
-                    Process.Start(new ProcessStartInfo("/usr/bin/open", LlamaEngine.QuoteArg(openTarget)) { UseShellExecute = false, CreateNoWindow = true });
+                    var openPsi = new ProcessStartInfo("/usr/bin/open") { UseShellExecute = false, CreateNoWindow = true };
+                    openPsi.ArgumentList.Add(openTarget);
+                    Process.Start(openPsi);
                 }
                 catch { }
                 EmitStatus("done", "更新包已校验并在 Finder 中打开，请将 LlamaPulse Studio 拖入 Applications 替换完成更新", 100, safeTag, expectedSize, expectedSize, 0);

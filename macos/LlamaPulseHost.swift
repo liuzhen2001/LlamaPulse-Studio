@@ -218,6 +218,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
     // MARK: - WKScriptMessageHandler (Theme sync)
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.frameInfo.isMainFrame else { return }
         guard message.name == "lpTheme", let body = message.body as? [String: Any] else { return }
         if let isDark = body["isDark"] as? Bool {
             DispatchQueue.main.async { [weak self] in
@@ -274,7 +275,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             return
         }
         if scheme == "http" || scheme == "https" {
-            NSWorkspace.shared.open(url)
+            if navigationAction.navigationType == .linkActivated &&
+               (navigationAction.targetFrame == nil || navigationAction.targetFrame?.isMainFrame == true) {
+                NSWorkspace.shared.open(url)
+            }
         }
         decisionHandler(.cancel)
     }

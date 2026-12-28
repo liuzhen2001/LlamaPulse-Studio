@@ -129,18 +129,19 @@
   function renderMarkdown(md, foldKeyPrefix = '', streaming = false, searchResults = null) {
     if (!md) return '';
     const codeBlocks = [];
+    const stashSeed = Math.random().toString(36).slice(2, 8);
 
     let text = String(md).replace(/```([^\n`]*)\r?\n([\s\S]*?)```/g, (_, lang, code) => {
       const idx = codeBlocks.length;
       codeBlocks.push({ lang: (lang || '').trim() || 'code', code: code.replace(/\n$/, ''), closed: true });
-      return `\n@@CODEBLOCK_${idx}@@\n`;
+      return `\n@@LPCB${stashSeed}_${idx}@@\n`;
     });
 
     // Raw unfenced <svg>...</svg>
     text = text.replace(/(<svg[\s\S]*?<\/svg>)/gi, (svgRaw) => {
       const idx = codeBlocks.length;
       codeBlocks.push({ lang: 'svg', code: svgRaw, closed: true });
-      return `\n@@CODEBLOCK_${idx}@@\n`;
+      return `\n@@LPCB${stashSeed}_${idx}@@\n`;
     });
 
     // Unclosed fence while streaming
@@ -152,13 +153,12 @@
       const code = nl !== -1 ? rest.slice(nl + 1) : '';
       const idx = codeBlocks.length;
       codeBlocks.push({ lang: lang || 'code', code, closed: false });
-      text = text.slice(0, openFenceIdx) + `\n@@CODEBLOCK_${idx}@@\n`;
+      text = text.slice(0, openFenceIdx) + `\n@@LPCB${stashSeed}_${idx}@@\n`;
     }
 
     text = escapeHtml(text);
     // Stash inline code / links / citations behind unique tokens so later ** / * emphasis regexes cannot corrupt them.
     const inlineStash = [];
-    const stashSeed = Math.random().toString(36).slice(2, 8);
     const stashInline = (html) => {
       inlineStash.push(html);
       return `@@LPI${stashSeed}_${inlineStash.length - 1}@@`;
@@ -218,10 +218,11 @@
       if (inList) { out.push(`</${listType}>`); inList = false; }
     };
 
+    const codeBlockLineRe = new RegExp(`^@@LPCB${stashSeed}_\\d+@@$`);
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
       const t = line.trim();
-      if (/^@@CODEBLOCK_\d+@@$/.test(t)) { closeList(); out.push(t); continue; }
+      if (codeBlockLineRe.test(t)) { closeList(); out.push(t); continue; }
       if (!t) { closeList(); continue; }
 
       // GFM Pipe Table detection
@@ -267,7 +268,7 @@
     let html = out.join('\n');
     const threshold = Number(appConfig?.autoCollapseCodeLines ?? 18);
 
-    html = html.replace(/@@CODEBLOCK_(\d+)@@/g, (_, idxStr) => {
+    html = html.replace(new RegExp(`@@LPCB${stashSeed}_(\\d+)@@`, 'g'), (_, idxStr) => {
       const idx = Number(idxStr);
       const blk = codeBlocks[idx];
       if (!blk) return _;
@@ -484,10 +485,12 @@
     if (dlSvg) {
       try {
         const blob = new Blob([b64Decode(dlSvg.dataset.svg)], { type: 'image/svg+xml;charset=utf-8' });
+        const blobUrl = URL.createObjectURL(blob);
         const a = document.createElement('a');
-        a.href = URL.createObjectURL(blob);
+        a.href = blobUrl;
         a.download = `llamapulse-${Date.now()}.svg`;
         a.click();
+        setTimeout(() => { try { URL.revokeObjectURL(blobUrl); } catch {} }, 1500);
       } catch {}
       return;
     }

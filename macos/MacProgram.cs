@@ -51,12 +51,13 @@ namespace LlamaPulseNative
                 var psi = new ProcessStartInfo
                 {
                     FileName = "/usr/bin/osascript",
-                    Arguments = "-e " + LlamaEngine.QuoteArg("POSIX path of (" + prompt + ")"),
                     UseShellExecute = false,
                     RedirectStandardOutput = true,
                     RedirectStandardError = true,
                     CreateNoWindow = true
                 };
+                psi.ArgumentList.Add("-e");
+                psi.ArgumentList.Add("POSIX path of (" + prompt + ")");
                 using (var p = Process.Start(psi))
                 {
                     if (p == null) return "";
@@ -118,7 +119,7 @@ namespace LlamaPulseNative
                 {
                     if (server != null)
                     {
-                        try { server.Engine.StopEngineAsync("exit").Wait(5000); } catch { }
+                        try { server.Engine.ForceStopSync("exit"); } catch { }
                         try { server.Dispose(); } catch { }
                     }
                 }

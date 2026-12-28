@@ -600,7 +600,7 @@ namespace LlamaPulseNative
             {
                 if (server != null)
                 {
-                    server.Engine.StopEngineAsync("exit").Wait(2500);
+                    server.Engine.ForceStopSync("exit");
                     server.Dispose();
                     server = null;
                 }
